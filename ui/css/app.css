@@ -368,3 +368,54 @@ input.con-input:focus, input.con-input:focus-visible { outline: none; box-shadow
 .con-foot { padding: 8px 4px 0; font-size: 11.5px; color: var(--muted); line-height: 1.45; }
 .numwrap { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); }
 .numwrap .num { width: 64px; height: 30px; padding: 0 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--input); color: var(--text); text-align: right; }
+
+/* ---- vault scripts: the Scripts pane (left panel) ---- */
+.ic-26 { width: 26px; height: 26px; border-radius: 5px; }
+.panel-body.scripts-pane { display: flex; flex-direction: column; overflow: auto; padding-bottom: 8px; }
+.sc-list { padding: 0 6px; display: flex; flex-direction: column; gap: 2px; }
+.sc-row { display: flex; flex-direction: column; gap: 4px; padding: 6px 6px 7px 8px; border-radius: 6px; }
+.sc-row:hover { background: var(--hover); }
+.sc-row.off .sc-name, .sc-row.off .sc-triggers { opacity: 0.55; }
+.sc-top { display: flex; align-items: center; gap: 8px; }
+.sc-main { flex: 1; min-width: 0; display: flex; text-align: left; }
+.sc-name { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sc-row .switch { flex: 0 0 30px; height: 17px; border-radius: 9px; }
+.sc-row .switch::after { top: 2.5px; left: 2.5px; width: 12px; height: 12px; }
+.sc-row .switch[aria-checked="true"]::after { left: 15.5px; }
+.sc-run { flex: 0 0 26px; display: flex; align-items: center; justify-content: center; color: var(--acc); }
+.sc-triggers { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; min-height: 18px; }
+.sc-badge { padding: 0 6px; height: 18px; display: inline-flex; align-items: center; border-radius: 9px; background: var(--hover); color: var(--soft); font-size: 11px; line-height: 1; white-space: nowrap; }
+.sc-row:hover .sc-badge { background: var(--code); }
+.sc-badge.key { font-family: var(--mono); font-size: 10.5px; }
+.sc-badge.pal { background: var(--acc-soft); color: var(--acc); }
+.sc-badge.bad { background: transparent; color: var(--danger); box-shadow: inset 0 0 0 1px var(--danger); }
+.sc-badge.hook, .sc-badge.timer { font-family: var(--mono); font-size: 10.5px; }
+.sc-none { font-size: 11.5px; color: var(--muted); }
+.sc-last { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); }
+.sc-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); }
+.sc-last.ok .sc-dot { background: var(--ok); }
+.sc-last.fail { color: var(--danger); }
+.sc-last.fail .sc-dot { background: var(--danger); }
+.sc-last.running .sc-dot { background: var(--acc); animation: sc-pulse 1s ease-in-out infinite; }
+@keyframes sc-pulse { 50% { opacity: 0.3; } }
+.sc-problem { display: flex; align-items: flex-start; gap: 5px; font-size: 11.5px; line-height: 1.4; color: var(--warn); }
+.sc-problem svg { flex: 0 0 auto; margin-top: 2px; }
+.sc-actions { padding: 4px 6px 0; display: flex; flex-direction: column; gap: 2px; }
+.sc-actions .row { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 8px; border-radius: 6px; color: var(--muted); }
+.sc-actions .row:hover { background: var(--hover); color: var(--text); }
+.sc-out { margin: 10px 8px 6px; display: flex; flex-direction: column; gap: 6px; flex: 1 1 auto; min-height: 150px; }
+.sc-out-head { display: flex; align-items: center; padding: 0 2px 0 4px; }
+.sc-out-head .spacer { flex: 1; }
+.sc-log { flex: 1 1 0; min-height: 110px; max-height: 360px; overflow: auto; padding: 8px 10px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border); font: 11.5px/1.6 var(--mono); user-select: text; }
+.sc-entry, .sl-entry { margin-bottom: 6px; }
+.sl-head { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; color: var(--muted); }
+.sl-name { flex: 1 1 auto; color: var(--text); font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sl-trig { color: var(--faint); white-space: nowrap; }
+.sl-ms { color: var(--faint); white-space: nowrap; }
+.sl-out { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
+.sl-err { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--danger); }
+.sl-note, .sl-empty { color: var(--muted); }
+.sl-entry.error .sl-name { color: var(--danger); }
+.sc-hint { padding: 0 14px; font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+.panel-empty { padding: 4px 14px 12px; font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+.statusbar .sb-script { color: var(--acc); max-width: 280px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

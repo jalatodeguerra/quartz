@@ -1,0 +1,991 @@
+// Vault scripts: the `*.colibri` files of `<vault>/.colibri/scripts/`. Each one says when it runs in a
+// comment block at its top:
+//
+//     // @name Word count goal       what the pane and the palette call it (default: the file name)
+//     // @description Shows ...      a line of text for the pane
+//     // @palette                    "Script: <name>" in the command palette
+//     // @hotkey Ctrl+Alt+W          a key that runs it
+//     // @on note.saved              a hook (repeat the line, or list several: `@on note.saved note.opened`)
+//     // @every 10m                  every n seconds (s), minutes (m) or hours (h); at least 10 s
+//
+// This module reads that header (pure: no files), keeps the list of scripts, decides which of them run
+// for an event, a timer or a click (rate limits and one run at a time per script) and keeps the log of
+// the runs. It never starts a run itself: `dispatch`, `tick` and `run_now` give `Launch`es and the
+// protocol hands them to the runner, then reports back with `output` and `finish`.
+import fs
+import fsutil
+import json
+import path
+import str
+import time
+
+/// Where the scripts are, relative to the vault.
+pub const SCRIPTS_DIR = ".colibri/scripts"
+
+/// Which scripts are switched off, relative to the vault.
+pub const STATE_FILE = ".colibri/scripts.json"
+
+/// The shortest `@every` interval, in seconds.
+pub const MIN_EVERY = 10
+
+/// A script gets the same hook for the same note at most once in this many seconds; what comes in
+/// between is merged into one run that follows (so a loop of a script touching its own trigger ends).
+pub const HOOK_GAP = 2.0
+
+/// How many runs the log keeps.
+pub const MAX_LOG = 500
+
+/// The most output of one run the log keeps (characters).
+pub const MAX_OUTPUT = 20000
+
+/// How often the folder is looked at for changed scripts (seconds).
+pub const SCAN_EVERY = 1.5
+
+/// The hooks a script may ask for with `@on`.
+pub fn hook_names() -> List[str] {
+    return [
+        "app.start",
+        "note.opened",
+        "note.saved",
+        "note.created",
+        "note.renamed",
+        "note.deleted",
+    ]
+}
+
+/// What a script says about itself in its header.
+pub struct Header {
+    name: str
+    description: str
+    palette: bool
+    /// The key, in the form `Ctrl+Alt+W`, or empty.
+    hotkey: str
+    hooks: List[str]
+    /// The `@every` interval in seconds, 0 for none.
+    every: int
+    /// What was wrong with the header, one line each.
+    problems: List[str]
+}
+
+// ---- the header -------------------------------------------------------------------------------------
+
+/// `10s`, `5m`, `2h` as seconds.
+pub fn parse_interval(text: str) -> Result[int] {
+    let t = text.trim()
+    if t.len() < 2 {
+        return err(error("`@every` needs a number and a unit: 30s, 10m or 2h"))
+    }
+    let unit = t[t.len() - 1..t.len()]
+    let digits = t[0..t.len() - 1]
+    let mult = if unit == "s" {
+        1
+    } else if unit == "m" {
+        60
+    } else if unit == "h" {
+        3600
+    } else {
+        return err(error("`@every {t}`: the unit must be s, m or h (30s, 10m, 2h)"))
+    }
+    let n = str.parse_int(digits) or {
+        return err(error("`@every {t}`: `{digits}` is not a whole number"))
+    }
+    if n <= 0 {
+        return err(error("`@every {t}`: the interval must be more than zero"))
+    }
+    if n > 100000 {
+        return err(error("`@every {t}`: that is too long an interval"))
+    }
+    return ok(n * mult)
+}
+
+/// `ctrl+alt+w` as `Ctrl+Alt+W`: the form the page's command registry uses. A key needs Ctrl or Alt
+/// (or is a function key), so that a script never takes over plain typing.
+pub fn normalize_hotkey(text: str) -> Result[str] {
+    let mut ctrl = false
+    let mut alt = false
+    let mut shift = false
+    let mut key = ""
+    for part in text.split("+") {
+        let p = part.trim()
+        let low = p.to_lower()
+        if low == "ctrl" || low == "control" || low == "cmd" || low == "mod" {
+            ctrl = true
+        } else if low == "alt" || low == "option" {
+            alt = true
+        } else if low == "shift" {
+            shift = true
+        } else if p == "" {
+            return err(error("`@hotkey {text}`: an empty part (write it like Ctrl+Alt+W)"))
+        } else if key != "" {
+            return err(error("`@hotkey {text}`: only one key besides Ctrl, Alt and Shift"))
+        } else {
+            key = p
+        }
+    }
+    if key == "" {
+        return err(error("`@hotkey {text}` has no key (write it like Ctrl+Alt+W)"))
+    }
+    let named = named_key(key.to_lower())
+    let mut shown = ""
+    let mut function = false
+    if let some(n) = named {
+        shown = n
+    } else if key.len() == 1 {
+        let c = key.to_upper()
+        if "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789,./;'[]-=`\\".contains(c) {
+            shown = c
+        } else {
+            return err(error("`@hotkey {text}`: `{key}` is not a key a script can use"))
+        }
+    } else if key.to_lower().starts_with("f") && is_function_key(key) {
+        shown = key.to_upper()
+        function = true
+    } else {
+        return err(error("`@hotkey {text}`: `{key}` is not a key a script can use"))
+    }
+    if !ctrl && !alt && !function {
+        return err(error("`@hotkey {text}` needs Ctrl or Alt (a plain key would stop you typing)"))
+    }
+    let mut out = ""
+    if ctrl {
+        out += "Ctrl+"
+    }
+    if alt {
+        out += "Alt+"
+    }
+    if shift {
+        out += "Shift+"
+    }
+    return ok(out + shown)
+}
+
+fn is_function_key(key: str) -> bool {
+    let rest = key[1..key.len()]
+    let n = str.parse_int(rest) or {
+        return false
+    }
+    return n >= 1 && n <= 12
+}
+
+fn named_key(low: str) -> str? {
+    if low == "enter" || low == "return" {
+        return some("Enter")
+    } else if low == "space" {
+        return some("Space")
+    } else if low == "tab" {
+        return some("Tab")
+    } else if low == "esc" || low == "escape" {
+        return some("Esc")
+    } else if low == "left" {
+        return some("Left")
+    } else if low == "right" {
+        return some("Right")
+    } else if low == "up" {
+        return some("Up")
+    } else if low == "down" {
+        return some("Down")
+    } else if low == "home" {
+        return some("Home")
+    } else if low == "end" {
+        return some("End")
+    } else if low == "pageup" {
+        return some("PageUp")
+    } else if low == "pagedown" {
+        return some("PageDown")
+    } else if low == "delete" {
+        return some("Delete")
+    } else if low == "backspace" {
+        return some("Backspace")
+    } else if low == "insert" {
+        return some("Insert")
+    }
+    return none
+}
+
+/// The header comment block of `source`: the `//` lines (blank lines allowed) before the first line of code.
+/// A line that starts with `@` is a directive; any other comment is left alone. `fallback` names the
+/// script when it has no `@name`.
+pub fn parse_header(source: str, fallback: str) -> Header {
+    let mut h = Header {
+        name: fallback,
+        description: "",
+        palette: false,
+        hotkey: "",
+        hooks: [],
+        every: 0,
+        problems: [],
+    }
+    let mut named = false
+    let mut timed = false
+    let mut keyed = false
+    let mut n = 0
+    let known = hook_names().join(", ")
+    for raw in source.lines() {
+        n += 1
+        let line = raw.trim()
+        if line == "" {
+            continue
+        }
+        if !line.starts_with("//") {
+            break
+        }
+        let mut body = line[2..line.len()]
+        if body.starts_with("/") {
+            body = body[1..body.len()]
+        }
+        body = body.trim()
+        if !body.starts_with("@") {
+            continue
+        }
+        let at = "line {n}: "
+        let (word, rest) = body.split_once(" ") or (body, "")
+        let arg = rest.trim()
+        if word == "@name" {
+            if arg == "" {
+                h.problems.push(at + "`@name` needs a name")
+            } else if named {
+                h.problems.push(at + "`@name` is given twice; the first one counts")
+            } else {
+                h.name = arg
+                named = true
+            }
+        } else if word == "@description" {
+            h.description = arg
+        } else if word == "@palette" {
+            if arg != "" {
+                h.problems.push(at + "`@palette` takes nothing after it")
+            }
+            h.palette = true
+        } else if word == "@hotkey" {
+            if keyed {
+                h.problems.push(at + "`@hotkey` is given twice; the first one counts")
+            } else {
+                match normalize_hotkey(arg) {
+                    ok(k) => {
+                        h.hotkey = k
+                        keyed = true
+                    }
+                    err(e) => h.problems.push(at + "{e}")
+                }
+            }
+        } else if word == "@on" {
+            let names = arg.replace(",", " ").split(" ").filter(fn(s) => s.trim() != "")
+            if names.is_empty() {
+                h.problems.push(at + "`@on` needs a hook: {known}")
+            }
+            for hook in names {
+                if !hook_names().contains(hook) {
+                    h.problems.push(at + "`@on {hook}`: not a hook (they are {known})")
+                } else if !h.hooks.contains(hook) {
+                    h.hooks.push(hook)
+                }
+            }
+        } else if word == "@every" {
+            if timed {
+                h.problems.push(at + "`@every` is given twice; the first one counts")
+            } else {
+                match parse_interval(arg) {
+                    ok(secs) => {
+                        timed = true
+                        if secs < MIN_EVERY {
+                            h.problems.push(
+                                at +
+                                    "`@every {arg}`: the shortest interval is {MIN_EVERY}s, using {MIN_EVERY}s",
+                            )
+                            h.every = MIN_EVERY
+                        } else {
+                            h.every = secs
+                        }
+                    }
+                    err(e) => h.problems.push(at + "{e}")
+                }
+            }
+        } else {
+            h.problems.push(
+                at +
+                    "unknown directive `{word}` (known: @name, @description, @palette, @hotkey, @on, @every)",
+            )
+        }
+    }
+    return h
+}
+
+/// An interval as the header would write it: `600` is `10m`.
+pub fn interval_label(secs: int) -> str {
+    if secs <= 0 {
+        return ""
+    }
+    if secs % 3600 == 0 {
+        return "{secs / 3600}h"
+    }
+    if secs % 60 == 0 {
+        return "{secs / 60}m"
+    }
+    return "{secs}s"
+}
+
+// ---- the scripts and the engine ---------------------------------------------------------------------
+
+/// A script file.
+pub class Script {
+    /// The file name without `.colibri`.
+    id: str
+    /// The vault-relative path of the file.
+    file: str
+    header: Header
+    /// False when the header repeats the hotkey of another script (the other one has it).
+    hotkey_bound: bool
+    mtime: float
+    size: int
+}
+
+/// How a script's last run ended.
+pub struct LastRun {
+    good: bool
+    at: float
+    ms: float
+    trigger: str
+}
+
+/// One line of the log: a run that ended, or a run that was skipped.
+pub struct LogEntry {
+    n: int
+    at: float
+    script: str
+    name: str
+    trigger: str
+    /// "ok", "error" or "skipped".
+    kind: str
+    output: str
+    error: str
+    ms: float
+}
+
+/// A run in progress.
+class Active {
+    run_id: str
+    trigger: str
+    out: str
+    started: float
+}
+
+/// A hook that has not run yet: it waits for the gap since the last time, or for the script to finish.
+class Waiting {
+    script: str
+    hook: str
+    path: str
+    old_path: str
+    due: float
+}
+
+/// What the protocol starts: the source, and what `event.*` will say.
+pub struct Launch {
+    script: str
+    name: str
+    run_id: str
+    source: str
+    trigger: str
+    path: str
+    old_path: str
+}
+
+pub class Engine {
+    /// The vault folder, empty when none is open.
+    root: str
+    scripts: List[Script]
+    sources: Map[str, str]
+    /// Scripts that were switched off, by id.
+    disabled: Map[str, bool]
+    log: List[LogEntry]
+    next_log: int
+    running: Map[str, Active]
+    last: Map[str, LastRun]
+    /// When each (script, hook, note) last ran, and what is waiting.
+    fired: Map[str, float]
+    waiting: Map[str, Waiting]
+    /// When each timer script runs next.
+    due: Map[str, float]
+    /// What the folder looked like at the last scan (file names, times, sizes).
+    sig: str
+    scan_due: float
+    runs: int
+}
+
+pub fn new_engine() -> Engine {
+    return Engine {
+        root: "",
+        scripts: [],
+        sources: Map[str, str](),
+        disabled: Map[str, bool](),
+        log: [],
+        next_log: 1,
+        running: Map[str, Active](),
+        last: Map[str, LastRun](),
+        fired: Map[str, float](),
+        waiting: Map[str, Waiting](),
+        due: Map[str, float](),
+        sig: "",
+        scan_due: 0.0,
+        runs: 0,
+    }
+}
+
+fn dir_of(e: Engine) -> str => path.join(e.root, SCRIPTS_DIR)
+
+/// Starts with the vault at `root` (an absolute path): reads which scripts are off and the scripts.
+pub fn open(e: Engine, root: str, now: float) {
+    close(e)
+    e.root = path.from_native(root)
+    e.disabled = load_state(e.root)
+    let _ = scan(e, now)
+}
+
+/// Forgets everything (a vault was closed).
+pub fn close(e: Engine) {
+    e.root = ""
+    e.scripts = []
+    e.sources = Map[str, str]()
+    e.disabled = Map[str, bool]()
+    e.log = []
+    e.next_log = 1
+    e.running = Map[str, Active]()
+    e.last = Map[str, LastRun]()
+    e.fired = Map[str, float]()
+    e.waiting = Map[str, Waiting]()
+    e.due = Map[str, float]()
+    e.sig = ""
+    e.scan_due = 0.0
+}
+
+/// The ids of the scripts switched off, from `<vault>/.colibri/scripts.json` (`{"disabled": ["id"]}`).
+pub fn load_state(root: str) -> Map[str, bool] {
+    let off = Map[str, bool]()
+    let text = fs.read(path.join(root, STATE_FILE)) or {
+        return off
+    }
+    let doc = json.parse(text) or {
+        return off
+    }
+    let list = (doc.get("disabled") or json.Value.null()).as_list() or []
+    for item in list {
+        if let some(id) = item.as_str() {
+            off[id] = true
+        }
+    }
+    return off
+}
+
+fn save_state(e: Engine) -> Result[()] {
+    let ids = e.disabled.keys().sorted()
+    let m = Map[str, json.Value]()
+    m["disabled"] = json.Value.list(ids.map(fn(id) => json.Value.str(id)))
+    return fsutil.write_atomic(path.join(e.root, STATE_FILE), json.Value.map(m).to_json()? + "\n")
+}
+
+pub fn is_enabled(e: Engine, id: str) -> bool => !e.disabled.contains_key(id)
+
+/// The script with this id.
+pub fn find(e: Engine, id: str) -> Script? {
+    for s in e.scripts {
+        if s.id == id {
+            return some(s)
+        }
+    }
+    return none
+}
+
+/// Switches a script on or off (kept in `scripts.json`). A script that is switched on starts its timer afresh.
+pub fn set_enabled(e: Engine, id: str, on: bool, now: float) -> Result[()] {
+    let s = find(e, id) or {
+        return err(error("there is no script `{id}`"))
+    }
+    let before = e.disabled
+    if on {
+        e.disabled.remove(id)
+        if s.header.every > 0 {
+            e.due[id] = now + float(s.header.every)
+        }
+    } else {
+        e.disabled[id] = true
+        forget_waiting(e, id)
+    }
+    save_state(e) or |x| {
+        e.disabled = before
+        return err(x.context("cannot save the scripts' settings"))
+    }
+    return ok(())
+}
+
+fn forget_waiting(e: Engine, id: str) {
+    for key in e.waiting.keys() {
+        if e.waiting[key].script == id {
+            e.waiting.remove(key)
+        }
+    }
+}
+
+// ---- looking at the folder --------------------------------------------------------------------------
+
+struct Found {
+    name: str
+    mtime: float
+    size: int
+}
+
+fn list_files(e: Engine) -> List[Found] {
+    let dir = dir_of(e)
+    let out: List[Found] = []
+    let names = fs.list(dir) or {
+        return out
+    }
+    for name in names.sorted() {
+        if name.starts_with(".") || !name.ends_with(".colibri") {
+            continue
+        }
+        let info = fs.stat_follow(path.join(dir, name)) or {
+            continue
+        }
+        if info.kind != "file" {
+            continue
+        }
+        out.push(Found { name: name, mtime: info.modified, size: info.size })
+    }
+    return out
+}
+
+/// Reads the scripts folder when something in it changed. True when the list of scripts is different now.
+pub fn scan(e: Engine, now: float) -> bool {
+    if e.root == "" {
+        return false
+    }
+    let files = list_files(e)
+    let sig = files.map(fn(f) => "{f.name}|{f.mtime}|{f.size}").join("\n")
+    if sig == e.sig {
+        return false
+    }
+    e.sig = sig
+    let old_due = e.due
+    let old_mtime = Map[str, float]()
+    for s in e.scripts {
+        old_mtime[s.id] = s.mtime
+    }
+    e.scripts = []
+    e.sources = Map[str, str]()
+    e.due = Map[str, float]()
+    for f in files {
+        let id = f.name[0..f.name.len() - ".colibri".len()]
+        let source = fs.read(path.join(dir_of(e), f.name)) or {
+            continue
+        }
+        let header = parse_header(source, id)
+        e.sources[id] = source
+        e.scripts.push(
+            Script {
+                id: id,
+                file: SCRIPTS_DIR + "/" + f.name,
+                header: header,
+                hotkey_bound: header.hotkey != "",
+                mtime: f.mtime,
+                size: f.size,
+            },
+        )
+        if header.every > 0 {
+            // A script that was not touched keeps its schedule; a new or edited one starts now.
+            let kept = old_due.get(id)
+            if let some(t) = kept {
+                if old_mtime.get(id) == some(f.mtime) {
+                    e.due[id] = t
+                    continue
+                }
+            }
+            e.due[id] = now + float(header.every)
+        }
+    }
+    // One script per hotkey: the first by name keeps it.
+    let owner = Map[str, str]()
+    for s in e.scripts {
+        if s.header.hotkey == "" {
+            continue
+        }
+        if let some(other) = owner.get(s.header.hotkey) {
+            s.hotkey_bound = false
+            s.header.problems.push("the hotkey {s.header.hotkey} is already used by `{other}`")
+        } else {
+            owner[s.header.hotkey] = s.id
+        }
+    }
+    for key in e.waiting.keys() {
+        if find(e, e.waiting[key].script).is_none() {
+            e.waiting.remove(key)
+        }
+    }
+    return true
+}
+
+/// `scan`, but at most every `SCAN_EVERY` seconds (the pump calls it on every turn).
+pub fn poll_scan(e: Engine, now: float) -> bool {
+    if e.root == "" || now < e.scan_due {
+        return false
+    }
+    e.scan_due = now + SCAN_EVERY
+    return scan(e, now)
+}
+
+// ---- deciding what runs -----------------------------------------------------------------------------
+
+fn launch_of(e: Engine, s: Script, trigger: str, path_: str, old_path: str, now: float) -> Launch {
+    e.runs += 1
+    let run_id = "script:{s.id}:{e.runs}"
+    e.running[s.id] = Active { run_id: run_id, trigger: trigger, out: "", started: now }
+    return Launch {
+        script: s.id,
+        name: s.header.name,
+        run_id: run_id,
+        source: e.sources.get_or(s.id, ""),
+        trigger: trigger,
+        path: path_,
+        old_path: old_path,
+    }
+}
+
+/// An event happened (`hook` is one of `hook_names()`, `note` the path it concerns, `old` the old path of a
+/// rename): the enabled scripts that ask for it run, each at most once per `HOOK_GAP` seconds for the same
+/// note, and never twice at the same time (what comes while a script runs waits and runs after it).
+/// Gives the runs to start now.
+pub fn dispatch(e: Engine, hook: str, note: str, old: str, now: float) -> List[Launch] {
+    for s in e.scripts {
+        if !is_enabled(e, s.id) || !s.header.hooks.contains(hook) {
+            continue
+        }
+        let key = "{s.id}|{hook}|{note}"
+        let at = match e.fired.get(key) {
+            some(t) => if t + HOOK_GAP > now { t + HOOK_GAP } else { now }
+            none    => now
+        }
+        e.waiting[key] = Waiting { script: s.id, hook: hook, path: note, old_path: old, due: at }
+    }
+    return tick(e, now)
+}
+
+/// Whether an enabled script asks for `hook` (so the app can skip work that only a hook needs).
+pub fn wants(e: Engine, hook: str) -> bool {
+    for s in e.scripts {
+        if s.header.hooks.contains(hook) && is_enabled(e, s.id) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Starts what is due: hooks that waited, and timers. Gives the runs to start now.
+pub fn tick(e: Engine, now: float) -> List[Launch] {
+    let out: List[Launch] = []
+    // Hooks, oldest first.
+    for key in e.waiting.keys().sorted() {
+        let w = e.waiting[key]
+        if w.due > now || e.running.contains_key(w.script) {
+            continue
+        }
+        e.waiting.remove(key)
+        let s = find(e, w.script) or {
+            continue
+        }
+        if !is_enabled(e, s.id) {
+            continue
+        }
+        e.fired[key] = now
+        out.push(launch_of(e, s, w.hook, w.path, w.old_path, now))
+    }
+    // Timers.
+    for s in e.scripts {
+        if s.header.every <= 0 || !is_enabled(e, s.id) {
+            continue
+        }
+        let t = e.due.get(s.id) or {
+            continue
+        }
+        if t > now {
+            continue
+        }
+        e.due[s.id] = now + float(s.header.every)
+        if e.running.contains_key(s.id) {
+            add_log(
+                e,
+                s.id,
+                s.header.name,
+                "timer",
+                "skipped",
+                "",
+                "skipped: the last run is still going",
+                0.0,
+                now,
+            )
+            continue
+        }
+        out.push(launch_of(e, s, "timer", "", "", now))
+    }
+    if e.fired.len() > 500 {
+        for key in e.fired.keys() {
+            if e.fired[key] + HOOK_GAP <= now {
+                e.fired.remove(key)
+            }
+        }
+    }
+    return out
+}
+
+/// Runs a script now, for a click, the palette or its hotkey (`trigger` says which: "manual", "palette" or
+/// "hotkey"; `note` is the note in view). A script that is switched off may be run by hand. An error when
+/// the script does not exist or is still running.
+pub fn run_now(e: Engine, id: str, trigger: str, note: str, now: float) -> Result[Launch] {
+    let s = find(e, id) or {
+        return err(error("there is no script `{id}`"))
+    }
+    if e.running.contains_key(id) {
+        return err(error("`{s.header.name}` is still running"))
+    }
+    return ok(launch_of(e, s, trigger, note, "", now))
+}
+
+// ---- results and the log ----------------------------------------------------------------------------
+
+fn clip(text: str) -> str {
+    if text.len() <= MAX_OUTPUT {
+        return text
+    }
+    // Keep the end; a character cut in two becomes a replacement character.
+    let bytes = text.to_bytes()
+    return "…" + bytes[text.len() - MAX_OUTPUT..bytes.len()].to_str_lossy()
+}
+
+fn add_log(
+    e: Engine,
+    id: str,
+    name: str,
+    trigger: str,
+    kind: str,
+    output: str,
+    error_text: str,
+    ms: float,
+    now: float,
+) -> LogEntry {
+    let entry = LogEntry {
+        n: e.next_log,
+        at: time.unix(),
+        script: id,
+        name: name,
+        trigger: trigger,
+        kind: kind,
+        output: output,
+        error: error_text,
+        ms: ms,
+    }
+    e.next_log += 1
+    e.log.push(entry)
+    if e.log.len() > MAX_LOG {
+        e.log.remove(0)
+    }
+    return entry
+}
+
+/// Output of the run `run_id` arrived. False when no script run has that id.
+pub fn output(e: Engine, run_id: str, text: str) -> bool {
+    for id in e.running.keys() {
+        let a = e.running[id]
+        if a.run_id == run_id {
+            a.out += text
+            if a.out.len() > MAX_OUTPUT * 2 {
+                a.out = clip(a.out)
+            }
+            return true
+        }
+    }
+    return false
+}
+
+/// The script that owns the run `run_id`, if it is still going.
+pub fn owner_of(e: Engine, run_id: str) -> str? {
+    for id in e.running.keys() {
+        if e.running[id].run_id == run_id {
+            return some(id)
+        }
+    }
+    return none
+}
+
+/// A run ended: it goes into the log. None when the run is not one of this vault's script runs.
+pub fn finish(
+    e: Engine,
+    run_id: str,
+    ok_: bool,
+    ms: float,
+    error_text: str,
+    now: float,
+) -> LogEntry? {
+    let id = owner_of(e, run_id) or {
+        return none
+    }
+    let a = e.running[id]
+    e.running.remove(id)
+    let mut name = id
+    if let some(s) = find(e, id) {
+        name = s.header.name
+    }
+    let kind = if ok_ { "ok" } else { "error" }
+    let entry = add_log(e, id, name, a.trigger, kind, clip(a.out), error_text, ms, now)
+    e.last[id] = LastRun { good: ok_, at: entry.at, ms: ms, trigger: a.trigger }
+    return some(entry)
+}
+
+/// A run that could not even start (the runner refused it): logged as an error.
+pub fn failed_to_start(e: Engine, l: Launch, why: str, now: float) -> LogEntry {
+    e.running.remove(l.script)
+    e.last[l.script] = LastRun { good: false, at: time.unix(), ms: 0.0, trigger: l.trigger }
+    return add_log(e, l.script, l.name, l.trigger, "error", "", why, 0.0, now)
+}
+
+pub fn clear_log(e: Engine) {
+    e.log = []
+}
+
+// ---- new scripts ------------------------------------------------------------------------------------
+
+/// A file name for a script called `name`: letters, digits, `-` and `_`; anything else becomes `-`.
+pub fn slug(name: str) -> str {
+    let mut out = ""
+    let mut dash = false
+    for c in name.trim().chars() {
+        if c.is_alphanumeric() || c == '_' {
+            out += "{c}"
+            dash = false
+        } else if !dash && out != "" {
+            out += "-"
+            dash = true
+        }
+    }
+    while out.ends_with("-") {
+        out = out[0..out.len() - 1]
+    }
+    return if out == "" { "script" } else { out.to_lower() }
+}
+
+/// The text a new script starts with.
+pub fn template(name: str) -> str {
+    return "// @name {name}\n// @description What this script does.\n// @palette\n// More triggers: @hotkey Ctrl+Alt+K, @on note.saved, @every 10m (see the Scripts section of the README).\n\nimport app\nimport event\nimport vault\n\nfn main() {{\n    // event.name() says what started the script; event.path() is the note it concerns, if any.\n    app.notify(\"Hello from {name}\")\n}}\n"
+}
+
+/// Writes a new script (the folder is made when it is missing) and reads the folder again. `name` is what the
+/// pane shows; the file is named after it (`Word count` is `word-count.colibri`, a number is added when it exists).
+pub fn new_script(e: Engine, name: str, now: float) -> Result[Script] {
+    if e.root == "" {
+        return err(error("no vault is open"))
+    }
+    let shown = name.trim()
+    if shown == "" {
+        return err(error("a script needs a name"))
+    }
+    if shown.contains("\n") {
+        return err(error("a script's name is one line"))
+    }
+    let dir = dir_of(e)
+    fs.create_dir(dir).context("cannot make the scripts folder")?
+    let base = slug(shown)
+    let mut id = base
+    let mut n = 1
+    while fs.stat(path.join(dir, id + ".colibri")).is_ok() {
+        id = "{base}-{n}"
+        n += 1
+        if n > 10000 {
+            return err(error("too many scripts called `{base}`"))
+        }
+    }
+    fsutil
+        .write_atomic(path.join(dir, id + ".colibri"), template(shown))
+        .context("cannot write the script")?
+    e.sig = ""
+    let _ = scan(e, now)
+    return ok(
+        find(e, id) or {
+            return err(error("the new script was not found"))
+        },
+    )
+}
+
+// ---- for the page -----------------------------------------------------------------------------------
+
+fn obj(entries: List[(str, json.Value)]) -> json.Value {
+    let m = Map[str, json.Value]()
+    for (k, v) in entries {
+        m[k] = v
+    }
+    return json.Value.map(m)
+}
+
+fn strs(list: List[str]) -> json.Value => json.Value.list(list.map(fn(s) => json.Value.str(s)))
+
+/// A script as the page wants it.
+pub fn script_value(e: Engine, s: Script) -> json.Value {
+    let last = match e.last.get(s.id) {
+        some(l) => obj(
+            [
+                ("ok", json.Value.bool(l.good)),
+                ("at", json.Value.float(l.at)),
+                ("ms", json.Value.float(l.ms)),
+                ("trigger", json.Value.str(l.trigger)),
+            ],
+        )
+        none => json.Value.null()
+    }
+    return obj(
+        [
+            ("id", json.Value.str(s.id)),
+            ("file", json.Value.str(s.file)),
+            ("name", json.Value.str(s.header.name)),
+            ("description", json.Value.str(s.header.description)),
+            ("palette", json.Value.bool(s.header.palette)),
+            ("hotkey", json.Value.str(s.header.hotkey)),
+            ("hotkey_bound", json.Value.bool(s.hotkey_bound)),
+            ("hooks", strs(s.header.hooks)),
+            ("every", json.Value.int(s.header.every)),
+            ("every_label", json.Value.str(interval_label(s.header.every))),
+            ("problems", strs(s.header.problems)),
+            ("enabled", json.Value.bool(is_enabled(e, s.id))),
+            ("running", json.Value.bool(e.running.contains_key(s.id))),
+            ("last", last),
+        ],
+    )
+}
+
+pub fn scripts_value(e: Engine) -> json.Value => json.Value.list(
+    e.scripts.map(fn(s) => script_value(e, s)),
+)
+
+/// A log entry as the page wants it.
+pub fn entry_value(x: LogEntry) -> json.Value {
+    return obj(
+        [
+            ("n", json.Value.int(x.n)),
+            ("at", json.Value.float(x.at)),
+            ("script", json.Value.str(x.script)),
+            ("name", json.Value.str(x.name)),
+            ("trigger", json.Value.str(x.trigger)),
+            ("kind", json.Value.str(x.kind)),
+            ("output", json.Value.str(x.output)),
+            ("error", json.Value.str(x.error)),
+            ("ms", json.Value.float(x.ms)),
+        ],
+    )
+}
+
+pub fn log_value(e: Engine) -> json.Value => json.Value.list(e.log.map(fn(x) => entry_value(x)))
+
+/// What the page gets for `scripts.list`.
+pub fn list_value(e: Engine) -> json.Value {
+    return obj(
+        [
+            ("scripts", scripts_value(e)),
+            ("log", log_value(e)),
+            ("dir", json.Value.str(SCRIPTS_DIR)),
+        ],
+    )
+}

@@ -10,6 +10,7 @@
 import * as L from "./mock-links.js";
 import * as S from "./mock-search.js";
 import { createMockRunner } from "./mock-code.js";
+import { createMockScripts } from "./mock-scripts.js";
 
 const SAMPLE = {
   "Welcome.md": "# Welcome to Quartz\n\nQuartz is a small, fast notes app. Your notes are plain **markdown** files in a folder.\n\n- Press `Ctrl+O` to jump to any note\n- Browse the file tree on the left\n- See [[Getting started]] for the basics\n\n> Notes are editable: changes save by themselves.\n",
@@ -97,7 +98,8 @@ export function createMockBackend(deliver) {
     const root = [];
     const byPath = new Map([["", { children: root }]]);
     const all = new Set(folders);
-    for (const p of files.keys()) for (let d = parentOf(p); d; d = parentOf(d)) all.add(d);
+    const shown = (p) => !p.split("/").some((x) => x.startsWith("."));
+    for (const p of files.keys()) if (shown(p)) for (let d = parentOf(p); d; d = parentOf(d)) all.add(d);
     for (const f of folders) for (let d = parentOf(f); d; d = parentOf(d)) all.add(d);
     function folder(path) {
       if (byPath.has(path)) return byPath.get(path);
@@ -108,7 +110,7 @@ export function createMockBackend(deliver) {
       return node;
     }
     for (const d of [...all].sort()) folder(d);
-    for (const p of [...files.keys()].sort()) {
+    for (const p of [...files.keys()].filter(shown).sort()) {
       const name = nameOf(p);
       const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
       folder(parentOf(p)).children.push({ name, path: p, kind: "file", ext });
@@ -205,7 +207,14 @@ export function createMockBackend(deliver) {
   const index = () => L.build(files);
 
   const runner = createMockRunner({ emit, listNotes: () => [...files.keys()].filter((p) => /\.md$/i.test(p) && !p.split("/").some((x) => x.startsWith("."))).sort() });
+  const scripts = createMockScripts({
+    files, emit,
+    isOpen: () => openVaultPath !== null,
+    write(path, text) { files.set(path, { text, mtime: nextMtime() }); emitTreeSoon(); },
+  });
+  scripts.seed();
   const handlers = {
+    ...Object.fromEntries(Object.entries(scripts.handlers).map(([k, fn]) => [k, k.startsWith("scripts.") ? (p) => { needVault(); return fn(p); } : fn])),
     "search.query"({ q = "", limit = 0, case: matchCase = false, word = false }) {
       needVault();
       if (typeof q !== "string") throw new Error("parameter `q` must be a string");
@@ -410,6 +419,31 @@ export function createMockBackend(deliver) {
       return null;
     },
   };
+
+  // Scripts that listen: the in-app actions fire their hooks after the answer (like the real backend).
+  const around = (method, after) => {
+    const fn = handlers[method];
+    handlers[method] = (p) => { const r = fn(p); after(p, r); return r; };
+  };
+  around("note.write", ({ path }, r) => {
+    if (r && r.conflict) return;
+    if (scripts.isScriptFile(path)) scripts.changed();
+    else if (/\.md$/i.test(path)) scripts.hook("note.saved", path);
+  });
+  around("note.create", (p, r) => { if (/\.md$/i.test(r.path)) scripts.hook("note.created", r.path); });
+  const moved = (p, r) => { if (r.path !== p.path && /\.md$/i.test(r.path)) scripts.hook("note.renamed", r.path, p.path); };
+  around("entry.rename", moved);
+  around("entry.move", moved);
+  const trashHandler = handlers["entry.trash"];
+  handlers["entry.trash"] = (p) => {
+    const gone = [...files.keys()].filter((f) => (f === p.path || f.startsWith(p.path + "/")) && /\.md$/i.test(f));
+    const r = trashHandler(p);
+    gone.forEach((f) => scripts.hook("note.deleted", f));
+    return r;
+  };
+  around("links.opened", ({ path }) => { if (/\.md$/i.test(path)) scripts.hook("note.opened", path); });
+  around("vault.open", () => scripts.reset());
+  around("vault.close", () => scripts.reset());
 
   // Changes made behind the UI's back (another program, a sync tool), with the watcher events they cause.
   const outside = {

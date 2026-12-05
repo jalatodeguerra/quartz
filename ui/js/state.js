@@ -1,5 +1,5 @@
 // Shared UI state plus a minimal topic based change notification.
-// Topics: "settings", "recent", "vault", "tree", "tabs", "active", "layout", "expanded", "dirty", "history", "rtab", "console".
+// Topics: "scripts", "scriptstatus", "settings", "recent", "vault", "tree", "tabs", "active", "layout", "expanded", "dirty", "history", "rtab", "console".
 
 export const state = {
   version: "",
@@ -17,7 +17,11 @@ export const state = {
   leftOpen: true,
   rightOpen: true,
   rightTab: "outline", // right panel: "outline" | "console"
-  pane: "files", // left panel: "files" | "search"
+  pane: "files", // left panel: "files" | "search" | "scripts"
+  scripts: [], // the vault's scripts (scripts.js): { id, file, name, palette, hotkey, hooks, every, enabled, ... }
+  scriptLog: [], // what the runs of scripts printed, oldest first
+  scriptStatus: new Map(), // script id -> the text it put in the status bar (app.status)
+  scriptConflicts: new Map(), // script id -> why its hotkey is not bound
 };
 
 const subs = new Map();
@@ -42,7 +46,18 @@ export function setTree(tree) {
       if (n.children) walk(n.children);
     }
   })(tree);
+  addScriptFiles();
   emit("tree");
+}
+
+/** The script files are hidden from the tree but open in tabs like notes, so they are known by path too. */
+export function addScriptFiles() {
+  for (const s of state.scripts) state.files.set(s.file, { name: s.id + ".colibri", path: s.file, kind: "file", ext: "colibri", script: true });
+}
+
+/** What scripts put in the status bar (`app.status`), joined. */
+export function scriptStatusText() {
+  return [...state.scriptStatus.values()].filter((t) => t).join("  ·  ");
 }
 
 export function fileTitle(path) {

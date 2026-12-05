@@ -173,3 +173,17 @@
 .cm-editor .run-out-body .fail { color: var(--danger); }
 .cm-editor .run-out-body .none { color: var(--faint); font-style: italic; }
 @keyframes run-pulse { 50% { opacity: 0.35; } }
+
+/* ---- Colibri completions and errors ---- */
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-code::before { content: "Colibri"; }
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-code { min-width: 280px; }
+.cm-editor .cm-tooltip-autocomplete.cm-menu-code .cm-completionLabel { font-family: var(--mono); font-size: 13px; }
+.cm-editor .cm-tooltip-autocomplete.cm-menu-code .cm-completionDetail { font-family: var(--mono); font-size: 11.5px; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cm-editor .cm-tooltip-autocomplete.cm-menu-code > ul > li::before { content: ""; flex: 0 0 8px; height: 8px; border-radius: 2px; background: var(--faint); }
+.cm-editor .cm-tooltip-autocomplete.cm-menu-code > ul > li:has(.cm-completionIcon-function)::before, .cm-editor .cm-tooltip-autocomplete.cm-menu-code > ul > li:has(.cm-completionIcon-method)::before { background: var(--syn-fn); }
+.cm-editor .cm-diag-error { text-decoration: underline wavy var(--danger); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+/* a .colibri file: code, not prose */
+.cm-editor.cm-codefile .cm-content { font-family: var(--mono); font-size: 0.9em; font-variant-ligatures: none; }
+.cm-editor.cm-codefile .cm-scroller { line-height: 1.65; }
+.cm-editor.cm-codefile .cm-gutters { padding-left: 8px; }
+.main.readable .cm-codefile .cm-content { max-width: none; }

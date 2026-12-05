@@ -1,9 +1,10 @@
 // Playwright smoke test for the Quartz UI against the in-memory mock backend.
-//   node tools/ui-smoke.mjs        (screenshots go to /tmp/quartz-shots-m7/)
+//   node tools/ui-smoke.mjs        (screenshots go to /tmp/quartz-shots-m7b/)
 // Covers the app shell, editing and files (milestone 3) and live preview, the editing helpers, folding
 // and the outline (milestone 4), and links (milestone 5): the backlinks pane, [[ completion, Ctrl+click,
 // back/forward and renaming with link updates, and search, tags and the command palette (milestone 6).
 // milestone 7: runnable colibri blocks (Run/Stop, Ctrl+Enter, selection), the console and its settings.
+// milestone 7, part 2: vault scripts (the pane, hooks, the palette, the editor tab), completions in blocks, and Tab.
 // Any console error fails the run.
 import { createRequire } from "node:module";
 import { createServer } from "node:http";
@@ -15,7 +16,7 @@ const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
 
 const ui = resolve(dirname(fileURLToPath(import.meta.url)), "../ui");
-const shots = "/tmp/quartz-shots-m7";
+const shots = "/tmp/quartz-shots-m7b";
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".txt": "text/plain", ".png": "image/png" };
 
 const server = createServer(async (req, res) => {
@@ -1600,6 +1601,174 @@ try {
   await p7.waitForFunction(() => window.__mock.settings.code_allow_write === false);
   await p7.keyboard.press("Escape");
   await p7.context().close();
+
+
+  // ---- milestone 7 part 2: vault scripts, completions, Tab -------------------------------------------------
+  step = "scripts: the pane lists the scripts with their badges";
+  const p8 = await newPage("?vault=1");
+  await p8.waitForSelector('#left .tnode[data-path="Welcome.md"]');
+  await p8.locator("#pane-scripts-btn").click();
+  await p8.waitForSelector("#script-list .sc-row");
+  check((await p8.locator("#script-list .sc-row").count()) === 2, "two sample scripts are listed");
+  const wcRow = p8.locator('#script-list .sc-row[data-id="word-count"]');
+  const dnRow = p8.locator('#script-list .sc-row[data-id="daily-note"]');
+  check((await wcRow.locator(".sc-name").innerText()) === "Word count", "the name comes from @name");
+  const hookBadges = await wcRow.locator(".sc-badge.hook").allInnerTexts();
+  check(hookBadges.join(",") === "note.opened,note.saved", "hook badges: " + hookBadges);
+  check((await dnRow.locator(".sc-badge.pal").innerText()) === "palette", "the daily note has a palette badge");
+  check((await wcRow.locator(".sc-last").innerText()) === "never run", "never run yet");
+  check(await p8.locator("#script-folder").isVisible() && await p8.locator("#script-new").isVisible(), "New script and Open scripts folder are there");
+  check((await p8.locator("#left .section-title").first().innerText()).toLowerCase().includes("scripts"), "the pane is titled Scripts");
+
+  step = "scripts: the switch turns a script off and on";
+  await wcRow.locator(".switch").click();
+  await p8.waitForSelector('#script-list .sc-row[data-id="word-count"].off');
+  check((await wcRow.locator(".switch").getAttribute("aria-checked")) === "false", "the switch is off");
+  await wcRow.locator(".switch").click();
+  await p8.waitForSelector('#script-list .sc-row[data-id="word-count"]:not(.off)');
+  const toggles = await mockCalls(p8, "scripts.toggle");
+  check(toggles.length === 2 && toggles[0].enabled === false && toggles[1].enabled === true, "toggle calls: " + JSON.stringify(toggles));
+
+  step = "scripts: Run now writes a log entry";
+  await dnRow.locator(".sc-run").click({ force: true });
+  await p8.waitForSelector("#script-log .sl-entry");
+  check((await p8.locator("#script-log .sl-entry").first().innerText()).includes("Daily note"), "the log names the script");
+  await p8.waitForFunction(() => {
+    const d = new Date();
+    const p2 = (n) => String(n).padStart(2, "0");
+    return document.querySelector(".tab.active")?.dataset.path === `Daily/${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}.md`;
+  });
+  check((await dnRow.locator(".sc-last").innerText()).startsWith("ok"), "the last run is shown as ok: " + (await dnRow.locator(".sc-last").innerText()));
+
+  step = "scripts: New script opens a Colibri tab";
+  await p8.locator("#script-new").click();
+  await p8.waitForSelector('.dialog[aria-label="New script"], .dialog');
+  await p8.locator("#ren-input").fill("Hello script");
+  await p8.keyboard.press("Enter");
+  await p8.waitForSelector('.tab.active[data-path=".colibri/scripts/hello-script.colibri"]');
+  await p8.waitForSelector(".cm-editor.cm-codefile .cm-content");
+  await p8.waitForFunction(() => document.querySelector(".cm-codefile .cm-content")?.innerText.includes("Hello from Hello script"));
+  const colourSet = await p8.evaluate(() => new Set([...document.querySelectorAll(".cm-codefile .cm-line span[class]")].map((e) => getComputedStyle(e).color)).size);
+  check(colourSet >= 3, "the script is highlighted as Colibri (" + colourSet + " colours)");
+  check((await p8.locator("#script-list .sc-row").count()) === 3, "the new script is in the list");
+  check((await p8.locator(".statusbar").innerText()).includes("Colibri"), "the status bar says Colibri");
+  check((await p8.locator(".cm-codefile .cm-fence-label, .cm-codefile .run-btn").count()) === 0, "no markdown widgets in a script");
+  await p8.screenshot({ path: `${shots}/script-editor.png` });
+
+  step = "scripts: editing the header re-reads the script";
+  await p8.evaluate(async () => {
+    const v = (await import("/js/editor.js")).shownView();
+    const src = '// @name Demo\n// @description Says hello twice.\n// @hotkey Ctrl+Alt+D\n// @palette\n// @on note.created\n// @every 10m\n\nimport app\n\nfn main() {\n    print("line one")\n    print("line two")\n    app.notify("demo ran")\n}\n';
+    v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: src }, userEvent: "input.type" });
+  });
+  await p8.waitForSelector('#script-list .sc-row[data-id="hello-script"] .sc-name:text("Demo")');
+  const demo = p8.locator('#script-list .sc-row[data-id="hello-script"]');
+  const demoBadges = (await demo.locator(".sc-badge").allInnerTexts()).join("|");
+  check(demoBadges === "palette|Ctrl+Alt+D|note.created|every 10m", "badges after the edit: " + demoBadges);
+  await demo.locator(".sc-run").click({ force: true });
+  await p8.waitForSelector("#script-log .sl-entry:has-text('line two')");
+  await p8.waitForSelector(".toast:has-text('demo ran')");
+  check((await demo.locator(".sc-last").innerText()).startsWith("ok"), "Demo ran ok");
+
+  step = "scripts: the hotkey and the palette";
+  await p8.locator(".cm-content").click();
+  const scriptRuns0 = (await mockCalls(p8, "scripts.run")).length;
+  await p8.keyboard.press("Control+Alt+d");
+  await p8.waitForFunction((n) => window.__mock.calls.filter((c) => c.method === "scripts.run").length > n, scriptRuns0);
+  const hot = (await mockCalls(p8, "scripts.run")).pop();
+  check(hot.id === "hello-script" && hot.trigger === "hotkey", "the hotkey runs the script: " + JSON.stringify(hot));
+  await p8.keyboard.press("Control+p");
+  await p8.waitForSelector('.dialog[aria-label="Command palette"]');
+  await p8.keyboard.type("Script:");
+  const palRows = await p8.locator(".pal-item").evaluateAll((n) => n.map((x) => x.innerText.replace(/\s+/g, " ")));
+  check(palRows.some((r) => r.includes("Script: Daily note")) && palRows.some((r) => r.includes("Script: Demo") && r.includes("Ctrl+Alt+D")), "the palette lists the scripts: " + JSON.stringify(palRows));
+  check(!palRows.some((r) => r.includes("Script: Word count")), "a script without @palette is not in the palette");
+  await p8.keyboard.press("Escape");
+  await p8.waitForSelector(".overlay", { state: "detached" });
+  await p8.locator("#script-log").scrollIntoViewIfNeeded();
+  await p8.locator("#left").screenshot({ path: `${shots}/scripts-pane.png` });
+  await p8.screenshot({ path: `${shots}/script-log.png` });
+
+  step = "scripts: a hook sets the status after a save";
+  await p8.evaluate(async () => (await import("/js/tabs.js")).openFile("Welcome.md"));
+  await p8.waitForSelector('.tab.active[data-path="Welcome.md"]');
+  const words = (t) => (t.match(/\S+/g) || []).length;
+  const welcome = await p8.evaluate(() => window.__mock.text("Welcome.md"));
+  await p8.waitForFunction((w) => document.querySelector(".statusbar .sb-script")?.textContent.includes(w), `${words(welcome)} words`);
+  await p8.evaluate(async () => (await import("/js/editor.js")).insertText(" one two three four five"));
+  await p8.waitForFunction((w) => document.querySelector(".statusbar .sb-script")?.textContent.includes(w), `${words(welcome) + 5} words`, { timeout: 8000 });
+  const hooks = await p8.evaluate(() => window.__mock.calls.filter((c) => c.method === "scripts.list").length);
+  check(hooks >= 1, "the page loaded the scripts");
+
+  step = "scripts: Clear empties the log";
+  if (!(await p8.locator("#script-clear").isVisible())) await p8.locator("#pane-scripts-btn").click();
+  await p8.locator("#script-clear").click();
+  await p8.waitForFunction(() => document.querySelectorAll("#script-log .sl-entry").length === 0);
+  check((await mockCalls(p8, "scripts.log.clear")).length === 1, "scripts.log.clear was called");
+
+  step = "completions: vault. in a colibri block";
+  await p8.keyboard.press("Control+n");
+  await p8.waitForSelector('.dialog[aria-label="Rename note"]');
+  await p8.keyboard.press("Enter");
+  await p8.waitForSelector(".overlay", { state: "detached" });
+  await p8.locator(".cm-content").click();
+  await p8.keyboard.type("```colibri\nimport vault\nlet x = vault.");
+  await p8.waitForSelector(".cm-tooltip-autocomplete.cm-menu-code");
+  const labels = await p8.locator(".cm-tooltip-autocomplete .cm-completionLabel").allInnerTexts();
+  check(["read", "write", "list", "exists", "today"].every((l) => labels.includes(l)), "vault. offers its functions: " + labels);
+  await p8.screenshot({ path: `${shots}/colibri-complete.png` });
+  await p8.keyboard.type("re");
+  await p8.waitForFunction(() => [...document.querySelectorAll(".cm-tooltip-autocomplete .cm-completionLabel")].map((e) => e.textContent).join() === "read");
+  await p8.keyboard.press("Enter");
+  check((await p8.evaluate(async () => (await import("/js/editor.js")).currentText())).includes("let x = vault.read"), "Enter accepts the completion");
+  await p8.keyboard.press("Escape");
+
+  step = "completions: also in a .colibri file";
+  await p8.evaluate(async () => (await import("/js/tabs.js")).openFile(".colibri/scripts/hello-script.colibri"));
+  await p8.waitForSelector('.tab.active[data-path=".colibri/scripts/hello-script.colibri"]');
+  await p8.evaluate(async () => { const v = (await import("/js/editor.js")).shownView(); v.dispatch({ changes: { from: v.state.doc.length, insert: "\nlet y = event." }, selection: { anchor: v.state.doc.length + 15 } }); v.focus(); });
+  await p8.keyboard.press("Control+Space");
+  await p8.waitForSelector(".cm-tooltip-autocomplete");
+  const evLabels = await p8.locator(".cm-tooltip-autocomplete .cm-completionLabel").allInnerTexts();
+  check(["name", "path", "old_path"].every((l) => evLabels.includes(l)), "event. offers its functions: " + evLabels);
+  await p8.keyboard.press("Escape");
+
+  step = "Tab inserts an indent while editing";
+  await p8.keyboard.press("Control+n");
+  await p8.waitForSelector('.dialog[aria-label="Rename note"]');
+  await p8.keyboard.press("Enter");
+  await p8.waitForSelector(".overlay", { state: "detached" });
+  check(!(await p8.locator(".tab.active").getAttribute("data-path")).startsWith("."), "New note while a script is open goes to the vault, not the hidden scripts folder");
+  await p8.locator(".cm-content").click();
+  const doc8 = () => p8.evaluate(async () => (await import("/js/editor.js")).currentText());
+  await p8.keyboard.type("- first item");
+  let d0 = await doc8();
+  await p8.keyboard.press("Tab");
+  let d1 = await doc8();
+  check(d1 !== d0, "Tab in the first list item changes the text: " + JSON.stringify(d1));
+  await p8.keyboard.press("Control+a");
+  await p8.keyboard.press("Delete");
+  await p8.keyboard.type("plain words");
+  d0 = await doc8();
+  await p8.keyboard.press("Tab");
+  d1 = await doc8();
+  check(d1 !== d0 && /\s/.test(d1.slice("plain words".length)), "Tab at the end of a paragraph inserts an indent: " + JSON.stringify(d1));
+  await p8.keyboard.press("Control+a");
+  await p8.keyboard.press("Delete");
+  await p8.keyboard.type("- a");
+  await p8.waitForTimeout(300);
+  await p8.keyboard.press("Enter");
+  await p8.keyboard.type("b");
+  await p8.keyboard.press("Tab");
+  check((await doc8()) === "- a\n  - b", "Tab in the second item still nests it: " + JSON.stringify(await doc8()));
+  await p8.keyboard.press("Control+a");
+  await p8.keyboard.press("Delete");
+  await p8.keyboard.type("```colibri\nlet a = 1");
+  d0 = await doc8();
+  await p8.keyboard.press("Tab");
+  d1 = await doc8();
+  check(d1 !== d0, "Tab in a code block inserts an indent: " + JSON.stringify(d1));
+  await p8.context().close();
 
   step = "selftest flow";
   const page2 = await newPage("?selftest");

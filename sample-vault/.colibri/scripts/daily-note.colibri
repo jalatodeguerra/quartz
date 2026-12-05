@@ -1,0 +1,15 @@
+// @name Daily note
+// @description Opens today's note in Daily/, and makes it first when it is missing.
+// @palette
+
+import app
+import vault
+
+fn main() -> Result[()] {
+    let note = "Daily/{vault.today()}.md"
+    if !vault.exists(note) {
+        vault.write(note, "# {vault.today()}\n\n")?
+    }
+    app.open(note)
+    return ok(())
+}

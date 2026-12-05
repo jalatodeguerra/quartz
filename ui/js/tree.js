@@ -6,9 +6,10 @@ import { openFile } from "./tabs.js";
 import { toggleLeft } from "./panels.js";
 import { menuAt } from "./menu.js";
 import { initSearch } from "./search.js";
+import { initScripts } from "./scripts.js";
 import { createNote, createFolder, renameEntry, moveEntry, trashEntry, canMoveTo, doMove, defaultFolder } from "./fileops.js";
 
-let treeBox, titleEl, filesPane, searchPane, vaultName, headActions;
+let treeBox, titleEl, filesPane, searchPane, scriptsPane, vaultName, headActions;
 let dragPath = null; // path of the entry being dragged (dataTransfer is not readable during dragover)
 let leaveVaultHook = () => {};
 
@@ -23,6 +24,8 @@ export function initTree() {
   filesPane = el("div.panel-body", {}, treeBox);
   searchPane = el("div.panel-body", { hidden: true });
   initSearch(searchPane);
+  scriptsPane = el("div.panel-body", { id: "scripts-pane", hidden: true });
+  initScripts(scriptsPane);
   vaultName = el("span.name");
   left.replaceChildren(
     el("div.panel-head", {}, titleEl,
@@ -33,6 +36,7 @@ export function initTree() {
         el("button.ic.ic-28", { "aria-label": "Collapse left panel", title: "Collapse left panel", onclick: () => toggleLeft(false), html: icon("panel-left-close") }))),
     filesPane,
     searchPane,
+    scriptsPane,
     el("div.panel-foot", {},
       el("button.row.vault-btn", { title: "Switch vault", "aria-label": "Switch vault", onclick: () => leaveVaultHook() },
         el("span", { style: "display:flex", html: icon("vault", 15) }), vaultName, el("span", { style: "display:flex", html: icon("switch", 12, "", 2) }))),
@@ -58,8 +62,9 @@ function showPane() {
   if (!filesPane) return;
   const files = state.pane === "files";
   filesPane.hidden = !files;
-  searchPane.hidden = files;
-  titleEl.textContent = files ? "Files" : "Search";
+  searchPane.hidden = state.pane !== "search";
+  scriptsPane.hidden = state.pane !== "scripts";
+  titleEl.textContent = files ? "Files" : state.pane === "scripts" ? "Scripts" : "Search";
   headActions.hidden = !files;
 }
 

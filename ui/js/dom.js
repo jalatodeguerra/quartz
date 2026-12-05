@@ -82,7 +82,9 @@ export async function copyText(text) {
 /** Opens the OS file manager on a vault-relative entry. */
 export async function revealEntry(path) {
   try {
-    await request("entry.reveal", { path });
+    // Scripts live in a hidden folder: the backend has a call of its own for it.
+    if (path.startsWith(".colibri/")) await request("scripts.reveal", {});
+    else await request("entry.reveal", { path });
   } catch (e) {
     toast("Could not open the file manager: " + e.message);
   }

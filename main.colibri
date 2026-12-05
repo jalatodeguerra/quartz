@@ -15,6 +15,7 @@ import fsutil
 import os
 import path
 import protocol
+import scripts
 import shell
 import time
 
@@ -40,6 +41,7 @@ fn pump(win: shell.Window, app: protocol.App) {
         }
         protocol.poll_watcher(app)
         protocol.poll_runner(app)
+        protocol.poll_scripts(app)
         protocol.index_step(app)
         protocol.poll_links(app)
         while !app.events.is_empty() {
@@ -102,6 +104,12 @@ fn main() -> Result[()] {
         copy = some(dir)
         let target = path.join(dir, path.file_name(source) or "vault")
         fsutil.copy_tree(source, target)?
+        // The copy leaves out names that start with a dot; the vault's scripts live in one.
+        let scripts_from = path.join(source, scripts.SCRIPTS_DIR)
+        if fs.exists(scripts_from) {
+            fs.create_dir(path.join(target, ".colibri"))?
+            fsutil.copy_tree(scripts_from, path.join(target, scripts.SCRIPTS_DIR))?
+        }
         vault_arg = some(target)
     }
 

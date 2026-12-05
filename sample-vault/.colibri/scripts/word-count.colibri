@@ -1,0 +1,32 @@
+// @name Word count
+// @description Shows the number of words of the open note in the status bar.
+// @on note.opened
+// @on note.saved
+
+import app
+import event
+import vault
+
+/// Counts the words of a text: runs of characters between white space.
+fn count_words(text: str) -> int {
+    let mut n = 0
+    let mut inside = false
+    for c in text.chars() {
+        if c.is_whitespace() {
+            inside = false
+        } else if !inside {
+            inside = true
+            n += 1
+        }
+    }
+    return n
+}
+
+fn main() -> Result[()] {
+    let note = event.path() or {
+        return ok(())
+    }
+    let words = count_words(vault.read(note)?)
+    app.status("{words} words")
+    return ok(())
+}

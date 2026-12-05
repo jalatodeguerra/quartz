@@ -8,6 +8,7 @@ import {
 import { FENCE_LANGUAGES } from "./md-lang.js";
 import { linkSource, linkContext } from "./linkcomplete.js";
 import { tagSource, tagContext } from "./tagcomplete.js";
+import { colibriComplete, colibriContext } from "./colibri-complete.js";
 
 // ---- context -------------------------------------------------------------------------------------------------
 
@@ -122,7 +123,7 @@ function fenceSource(context) {
 }
 
 const completion = autocompletion({
-  override: [slashSource, fenceSource, linkSource, tagSource],
+  override: [slashSource, fenceSource, linkSource, tagSource, colibriComplete(false)],
   icons: false,
   defaultKeymap: true,
   maxRenderedOptions: 30,
@@ -130,6 +131,7 @@ const completion = autocompletion({
     const link = linkContext(state, state.selection.main.head);
     if (link) return link.kind === "heading" ? "cm-menu-heading" : "cm-menu-link";
     if (tagContext(state, state.selection.main.head)) return "cm-menu-tag";
+    if (colibriContext(state, state.selection.main.head)) return "cm-menu-code";
     const line = state.doc.lineAt(state.selection.main.head);
     return /^[ \t]*\//.test(line.text) ? "cm-menu-slash" : "cm-menu-fence";
   },
@@ -226,14 +228,18 @@ function shiftList(view, direction) {
     if (direction < 0 && indent === 0) continue;
     changes.push({ from: line.from, to: line.from + m[1].length, insert: " ".repeat(target) });
   }
-  if (changes.length) view.dispatch({ changes, userEvent: "input.indent" });
+  // Nothing to nest under (the first item) or nowhere to go out to: the key is left to the caller, which
+  // types a tab at the cursor, so that Tab never does nothing.
+  if (!changes.length) return false;
+  view.dispatch({ changes, userEvent: "input.indent" });
   return true;
 }
 
 const listKeys = keymap.of([
   {
     key: "Tab",
-    // Outside lists: a tab character at the cursor, or indent the selected lines (like any editor).
+    // In a list: nest the item. Anywhere else, or when an item cannot nest: a tab character at the cursor, or
+    // indent the selected lines (like any editor).
     run: (view) => shiftList(view, 1) || insertTab(view),
   },
   {

@@ -1,7 +1,7 @@
 // UI side of the self-test flow (colibri run . -- --selftest): drives the real UI through its normal code
 // paths, then reports with selftest.done {ok, detail}. Any exception means ok: false.
 import { request } from "./backend.js";
-import { state, setTree } from "./state.js";
+import { state, setTree, scriptStatusText } from "./state.js";
 import { waitFor } from "./dom.js";
 import { currentText, insertText, isDirty, shownPath, shownView } from "./editor.js";
 import { runCommand } from "./commands.js";
@@ -66,6 +66,9 @@ export async function runSelftest({ note }) {
 
     // 10. Milestone 7: runnable colibri blocks, the output widget, the console.
     await colibriInNotes();
+
+    // 11. Milestone 7 part 2: vault scripts (hooks, the palette, the app API) and completions.
+    await vaultScripts();
     result = { ok: true, detail: "ui selftest passed" };
   } catch (e) {
     result = { ok: false, detail: String(e && e.message ? e.message : e) };
@@ -393,4 +396,40 @@ async function runBlockAndWait(needle, what) {
     const info = `sel=${v.state.selection.main.head} stop=${document.querySelectorAll(".cm-content .run-btn.stop").length} runbtns=${document.querySelectorAll(".cm-content .run-btn.run").length} con=${JSON.stringify(consoleText().slice(-200))}`;
     throw new Error(e.message + " (widgets: " + seen.join(" | ") + "; " + info + ")");
   }
+}
+
+/** Vault scripts: the word count follows saves, the daily-note script is in the palette, completions come from the server. */
+async function vaultScripts() {
+  await waitFor(() => state.scripts.some((s) => s.id === "word-count") && state.scripts.some((s) => s.id === "daily-note"), "the two sample scripts in the list", 8000);
+  const wc = state.scripts.find((s) => s.id === "word-count");
+  assert(wc.enabled && wc.hooks.includes("note.saved") && wc.hooks.includes("note.opened"), "the word count listens to note.opened and note.saved");
+  assert(state.scripts.find((s) => s.id === "daily-note").palette, "the daily note is a palette script");
+
+  // 1. Opening a note runs the word count; saving a changed note runs it again with the new count.
+  const note = "Ideas.md";
+  openFile(note);
+  await waitFor(() => shownPath() === note, "Ideas.md in the editor");
+  const count = () => (currentText().match(/\S+/g) || []).length;
+  await waitFor(() => scriptStatusText() === `${count()} words`, "the word count of the opened note in the status bar", 10000);
+  insertText(" alpha beta gamma");
+  const expected = count();
+  await waitFor(() => !isDirty(note), "the autosave of Ideas.md", 5000);
+  await waitFor(() => scriptStatusText() === `${expected} words`, `"${expected} words" in the status bar after the save`, 10000);
+  assert(document.querySelector(".statusbar .sb-script") && document.querySelector(".statusbar .sb-script").textContent.includes(`${expected} words`), "the status bar shows the script's text");
+  await waitFor(() => state.scriptLog.some((e) => e.script === "word-count" && e.kind === "ok"), "an ok entry in the script log");
+
+  // 2. The daily note: a palette script that makes today's note when it is missing, and opens it.
+  const d = new Date();
+  const p2 = (n) => String(n).padStart(2, "0");
+  const today = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+  const daily = `Daily/${today}.md`;
+  assert(!state.files.has(daily), "today's note should not exist yet");
+  assert(runCommand("script:daily-note"), "the daily note script should be in the command palette");
+  await waitFor(() => state.active === daily, `${daily} to be created and opened`, 10000);
+  await waitFor(() => shownPath() === daily && currentText().includes(`# ${today}`), "today's note to show its heading");
+
+  // 3. The language server: `vault.` completes with the module's functions.
+  const source = "import vault\n\nfn main() {\n    vault.";
+  const items = await request("code.complete", { source, offset: source.length });
+  assert(Array.isArray(items) && items.some((i) => i.label === "read"), "code.complete after `vault.` offers read, got " + JSON.stringify((items || []).slice(0, 5)));
 }

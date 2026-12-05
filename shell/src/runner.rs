@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -58,6 +58,41 @@ struct VaultCfg {
     /// The vault folder (canonical), none when no vault is open.
     root: Option<PathBuf>,
     allow_write: bool,
+    /// Where the `app` module's calls go (the same event stream as the output).
+    events: Sender<String>,
+    /// Who is running now and why: what the `event` and `app` modules answer from.
+    ctx: RunCtx,
+}
+
+/// The context of a run: its id (the `app` events carry it), the event that started it (`event.name()`
+/// and friends) and the clock's offset from UTC (`vault.today()`).
+#[derive(Clone, Default)]
+struct RunCtx {
+    id: String,
+    event: String,
+    path: String,
+    old_path: String,
+    /// Seconds east of UTC.
+    tz: i64,
+    /// How many `app` calls this run made (a script in a loop must not flood the page).
+    app_calls: u32,
+}
+
+/// The most `app.notify` / `app.status` / `app.open` calls one run may make.
+const MAX_APP_CALLS: u32 = 50;
+
+impl RunCtx {
+    /// The context from the JSON text Colibri passes (`{"event":..,"path":..,"old_path":..,"tz":..}`); anything missing is empty.
+    fn parse(id: &str, json: &str) -> RunCtx {
+        let mut ctx = RunCtx { id: id.to_string(), ..RunCtx::default() };
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(json) {
+            let text = |k: &str| map.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            ctx.event = text("event");
+            ctx.path = text("path");
+            ctx.old_path = text("old_path");
+        }
+        ctx
+    }
 }
 
 type SharedCfg = Arc<Mutex<VaultCfg>>;
@@ -91,6 +126,8 @@ pub struct Runner {
     running: Running,
     /// The console's thread, started by the first `repl_eval`.
     session: Mutex<Option<(Sender<SessionMsg>, SharedCfg)>>,
+    /// Seconds east of UTC, for `vault.today()`.
+    tz: Arc<AtomicI64>,
 }
 
 #[colibri::export]
@@ -98,7 +135,12 @@ impl Runner {
     /// A runner with nothing running.
     pub fn start() -> Runner {
         let (events_tx, events) = mpsc::channel();
-        Runner { events_tx, events, running: Arc::default(), session: Mutex::new(None) }
+        Runner { events_tx, events, running: Arc::default(), session: Mutex::new(None), tz: Arc::default() }
+    }
+
+    /// Tells the runner how far the user's clock is from UTC (seconds east), so that `vault.today()` is the local date.
+    pub fn set_timezone(&self, seconds_east: i64) {
+        self.tz.store(seconds_east.clamp(-18 * 3600, 18 * 3600), Ordering::SeqCst);
     }
 
     /// Queues `source` as a program in a new Vm and returns at once. `id` names the run in the events
@@ -113,8 +155,25 @@ impl Runner {
         timeout_secs: i64,
         allow_write: bool,
     ) -> Result<(), String> {
+        self.run_script(id, source, vault_root, timeout_secs, allow_write, "{\"event\":\"block\"}")
+    }
+
+    /// Like `run`, for a vault script: `context` is JSON text with what started it (`{"event":"note.saved",
+    /// "path":"Note.md","old_path":""}`: what `event.name()`, `event.path()` and `event.old_path()` answer); every field may be left out. Its `app` calls arrive as
+    /// `{"id":..,"kind":"app","action":"notify"|"status"|"open","text":..}` events.
+    pub fn run_script(
+        &self,
+        id: &str,
+        source: &str,
+        vault_root: &str,
+        timeout_secs: i64,
+        allow_write: bool,
+        context: &str,
+    ) -> Result<(), String> {
         let control = self.register(id)?;
-        let cfg = new_cfg(vault_root, allow_write);
+        let mut ctx = RunCtx::parse(id, context);
+        ctx.tz = self.tz.load(Ordering::SeqCst);
+        let cfg = new_cfg(vault_root, allow_write, &self.events_tx, ctx);
         let timeout = timeout_of(timeout_secs);
         let (id, source) = (id.to_string(), source.to_string());
         let (events, running) = (self.events_tx.clone(), self.running.clone());
@@ -175,6 +234,7 @@ impl Runner {
             }
             let (tx, cfg) = session.as_ref().expect("the session was just started");
             set_cfg(cfg, vault_root, allow_write);
+            cfg.lock().unwrap_or_else(|p| p.into_inner()).ctx.tz = self.tz.load(Ordering::SeqCst);
             tx.clone()
         };
         let msg = SessionMsg::Eval { id: id.to_string(), input: input.to_string(), timeout, control };
@@ -234,7 +294,7 @@ impl Runner {
 
     fn start_session(&self, vault_root: &str, allow_write: bool) -> Result<(Sender<SessionMsg>, SharedCfg), String> {
         let (tx, rx) = mpsc::channel::<SessionMsg>();
-        let cfg = new_cfg(vault_root, allow_write);
+        let cfg = new_cfg(vault_root, allow_write, &self.events_tx, RunCtx { event: "console".into(), ..RunCtx::default() });
         let thread_cfg = cfg.clone();
         let (events, running) = (self.events_tx.clone(), self.running.clone());
         std::thread::Builder::new()
@@ -483,8 +543,8 @@ impl Watch {
 // The `vault` module
 // ---------------------------------------------------------------------------------------------
 
-fn new_cfg(vault_root: &str, allow_write: bool) -> SharedCfg {
-    let cfg = Arc::new(Mutex::new(VaultCfg { root: None, allow_write }));
+fn new_cfg(vault_root: &str, allow_write: bool, events: &Sender<String>, ctx: RunCtx) -> SharedCfg {
+    let cfg = Arc::new(Mutex::new(VaultCfg { root: None, allow_write, events: events.clone(), ctx }));
     set_cfg(&cfg, vault_root, allow_write);
     cfg
 }
@@ -565,7 +625,76 @@ fn register_vault(vm: &mut colibri::Vm, cfg: &SharedCfg) -> Result<(), colibri::
     m.register_fn_named("now", [], || -> i64 {
         SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
     })?;
+    // Today's date where the user is (the page tells the app its UTC offset).
+    let c = cfg.clone();
+    m.register_fn_named("today", [], move || -> String {
+        let tz = c.lock().unwrap_or_else(|p| p.into_inner()).ctx.tz;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        civil_date(now + tz)
+    })?;
+    register_script_api(vm, cfg)
+}
+
+/// `YYYY-MM-DD` of a unix time already shifted to local time.
+fn civil_date(local_secs: i64) -> String {
+    let days = local_secs.div_euclid(86_400);
+    // Howard Hinnant's days-to-civil.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// The `event` module (what started this run) and the `app` module (what a script may ask of the page).
+fn register_script_api(vm: &mut colibri::Vm, cfg: &SharedCfg) -> Result<(), colibri::Error> {
+    let c = cfg.clone();
+    let mut m = vm.module("event");
+    m.register_fn_named("name", [], move || -> String { c.lock().unwrap_or_else(|p| p.into_inner()).ctx.event.clone() })?;
+    let c = cfg.clone();
+    m.register_fn_named("path", [], move || -> Option<String> {
+        let path = c.lock().unwrap_or_else(|p| p.into_inner()).ctx.path.clone();
+        if path.is_empty() { None } else { Some(path) }
+    })?;
+    let c = cfg.clone();
+    m.register_fn_named("old_path", [], move || -> Option<String> {
+        let path = c.lock().unwrap_or_else(|p| p.into_inner()).ctx.old_path.clone();
+        if path.is_empty() { None } else { Some(path) }
+    })?;
+    let mut m = vm.module("app");
+    for (name, action) in [("notify", "notify"), ("status", "status"), ("open", "open")] {
+        let c = cfg.clone();
+        m.register_fn_named(name, ["text"], move |text: String| {
+            let mut cfg = c.lock().unwrap_or_else(|p| p.into_inner());
+            cfg.ctx.app_calls += 1;
+            if cfg.ctx.app_calls > MAX_APP_CALLS {
+                return;
+            }
+            let json = format!(
+                "{{\"id\":{},\"kind\":\"app\",\"action\":\"{action}\",\"text\":{}}}",
+                jstr(&cfg.ctx.id),
+                jstr(&text)
+            );
+            let _ = cfg.events.send(json);
+        })?;
+    }
     Ok(())
+}
+
+/// The interface (`.cbi`) text of each module the runner adds to the standard library, as `(module, text)`:
+/// what the completion server is told about.
+pub(crate) fn interface_texts() -> Result<Vec<(String, String)>, String> {
+    let (tx, _rx) = mpsc::channel();
+    let cfg = new_cfg("", true, &tx, RunCtx::default());
+    let mut vm = colibri::Vm::builder().build();
+    register_vault(&mut vm, &cfg).map_err(|e| format!("cannot describe the vault module: {e:?}"))?;
+    Ok(["vault", "event", "app"].iter().map(|name| (name.to_string(), vm.module(name).interface_text())).collect())
 }
 
 fn root_of(cfg: &SharedCfg) -> Result<PathBuf, String> {
@@ -709,6 +838,11 @@ fn session_thread(rx: Receiver<SessionMsg>, cfg: SharedCfg, events: Sender<Strin
                         }
                     }
                     let s = session.as_mut().expect("the session exists");
+                    {
+                        let mut c = cfg.lock().unwrap_or_else(|p| p.into_inner());
+                        c.ctx.id = id.clone();
+                        c.ctx.app_calls = 0;
+                    }
                     s.stop.store(false, Ordering::SeqCst);
                     let watch = Watch::start(&id, &control, &s.stop, timeout, &out, &err, &events);
                     s.vm.set_instruction_budget(Some(STEPS_PER_SECOND.saturating_mul(timeout.as_secs().max(1))));

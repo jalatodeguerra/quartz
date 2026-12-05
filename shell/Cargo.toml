@@ -22,3 +22,8 @@ notify = "9"
 # `.engine/colibri` to it).
 colibri-std = { path = "../.engine/colibri/crates/colibri-std" }
 colibri-syntax = { path = "../.engine/colibri/crates/colibri-syntax" }
+# The completions and diagnostics of the Colibri language server, run in this process (`complete.rs`), and
+# the JSON the context of a script run arrives in.
+colibri-lsp = { path = "../.engine/colibri/crates/colibri-lsp" }
+lsp-server = "0.7"
+serde_json = "1"
