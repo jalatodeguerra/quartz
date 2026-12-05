@@ -10,7 +10,7 @@
 //     {"event": "name", "data": {...}}                            unsolicited (see `event`)
 //
 // Methods: app.ready, app.pick_folder, vault.open, vault.close, vault.tree, note.read, note.write,
-// note.create, folder.create, entry.rename, entry.move, entry.trash, entry.reveal, settings.set,
+// note.create, folder.create, entry.rename, entry.move, entry.trash, entry.reveal, app.open_url, settings.set,
 // workspace.save, recent.remove, selftest.done and (self-test only) selftest.touch. An unknown
 // method, a missing or wrong parameter, or a failing handler all end in an `error` answer; nothing
 // here panics on bad input. All paths are vault-relative with `/` (vault.validate_rel), and the
@@ -24,6 +24,10 @@
 //   entry.move {path, to_folder}         -> {path, tree}
 //   entry.trash {path}                   -> {tree}         (moved to `<vault>/.trash/<path>`)
 //   entry.reveal {path}                  -> null           (shows it in the system's file manager)
+//   app.open_url {url}                   -> null           (http, https or mailto only: the system's browser)
+//
+// Images and other files of the open vault reach the page through the window's own `quartz` protocol:
+// `/vault/<vault-relative path>` (see Window.set_vault_root in shell/), not through these messages.
 //
 // Events, sent when someone else changes the vault (the watcher, see `poll_watcher`):
 //   note.changed {path, text?, mtime}    a .md/.txt file changed; `text` is left out above 5 MB
@@ -63,6 +67,9 @@ pub class App {
     live: bool
     /// Watches the open vault (only when `live`).
     watcher: shell.Watcher?
+    /// The window, once it exists (main.colibri sets it): the vault folder is announced to its
+    /// protocol handler so the page can load images from the vault.
+    window: shell.Window?
     /// The notes this app wrote or already announced, by modification time (changes.colibri).
     writes: changes.Own
     /// The tree last given to the page, as JSON text: `tree.changed` is sent when it differs.
@@ -83,6 +90,7 @@ pub fn new_app(selftest: bool) -> App {
         events: [],
         live: false,
         watcher: none,
+        window: none,
         writes: changes.new_own(),
         last_tree: "",
     }
@@ -195,6 +203,20 @@ fn vault_value(v: vault.Vault) -> Result[json.Value] {
     )
 }
 
+/// Tells the window which folder `/vault/...` URLs are served from ("" when no vault is open).
+pub fn announce_vault_root(app: App) {
+    let w = app.window or {
+        return
+    }
+    let mut root = ""
+    if let some(v) = app.current {
+        root = path.from_native(v.path)
+    }
+    w.set_vault_root(root) or |e| {
+        print("cannot share the vault with the window: {e}")
+    }
+}
+
 /// Opens the vault at `p` (an absolute path) and makes it the first of the recent list.
 pub fn open_vault(app: App, p: str) -> Result[vault.Vault] {
     if !path.is_absolute(path.from_native(p)) {
@@ -205,6 +227,7 @@ pub fn open_vault(app: App, p: str) -> Result[vault.Vault] {
     app.writes = changes.new_own()
     app.last_tree = tree_text(v)
     start_watching(app, v)
+    announce_vault_root(app)
     app.recent = config.recent_add(app.recent, p, time.unix())
     // The vault is open even when the list cannot be saved.
     save_config(app) or |e| {
@@ -379,6 +402,15 @@ fn reap(child: process.Child) {
     }
 }
 
+fn open_url(app: App, params: json.Value) -> Result[json.Value] {
+    let (program, argv) = fileops.open_url_command(str_param(params, "url")?)?
+    if app.live {
+        let child = process.spawn(program, argv).context("cannot start `{program}`")?
+        let _ = go reap(child)
+    }
+    return ok(json.Value.null())
+}
+
 fn reveal(app: App, v: vault.Vault, rel: str) -> Result[json.Value] {
     let (program, argv) = fileops.reveal_command(v, rel)?
     if app.live {
@@ -419,6 +451,7 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
     } else if method == "vault.close" {
         app.current = none
         app.watcher = none
+        announce_vault_root(app)
         return ok(json.Value.null())
     } else if method == "vault.tree" {
         let v = need_vault(app)?
@@ -483,6 +516,8 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
     } else if method == "entry.reveal" {
         let v = need_vault(app)?
         return reveal(app, v, str_param(params, "path")?)
+    } else if method == "app.open_url" {
+        return open_url(app, params)
     } else if method == "selftest.touch" {
         return selftest_touch(app, params)
     } else if method == "settings.set" {

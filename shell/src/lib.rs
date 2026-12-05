@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use colibri_runtime as colibri;
@@ -51,7 +51,17 @@ pub struct Window {
     proxy: EventLoopProxy<UiEvent>,
     /// Cleared by the UI thread when the event loop has ended.
     open: Arc<AtomicBool>,
+    /// The open vault's folder (canonical), shared with the protocol handler. `/vault/<path>`
+    /// requests are served from it; none while no vault is open.
+    vault_root: VaultRoot,
 }
+
+/// The folder `/vault/...` URLs are served from, shared between the script's thread and the UI
+/// thread's protocol handler.
+type VaultRoot = Arc<Mutex<Option<PathBuf>>>;
+
+/// The URL path prefix under which vault files are served (everything else comes from the UI folder).
+const VAULT_PREFIX: &str = "/vault/";
 
 #[colibri::export]
 impl Window {
@@ -71,13 +81,15 @@ impl Window {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<EventLoopProxy<UiEvent>, String>>();
         let open = Arc::new(AtomicBool::new(true));
         let open_flag = open.clone();
+        let vault_root: VaultRoot = Arc::new(Mutex::new(None));
+        let handler_root = vault_root.clone();
 
         let spawned = std::thread::Builder::new()
             .name("quartz-ui".into())
             .spawn(move || {
                 // A panic here must end this thread only, never the VM.
                 let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_ui(title, root, width, height, inbox_tx, &ready_tx);
+                    run_ui(title, root, handler_root, width, height, inbox_tx, &ready_tx);
                 }));
                 if ran.is_err() {
                     let _ = ready_tx.send(Err("the UI thread panicked".into()));
@@ -89,7 +101,7 @@ impl Window {
         }
 
         match ready_rx.recv_timeout(OPEN_TIMEOUT) {
-            Ok(Ok(proxy)) => Ok(Window { inbox, proxy, open }),
+            Ok(Ok(proxy)) => Ok(Window { inbox, proxy, open, vault_root }),
             Ok(Err(message)) => Err(message),
             Err(_) => Err("the window did not come up in time".into()),
         }
@@ -111,6 +123,24 @@ impl Window {
         self.proxy
             .send_event(UiEvent::Eval(script))
             .map_err(|_| "the window is closed".to_string())
+    }
+
+    /// Sets the folder that `quartz://localhost/vault/<path>` (on Windows
+    /// `http://quartz.localhost/vault/<path>`) is served from, so the page can show the vault's
+    /// images. An empty `path` clears it. An `err` when the folder does not exist.
+    pub fn set_vault_root(&self, path: &str) -> Result<(), String> {
+        let root = if path.is_empty() {
+            None
+        } else {
+            let canonical = std::fs::canonicalize(path)
+                .map_err(|e| format!("cannot open the vault folder `{path}`: {e}"))?;
+            if !canonical.is_dir() {
+                return Err(format!("`{path}` is not a folder"));
+            }
+            Some(canonical)
+        };
+        *self.vault_root.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = root;
+        Ok(())
     }
 
     /// Whether the window is still there. False once the user closed it (or `close` ran).
@@ -136,6 +166,7 @@ impl Drop for Window {
 fn run_ui(
     title: String,
     root: PathBuf,
+    vault_root: VaultRoot,
     width: f64,
     height: f64,
     inbox: mpsc::Sender<String>,
@@ -159,7 +190,7 @@ fn run_ui(
     };
 
     let webview_builder = WebViewBuilder::new()
-        .with_custom_protocol("quartz".into(), move |_id, request| serve(&root, &request))
+        .with_custom_protocol("quartz".into(), move |_id, request| serve(&root, &vault_root, &request))
         .with_ipc_handler(move |request| {
             // The receiver is gone when the script dropped the window: nothing to tell.
             let _ = inbox.send(request.into_body());
@@ -211,8 +242,9 @@ fn run_ui(
     // The webview and the window drop here, before the flag says "closed".
 }
 
-/// Answers a request of the `quartz` protocol with a file under `root`.
-fn serve(root: &Path, request: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
+/// Answers a request of the `quartz` protocol: `/vault/<path>` with a file of the open vault, anything
+/// else with a file under `root` (the UI folder).
+fn serve(root: &Path, vault_root: &VaultRoot, request: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     let respond = |status: u16, mime: &str, body: Vec<u8>| {
         Response::builder()
             .status(status)
@@ -222,7 +254,15 @@ fn serve(root: &Path, request: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>
             .body(Cow::Owned(body))
             .expect("a response with valid headers")
     };
-    let Some(file) = resolve(root, request.uri().path()) else {
+    let path = request.uri().path();
+    let file = if let Some(rest) = path.strip_prefix(VAULT_PREFIX) {
+        let vault = vault_root.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+        // Dot folders (`.colibri`, `.trash`, `.git`) are the app's and the user's business, not the page's.
+        vault.and_then(|vault| resolve_in(&vault, rest, false))
+    } else {
+        resolve_in(root, path.trim_start_matches('/'), true)
+    };
+    let Some(file) = file else {
         return respond(404, "text/plain; charset=utf-8", b"not found".to_vec());
     };
     match std::fs::read(&file) {
@@ -231,25 +271,36 @@ fn serve(root: &Path, request: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>
     }
 }
 
-/// The file a URL path names, if it is a file inside `root` (already canonical).
-/// `/` is `index.html`. Anything that climbs out of `root` is refused, whether by `..`, a
-/// drive letter, or a symlink (the canonical path is checked, not only the text).
-fn resolve(root: &Path, url_path: &str) -> Option<PathBuf> {
+/// The file a (percent-encoded) relative URL path names, if it is a file inside `root` (already
+/// canonical). An empty path is `index.html` when `allow_hidden` (the UI folder) and nothing
+/// otherwise. Anything that climbs out of `root` is refused, whether by `..`, a drive letter, or a
+/// symlink (the canonical path is checked, not only the text). Unless `allow_hidden`, a path with a
+/// part that starts with `.` is refused too, both as written and after links are resolved.
+fn resolve_in(root: &Path, url_path: &str, allow_hidden: bool) -> Option<PathBuf> {
     let decoded = percent_decode(url_path)?;
     let relative = decoded.trim_start_matches('/');
-    let relative = if relative.is_empty() { "index.html" } else { relative };
-    if relative.contains('\\') || relative.contains('\0') {
+    let relative = if relative.is_empty() && allow_hidden { "index.html" } else { relative };
+    if relative.is_empty() || relative.contains('\\') || relative.contains('\0') {
         return None;
     }
     let mut candidate = root.to_path_buf();
     for component in Path::new(relative).components() {
         match component {
-            Component::Normal(part) => candidate.push(part),
+            Component::Normal(part) => {
+                if !allow_hidden && part.to_string_lossy().starts_with('.') {
+                    return None;
+                }
+                candidate.push(part)
+            }
             _ => return None, // `..`, `.`, a root or a drive prefix
         }
     }
     let canonical = std::fs::canonicalize(candidate).ok()?;
-    (canonical.starts_with(root) && canonical.is_file()).then_some(canonical)
+    let inside = canonical.strip_prefix(root).ok()?;
+    if !allow_hidden && inside.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
+        return None; // a link into a dot folder
+    }
+    canonical.is_file().then_some(canonical)
 }
 
 /// Decodes `%XX` escapes; `None` when the result is not UTF-8 or an escape is malformed.
@@ -281,6 +332,8 @@ fn mime_for(path: &Path) -> &'static str {
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("bmp") => "image/bmp",
         Some("ico") => "image/x-icon",
         Some("woff") => "font/woff",
         Some("woff2") => "font/woff2",
@@ -535,8 +588,49 @@ mod tests {
     #[test]
     fn resolve_refuses_escapes() {
         let root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
-        assert!(resolve(&root, "/../etc/passwd").is_none());
-        assert!(resolve(&root, "/%2e%2e/x").is_none());
-        assert!(resolve(&root, "/a\\b").is_none());
+        for hidden in [true, false] {
+            assert!(resolve_in(&root, "../etc/passwd", hidden).is_none());
+            assert!(resolve_in(&root, "%2e%2e/x", hidden).is_none());
+            assert!(resolve_in(&root, "a\\b", hidden).is_none());
+        }
+    }
+
+    #[test]
+    fn vault_files_are_served_without_dot_folders_or_escapes() {
+        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("quartz-serve-{}", std::process::id()));
+        let vault = dir.join("vault");
+        std::fs::create_dir_all(vault.join("img dir")).unwrap();
+        std::fs::create_dir_all(vault.join(".trash")).unwrap();
+        std::fs::write(vault.join("img dir/a b.png"), b"png").unwrap();
+        std::fs::write(vault.join(".trash/x.png"), b"png").unwrap();
+        std::fs::write(vault.join(".secret.png"), b"png").unwrap();
+        std::fs::write(dir.join("outside.png"), b"png").unwrap();
+        let vault = std::fs::canonicalize(vault).unwrap();
+        assert!(resolve_in(&vault, "img%20dir/a%20b.png", false).is_some());
+        assert!(resolve_in(&vault, ".trash/x.png", false).is_none());
+        assert!(resolve_in(&vault, "%2etrash/x.png", false).is_none());
+        assert!(resolve_in(&vault, ".secret.png", false).is_none());
+        assert!(resolve_in(&vault, "../outside.png", false).is_none());
+        assert!(resolve_in(&vault, "img%20dir/%2e%2e/%2e%2e/outside.png", false).is_none());
+        assert!(resolve_in(&vault, "", false).is_none());
+        assert!(resolve_in(&vault, "img%20dir", false).is_none());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("outside.png"), vault.join("link.png")).unwrap();
+            std::os::unix::fs::symlink(vault.join(".trash"), vault.join("trashlink")).unwrap();
+            assert!(resolve_in(&vault, "link.png", false).is_none());
+            assert!(resolve_in(&vault, "trashlink/x.png", false).is_none());
+        }
+        // The UI folder may hold dot names and serves index.html for the root.
+        std::fs::write(vault.join("index.html"), b"x").unwrap();
+        assert!(resolve_in(&vault, "", true).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn image_mime_types() {
+        for (name, mime) in [("a.svg", "image/svg+xml"), ("a.WEBP", "image/webp"), ("a.avif", "image/avif"), ("a.bmp", "image/bmp"), ("a.png", "image/png")] {
+            assert_eq!(mime_for(Path::new(name)), mime);
+        }
     }
 }

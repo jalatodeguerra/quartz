@@ -224,3 +224,31 @@ test "events are queued as event envelopes" {
 }
 
 fn path_params(p: str) -> str => "{{\"path\":" + json.encode(p).expect("json") + "}}"
+
+test "app.open_url accepts web links only, and starts nothing outside the real app" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let ok1 = call(app, request(1, "app.open_url", r#"{"url":"https://example.com/a?b=1"}"#))
+    assert(ok1.get("error").is_none())
+    assert(field(ok1, "ok").is_null())
+    for bad in ["file:///etc/passwd", "javascript:alert(1)", "calc.exe", "https://a b"] {
+        let r = call(app, request(2, "app.open_url", "{{\"url\":\"{bad}\"}}"))
+        assert(r.get("error").is_some(), "url {bad}")
+    }
+    assert(call(app, request(3, "app.open_url", "{{}}")).get("error").is_some())
+}
+
+test "live_preview is a setting that defaults to on" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let r = call(app, request(1, "app.ready", "{{}}"))
+    assert_eq(field(field(field(r, "ok"), "settings"), "live_preview").as_bool(), some(true))
+    let off = call(app, request(2, "settings.set", r#"{"key":"live_preview","value":false}"#))
+    assert_eq(field(field(off, "ok"), "live_preview").as_bool(), some(false))
+    assert(!protocol.new_app(false).settings.live_preview)
+    assert(
+        call(app, request(3, "settings.set", r#"{"key":"live_preview","value":"no"}"#))
+            .get("error")
+            .is_some(),
+    )
+}

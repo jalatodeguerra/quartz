@@ -49,7 +49,10 @@ export async function runSelftest({ note }) {
 
     assert(state.active === note, "the note should still be active");
 
-    // 6. Milestone 3: create, edit, autosave, outside change, rename, move, trash.
+    // 6. Milestone 4: Formatting.md in live preview (a callout, a table, a checkbox, a vault image).
+    await livePreview();
+
+    // 7. Milestone 3: create, edit, autosave, outside change, rename, move, trash.
     await editAndFiles();
     result = { ok: true, detail: "ui selftest passed" };
   } catch (e) {
@@ -60,6 +63,49 @@ export async function runSelftest({ note }) {
   } catch (e) {
     /* backend is gone already */
   }
+}
+
+/**
+ * Opens Formatting.md and looks for the widgets of live preview. The picture comes through the
+ * `quartz` protocol's /vault/ route, so naturalWidth > 0 means the shell served a file of the vault.
+ */
+async function livePreview() {
+  openFile("Formatting.md");
+  await waitFor(() => shownPath() === "Formatting.md" && currentText().includes("# Formatting"), "Formatting.md in the editor");
+  // The cursor is at the top, so the table and the picture further down are drawn as widgets. Scroll
+  // to them: the editor only builds what is on screen.
+  const scroller = $(".cm-scroller");
+  const find = async (selector, what) => {
+    for (const top of [0, 600, 1200, 1800, 2400, 3000]) {
+      scroller.scrollTop = top;
+      await sleep(150);
+      const node = $(selector);
+      if (node) return node;
+    }
+    throw new Error(`${what} did not show up in Formatting.md`);
+  };
+  const callout = await find(".cm-callout .cm-callout-icon svg", "a callout");
+  assert(callout, "no callout");
+  assert($(".cm-task-box"), "no checkbox widget");
+  const table = await find("table.cm-table", "a table");
+  assert(table.querySelectorAll("tr").length === 4, "the table widget should have 4 rows");
+  const img = await find(".cm-image img", "an image");
+  await waitFor(() => img.complete && img.naturalWidth > 0, "the vault image to load (" + img.src + ")", 5000);
+  assert(img.src.includes("/vault/Attachments/quartz.png") || img.src.includes("sample-image"), "unexpected image address " + img.src);
+  // A js block is highlighted by a language module that is fetched on demand (import() through the
+  // quartz protocol), and the Colibri block by the built-in one.
+  for (const [word, what] of [["const greet", "js"], ["word_count", "colibri"]]) {
+    const lineOf = () => [...document.querySelectorAll(".cm-line.cm-codeblock")].find((l) => l.textContent.includes(word));
+    for (const top of [0, 600, 1200, 1800, 2400]) {
+      scroller.scrollTop = top;
+      await sleep(150);
+      if (lineOf()) break;
+    }
+    await waitFor(() => lineOf() && lineOf().querySelectorAll("span[class]").length >= 3, `the highlighted ${what} code`, 5000);
+  }
+  scroller.scrollTop = 0;
+  // The outline lists the headings of the note.
+  await waitFor(() => document.querySelectorAll(".outline-item").length >= 6, "the outline");
 }
 
 async function editAndFiles() {

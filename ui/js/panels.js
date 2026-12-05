@@ -2,6 +2,7 @@
 import { state, on, emit } from "./state.js";
 import { el } from "./dom.js";
 import { icon } from "./icons.js";
+import { initOutline } from "./outline.js";
 
 export const LIMITS = { left: [180, 520], right: [200, 520] };
 const clamp = (v, [lo, hi]) => Math.max(lo, Math.min(hi, Math.round(v)));
@@ -71,14 +72,16 @@ export function initPanels() {
   drag(rsLeft, "left");
   drag(rsRight, "right");
 
-  // Right panel: placeholders until outline and backlinks exist (later milestones).
+  // Right panel: the outline of the open note; backlinks are a placeholder until milestone 5.
+  const outline = el("nav.outline", { "aria-label": "Outline" });
+  initOutline(outline);
   right.replaceChildren(
     el("div.panel-head", {},
       el("span.section-title", {}, "Outline"),
       el("button.ic.ic-28", { "aria-label": "Collapse right panel", title: "Collapse right panel", onclick: () => toggleRight(false), html: icon("panel-right-close") }),
     ),
     el("div.panel-body", {},
-      el("div.panel-empty", {}, "No headings in this note."),
+      outline,
       el("div.right-section", {}, el("span.section-title", {}, "Backlinks")),
       el("div.panel-empty", {}, "No notes link here yet."),
     ),

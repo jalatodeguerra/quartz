@@ -1,6 +1,7 @@
 // Bundles entry.js into ../../ui/vendor/codemirror.js (minified ES module) and copies the
 // Inter / JetBrains Mono WOFF2 files used by the UI into ../../ui/fonts.
 import { build } from "esbuild";
+import { rmSync } from "node:fs";
 import { copyFileSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,9 +9,16 @@ import { fileURLToPath } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const ui = resolve(here, "../../ui");
 
+// Old chunks have other hashes: start clean.
+rmSync(resolve(ui, "vendor"), { recursive: true, force: true });
+
 await build({
-  entryPoints: [resolve(here, "entry.js")],
-  outfile: resolve(ui, "vendor/codemirror.js"),
+  entryPoints: { codemirror: resolve(here, "entry.js") },
+  // Code splitting: the many language modes of @codemirror/language-data become small chunks that are
+  // only fetched when a note has a code block in that language (see ui/vendor/chunks/).
+  outdir: resolve(ui, "vendor"),
+  chunkNames: "chunks/[name]-[hash]",
+  splitting: true,
   bundle: true,
   minify: true,
   format: "esm",

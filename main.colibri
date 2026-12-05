@@ -107,6 +107,8 @@ fn main() -> Result[()] {
     protocol.boot(app, vault_arg)
 
     let win = shell.Window.open("Quartz", ui, 1200, 780)?
+    app.window = some(win)
+    protocol.announce_vault_root(app)
     let p = go pump(win, app)
     if !selftest {
         p.join()
