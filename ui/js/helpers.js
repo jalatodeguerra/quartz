@@ -3,7 +3,7 @@
 // quotes (and leaving them on an empty item) comes from @codemirror/lang-markdown's own keymap.
 import {
   EditorView, EditorState, EditorSelection, Prec, keymap, syntaxTree, ensureSyntaxTree, autocompletion, closeBrackets,
-  closeBracketsKeymap, startCompletion, indentMore, indentLess,
+  closeBracketsKeymap, startCompletion, indentLess, insertTab,
 } from "../vendor/codemirror.js";
 import { FENCE_LANGUAGES } from "./md-lang.js";
 import { linkSource, linkContext } from "./linkcomplete.js";
@@ -233,11 +233,12 @@ function shiftList(view, direction) {
 const listKeys = keymap.of([
   {
     key: "Tab",
-    run: (view) => shiftList(view, 1) || (inCode(view.state, view.state.selection.main.head) ? indentMore(view) : false),
+    // Outside lists: a tab character at the cursor, or indent the selected lines (like any editor).
+    run: (view) => shiftList(view, 1) || insertTab(view),
   },
   {
     key: "Shift-Tab",
-    run: (view) => shiftList(view, -1) || (inCode(view.state, view.state.selection.main.head) ? indentLess(view) : false),
+    run: (view) => shiftList(view, -1) || indentLess(view),
   },
 ]);
 

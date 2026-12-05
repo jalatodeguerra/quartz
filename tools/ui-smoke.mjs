@@ -818,6 +818,18 @@ try {
   check((await docText()).endsWith("- [ ] first\n- [ ] "), "Enter continues a task: " + JSON.stringify((await docText()).slice(-20)));
   await p4.keyboard.press("Enter");
   check((await docText()).endsWith("- [ ] first\n"), "Enter on an empty task exits the list: " + JSON.stringify((await docText()).slice(-20)));
+  // Tab outside a list types a tab where the cursor is and keeps focus in the editor.
+  await p4.keyboard.type("plain");
+  await p4.keyboard.press("Tab");
+  check((await docText()).endsWith("plain\t"), "Tab on a plain line inserts a tab: " + JSON.stringify((await docText()).slice(-8)));
+  check(await p4.evaluate(() => !!document.activeElement?.closest(".cm-editor")), "Tab keeps focus in the editor");
+  await p4.keyboard.press("Shift+Tab");
+  await p4.keyboard.press("Backspace");
+  await p4.keyboard.press("Backspace");
+  await p4.keyboard.press("Backspace");
+  await p4.keyboard.press("Backspace");
+  await p4.keyboard.press("Backspace");
+  await p4.keyboard.press("Backspace");
   await p4.keyboard.type("\nSome text.\n\n- one");
   await p4.keyboard.press("Enter");
   check((await docText()).endsWith("- one\n- "), "Enter continues a bullet list");
