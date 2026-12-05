@@ -125,7 +125,6 @@ pub class Store {
     counts: Map[str, int]
     /// lower case tag -> how it was first written
     names: Map[str, str]
-    nonascii: regex.Regex
     /// Counts every change.
     revision: int
 }
@@ -135,7 +134,6 @@ pub fn new_store() -> Store {
         docs: Map[str, Doc](),
         counts: Map[str, int](),
         names: Map[str, str](),
-        nonascii: regex.compile("[^\\x00-\\x7f]").expect("a valid pattern"),
         revision: 0,
     }
 }
@@ -161,7 +159,7 @@ fn no_md(p: str) -> str {
 /// Lower case, accents removed.
 pub fn fold(st: Store, s: str) -> str {
     let mut t = s.to_lower()
-    if st.nonascii.is_match(t) {
+    if !t.is_ascii() {
         for (from, to) in FOLD {
             t = t.replace(from, to)
         }
@@ -272,9 +270,7 @@ pub fn has(st: Store, p: str) -> bool => st.docs.contains_key(p)
 pub fn move_docs(st: Store, moves: List[(str, str)]) {
     let moved: List[Doc] = []
     for (from, to) in moves {
-        let d = st.docs.remove(from) or {
-            continue
-        }
+        let d = st.docs.remove(from) or continue
         d.path = to
         d.name = no_md(file_of(to))
         d.lname = fold(st, d.name)
@@ -363,22 +359,11 @@ class Pat {
     neg: bool
 }
 
-fn escape(t: str) -> str {
-    let b = StrBuilder()
-    for c in t.chars() {
-        if "\\.+*?()|[]{{}}^$#&-~".contains(c.to_upper()) {
-            b.push("\\")
-        }
-        b.push_char(c)
-    }
-    return b.to_str()
-}
-
 fn is_word_char(c: char) -> bool => c.is_alphanumeric() || c == '_'
 
 /// The regular expression of a word: the text itself, with a word boundary at each end that is a letter.
 fn pattern_of(t: str, word: bool) -> str {
-    let esc = escape(t)
+    let esc = regex.escape(t)
     if !word {
         return esc
     }
@@ -392,9 +377,7 @@ fn make_pat(text: str, word: bool, neg: bool) -> Pat {
     if !word {
         return Pat { text: text, re: none, neg: neg }
     }
-    let re = regex.compile(pattern_of(text, true)) or {
-        return Pat { text: text, re: none, neg: neg }
-    }
+    let re = regex.compile(pattern_of(text, true)) or return Pat { text: text, re: none, neg: neg }
     return Pat { text: text, re: some(re), neg: neg }
 }
 
@@ -605,9 +588,7 @@ pub fn run(st: Store, q: str, case: bool, word: bool, limit: int) -> json.Value 
     if !positive.is_empty() {
         let parts = positive.map(fn(w) => pattern_of(w.text, word))
         parts.sort_by_key(fn(s) => 0 - s.len())
-        let all = regex.compile(parts.join("|")) or {
-            return answer(shown, total, start)
-        }
+        let all = regex.compile(parts.join("|")) or return answer(shown, total, start)
         for h in shown {
             scan(st, h, all, case, word)
         }
@@ -686,9 +667,7 @@ fn tag_rank(key: str, q: str) -> int {
     let mut from = 0
     for c in q.chars() {
         let rest = key[from..key.len()]
-        let i = rest.find(c.to_lower()) or {
-            return -1
-        }
+        let i = rest.find(c.to_lower()) or return -1
         from += i + c.to_lower().len()
     }
     return 4

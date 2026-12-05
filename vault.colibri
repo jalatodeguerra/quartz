@@ -96,10 +96,10 @@ pub fn list_dir(abs: str, rel: str, depth: int) -> Result[List[Node]] {
             continue
         }
         let full = path.join(abs, name)
-        let info = fs.stat(full) or { continue }
+        let info = fs.stat(full) or continue
         let mut kind = info.kind
         if kind == "symlink" {
-            let target = fs.stat_follow(full) or { continue }
+            let target = fs.stat_follow(full) or continue
             if target.kind == "file" {
                 kind = "file"
             } else {
@@ -205,14 +205,8 @@ pub fn save_workspace(v: Vault, ws: Workspace) -> Result[()] {
 
 /// The saved workspace, or none when there is none or it cannot be read.
 pub fn load_workspace(v: Vault) -> Workspace? {
-    let text = fs.read(workspace_file(v)) or {
-        return none
-    }
-    let doc = json.parse(text) or {
-        return none
-    }
-    let ws = parse_workspace(doc) or {
-        return none
-    }
+    let text = fs.read(workspace_file(v)) or return none
+    let doc = json.parse(text) or return none
+    let ws = parse_workspace(doc) or return none
     return some(ws)
 }

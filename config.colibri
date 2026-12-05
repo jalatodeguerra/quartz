@@ -98,41 +98,41 @@ const KEYS = [
 pub fn apply(settings: Settings, key: str, value: json.Value) -> Result[Settings] {
     let mut s = settings
     if key == "theme" {
-        let theme = value.as_str() or { return err(error("`theme` must be \"dark\" or \"light\"")) }
+        let theme = value.as_str() or return err(error("`theme` must be \"dark\" or \"light\""))
         if theme != "dark" && theme != "light" {
             return err(error("`theme` must be \"dark\" or \"light\", not \"{theme}\""))
         }
         s.theme = theme
     } else if key == "font_size" {
-        let n = value.as_int() or { return err(error("`font_size` must be a whole number")) }
+        let n = value.as_int() or return err(error("`font_size` must be a whole number"))
         if n < MIN_FONT_SIZE || n > MAX_FONT_SIZE {
             return err(error("`font_size` must be between {MIN_FONT_SIZE} and {MAX_FONT_SIZE}"))
         }
         s.font_size = n
     } else if key == "open_last_vault" {
-        s.open_last_vault = value.as_bool() or {
-            return err(error("`open_last_vault` must be true or false"))
-        }
+        s.open_last_vault = value.as_bool() or return err(
+            error("`open_last_vault` must be true or false"),
+        )
     } else if key == "readable_line_length" {
-        s.readable_line_length = value.as_bool() or {
-            return err(error("`readable_line_length` must be true or false"))
-        }
+        s.readable_line_length = value.as_bool() or return err(
+            error("`readable_line_length` must be true or false"),
+        )
     } else if key == "show_line_numbers" {
-        s.show_line_numbers = value.as_bool() or {
-            return err(error("`show_line_numbers` must be true or false"))
-        }
+        s.show_line_numbers = value.as_bool() or return err(
+            error("`show_line_numbers` must be true or false"),
+        )
     } else if key == "live_preview" {
-        s.live_preview = value.as_bool() or {
-            return err(error("`live_preview` must be true or false"))
-        }
+        s.live_preview = value.as_bool() or return err(
+            error("`live_preview` must be true or false"),
+        )
     } else if key == "update_links_on_rename" {
-        s.update_links_on_rename = value.as_bool() or {
-            return err(error("`update_links_on_rename` must be true or false"))
-        }
+        s.update_links_on_rename = value.as_bool() or return err(
+            error("`update_links_on_rename` must be true or false"),
+        )
     } else if key == "code_timeout" {
-        let n = value.as_int() or {
-            return err(error("`code_timeout` must be a whole number of seconds"))
-        }
+        let n = value.as_int() or return err(
+            error("`code_timeout` must be a whole number of seconds"),
+        )
         if n < MIN_CODE_TIMEOUT || n > MAX_CODE_TIMEOUT {
             return err(
                 error(
@@ -142,9 +142,9 @@ pub fn apply(settings: Settings, key: str, value: json.Value) -> Result[Settings
         }
         s.code_timeout = n
     } else if key == "code_allow_write" {
-        s.code_allow_write = value.as_bool() or {
-            return err(error("`code_allow_write` must be true or false"))
-        }
+        s.code_allow_write = value.as_bool() or return err(
+            error("`code_allow_write` must be true or false"),
+        )
     } else {
         return err(error("unknown setting `{key}` (known: {KEYS.join(", ")})"))
     }
@@ -155,9 +155,9 @@ pub fn apply(settings: Settings, key: str, value: json.Value) -> Result[Settings
 /// valid is skipped, so one bad entry does not reset the others.
 fn settings_from(doc: json.Value) -> Settings {
     let mut s = Settings {}
-    let section = doc.get("settings") or { return s }
+    let section = doc.get("settings") or return s
     for key in section.keys() {
-        let value = section.get(key) or { continue }
+        let value = section.get(key) or continue
         s = apply(s, key, value) or s
     }
     return s
@@ -171,8 +171,8 @@ pub class Config {
 
 /// Reads `config.json`; defaults when it is missing or not valid.
 pub fn load() -> Config {
-    let text = fs.read(config_file()) or { return Config { settings: Settings {}, recent: [] } }
-    let doc = json.parse(text) or { return Config { settings: Settings {}, recent: [] } }
+    let text = fs.read(config_file()) or return Config { settings: Settings {}, recent: [] }
+    let doc = json.parse(text) or return Config { settings: Settings {}, recent: [] }
     let mut recent: List[Recent] = []
     if let some(list) = doc.get("recent") {
         let items = list.to_json() or "[]"

@@ -288,6 +288,25 @@ pub fn event(name: str, data_json: str) -> str {
     return "{{\"event\":" + jstr(name) + ",\"data\":" + data_json + "}}"
 }
 
+/// The data of `note.changed`: `text` is left out when the page has to read the note itself.
+struct NoteChanged {
+    path: str
+    @skip_none text: str?
+    mtime: float
+}
+
+/// The data of `app.notify`, `app.status` (with `text`) and `app.open` (with `path`).
+struct AppEvent {
+    script: str
+    @skip_none text: str? = none
+    @skip_none path: str? = none
+}
+
+fn push_note_changed(app: App, rel: str, text: str?, mtime: float) {
+    let data = NoteChanged { path: rel, text: text, mtime: mtime }
+    push_event(app, "note.changed", json.encode(data) or "{{}}")
+}
+
 /// Queues an event; the pump sends what is queued.
 pub fn push_event(app: App, name: str, data_json: str) {
     app.events.push(event(name, data_json))
@@ -304,36 +323,26 @@ fn object(entries: List[(str, json.Value)]) -> json.Value {
 }
 
 fn str_param(params: json.Value, key: str) -> Result[str] {
-    let v = params.get(key) or {
-        return err(error("missing parameter `{key}`"))
-    }
+    let v = params.get(key) or return err(error("missing parameter `{key}`"))
     return ok(
-        v.as_str() or {
-            return err(error("parameter `{key}` must be a string"))
-        },
+        v.as_str() or return err(error("parameter `{key}` must be a string")),
     )
 }
 
 fn need_vault(app: App) -> Result[vault.Vault] {
     return ok(
-        app.current or {
-            return err(error("no vault is open"))
-        },
+        app.current or return err(error("no vault is open")),
     )
 }
 
 fn opt_str_param(params: json.Value, key: str) -> Result[str?] {
-    let v = params.get(key) or {
-        return ok(none)
-    }
+    let v = params.get(key) or return ok(none)
     if v.is_null() {
         return ok(none)
     }
     return ok(
         some(
-            v.as_str() or {
-                return err(error("parameter `{key}` must be a string"))
-            },
+            v.as_str() or return err(error("parameter `{key}` must be a string")),
         ),
     )
 }
@@ -344,9 +353,7 @@ fn save_config(app: App) -> Result[()] {
 
 /// The tree of the vault as JSON text (empty when it cannot be listed).
 fn tree_text(v: vault.Vault) -> str {
-    let tree = vault.tree(v.path) or {
-        return ""
-    }
+    let tree = vault.tree(v.path) or return ""
     return vault.nodes_value(tree).to_json() or ""
 }
 
@@ -381,9 +388,7 @@ fn vault_value(v: vault.Vault) -> Result[json.Value] {
 
 /// Tells the window which folder `/vault/...` URLs are served from ("" when no vault is open).
 pub fn announce_vault_root(app: App) {
-    let w = app.window or {
-        return
-    }
+    let w = app.window or return
     let mut root = ""
     if let some(v) = app.current {
         root = path.from_native(v.path)
@@ -511,9 +516,7 @@ fn relink(
         }
         for src in links.rewrite_sources(idx, moves) {
             let at = new_of.get(src) or src
-            let text = fs.read(path.join(root, at)) or {
-                continue
-            }
+            let text = fs.read(path.join(root, at)) or continue
             texts[src] = text
         }
     }
@@ -530,15 +533,9 @@ fn relink(
             continue
         }
         search.put(app.store, r.path, r.text)
-        let info = fs.stat_follow(full) or {
-            continue
-        }
+        let info = fs.stat_follow(full) or continue
         changes.remember(app.writes, r.path, info.modified)
-        let m = Map[str, json.Value]()
-        m["path"] = json.Value.str(r.path)
-        m["text"] = json.Value.str(r.text)
-        m["mtime"] = json.Value.float(info.modified)
-        push_event(app, "note.changed", json.Value.map(m).to_json() or "{{}}")
+        push_note_changed(app, r.path, some(r.text), info.modified)
         out.updated.push(r.path)
     }
     links_changed(app)
@@ -550,16 +547,12 @@ fn paths_value(list: List[str]) -> json.Value => json.Value.list(
 )
 
 fn opt_bool_param(params: json.Value, key: str) -> Result[bool] {
-    let v = params.get(key) or {
-        return ok(false)
-    }
+    let v = params.get(key) or return ok(false)
     if v.is_null() {
         return ok(false)
     }
     return ok(
-        v.as_bool() or {
-            return err(error("parameter `{key}` must be true or false"))
-        },
+        v.as_bool() or return err(error("parameter `{key}` must be true or false")),
     )
 }
 
@@ -626,11 +619,7 @@ fn tags_complete(app: App, params: json.Value) -> Result[json.Value] {
 fn own_write(app: App, rel: str, text: str, mtime: float) {
     changes.remember(app.writes, rel, mtime)
     index_put(app, rel, text)
-    let m = Map[str, json.Value]()
-    m["path"] = json.Value.str(rel)
-    m["text"] = json.Value.str(text)
-    m["mtime"] = json.Value.float(mtime)
-    push_event(app, "note.changed", json.Value.map(m).to_json() or "{{}}")
+    push_note_changed(app, rel, some(text), mtime)
 }
 
 fn block_value(b: links.Block) -> json.Value {
@@ -688,9 +677,9 @@ fn links_ensure_block(app: App, params: json.Value) -> Result[json.Value] {
     }
     let want = opt_str_param(params, "id")? or ""
     let note = vault.read_note(v, rel)?
-    let done = links.identify_block(note.text, start, want) or {
-        return err(error("there is no block starting at line {start} of `{rel}`"))
-    }
+    let done = links.identify_block(note.text, start, want) or return err(
+        error("there is no block starting at line {start} of `{rel}`"),
+    )
     let mut mtime = note.mtime
     if done.created {
         let out = fileops.write_note(v, rel, done.text, note.mtime)?
@@ -831,9 +820,7 @@ fn start_watching(app: App, v: vault.Vault) {
 /// Turns one batch of the watcher into events for the page: `tree.changed` when the tree is not
 /// the one the page has, `note.changed` for each note somebody else wrote.
 pub fn apply_batch(app: App, text: str) {
-    let v = app.current or {
-        return
-    }
+    let v = app.current or return
     let batch = changes.parse_batch(text) or |e| {
         print("bad watcher batch: {e}")
         return
@@ -842,9 +829,7 @@ pub fn apply_batch(app: App, text: str) {
     let out = changes.collect(app.writes, root, batch)
     for n in out.notes {
         // Somebody else changed this note: the index reads it again.
-        let text = n.text or fs.read(path.join(root, n.path)) or {
-            continue
-        }
+        let text = n.text or fs.read(path.join(root, n.path)) or continue
         index_put(app, n.path, text)
     }
     if out.tree_dirty {
@@ -861,21 +846,13 @@ pub fn apply_batch(app: App, text: str) {
         }
     }
     for n in out.notes {
-        let m = Map[str, json.Value]()
-        m["path"] = json.Value.str(n.path)
-        if let some(t) = n.text {
-            m["text"] = json.Value.str(t)
-        }
-        m["mtime"] = json.Value.float(n.mtime)
-        push_event(app, "note.changed", json.Value.map(m).to_json() or "{{}}")
+        push_note_changed(app, n.path, n.text, n.mtime)
     }
 }
 
 /// Takes the batches the watcher has ready (never waits); the pump calls it on every turn.
 pub fn poll_watcher(app: App) {
-    let w = app.watcher or {
-        return
-    }
+    let w = app.watcher or return
     while let some(text) = w.poll() {
         apply_batch(app, text)
     }
@@ -883,9 +860,7 @@ pub fn poll_watcher(app: App) {
 
 /// The id of the script a run belongs to (`script:<id>:<n>`), or "" for any other run.
 fn script_of_run(run_id: str) -> str {
-    let rest = run_id.strip_prefix("script:") or {
-        return ""
-    }
+    let rest = run_id.strip_prefix("script:") or return ""
     let (id, _) = rest.rsplit_once(":") or (rest, "")
     return id
 }
@@ -895,9 +870,7 @@ fn script_of_run(run_id: str) -> str {
 /// (`scripts.log`). The pump calls it on every turn.
 pub fn poll_runner(app: App) {
     while let some(text) = app.runner.poll() {
-        let doc = json.parse(text) or {
-            continue
-        }
+        let doc = json.parse(text) or continue
         let kind = (doc.get("kind") or json.Value.null()).as_str() or ""
         let id = (doc.get("id") or json.Value.null()).as_str() or ""
         if kind == "app" {
@@ -917,20 +890,19 @@ fn app_call(app: App, run_id: str, doc: json.Value) {
     let action = (doc.get("action") or json.Value.null()).as_str() or ""
     let text = (doc.get("text") or json.Value.null()).as_str() or ""
     let who = script_of_run(run_id)
-    let m = Map[str, json.Value]()
-    m["script"] = json.Value.str(who)
+    let mut ev = AppEvent { script: who }
     if action == "notify" || action == "status" {
-        m["text"] = json.Value.str(text)
+        ev.text = some(text)
     } else if action == "open" {
         // Only a path inside the vault; anything else is dropped.
         if vault.validate_rel(text).is_err() {
             return
         }
-        m["path"] = json.Value.str(text)
+        ev.path = some(text)
     } else {
         return
     }
-    push_event(app, "app." + action, json.Value.map(m).to_json() or "{{}}")
+    push_event(app, "app." + action, json.encode(ev) or "{{}}")
 }
 
 /// The output or the end of a script's run.
@@ -1070,9 +1042,9 @@ fn scripts_run(app: App, params: json.Value) -> Result[json.Value] {
 fn scripts_toggle(app: App, params: json.Value) -> Result[json.Value] {
     let _ = need_vault(app)?
     let id = str_param(params, "id")?
-    let on = (params.get("enabled") or json.Value.null()).as_bool() or {
-        return err(error("parameter `enabled` must be true or false"))
-    }
+    let on = (params.get("enabled") or json.Value.null()).as_bool() or return err(
+        error("parameter `enabled` must be true or false"),
+    )
     scripts.set_enabled(app.scripts, id, on, time.now())?
     scripts_changed(app)
     return ok(json.Value.null())
@@ -1101,9 +1073,9 @@ fn scripts_reveal(app: App) -> Result[json.Value] {
 /// code.complete {source, offset}
 fn code_complete(app: App, params: json.Value) -> Result[json.Value] {
     let source = str_param(params, "source")?
-    let offset = (params.get("offset") or json.Value.null()).as_int() or {
-        return err(error("parameter `offset` must be a whole number"))
-    }
+    let offset = (params.get("offset") or json.Value.null()).as_int() or return err(
+        error("parameter `offset` must be a whole number"),
+    )
     if source.len() > 400000 {
         return ok(json.Value.list([]))
     }
@@ -1207,9 +1179,7 @@ fn pick_folder() -> Result[json.Value] {
 
 fn set_setting(app: App, params: json.Value) -> Result[json.Value] {
     let key = str_param(params, "key")?
-    let value = params.get("value") or {
-        return err(error("missing parameter `value`"))
-    }
+    let value = params.get("value") or return err(error("missing parameter `value`"))
     let next = config.apply(app.settings, key, value)?
     let before = app.settings
     app.settings = next
@@ -1224,9 +1194,9 @@ fn selftest_done(app: App, params: json.Value) -> Result[json.Value] {
     if !app.selftest {
         return err(error("not in self-test mode"))
     }
-    let passed = (params.get("ok") or json.Value.null()).as_bool() or {
-        return err(error("parameter `ok` must be true or false"))
-    }
+    let passed = (params.get("ok") or json.Value.null()).as_bool() or return err(
+        error("parameter `ok` must be true or false"),
+    )
     app.done_ok = passed
     app.done_detail = (params.get("detail") or json.Value.null()).as_str() or ""
     app.done = true
@@ -1244,13 +1214,9 @@ fn moved(app: App, v: vault.Vault, from: str, to: str) {
 }
 
 fn float_param(params: json.Value, key: str) -> Result[float] {
-    let v = params.get(key) or {
-        return err(error("missing parameter `{key}`"))
-    }
+    let v = params.get(key) or return err(error("missing parameter `{key}`"))
     return ok(
-        v.as_float() or {
-            return err(error("parameter `{key}` must be a number"))
-        },
+        v.as_float() or return err(error("parameter `{key}` must be a number")),
     )
 }
 
@@ -1533,9 +1499,10 @@ pub fn handle(app: App, text: str) -> str {
         return error_response("null", "the message is not JSON: {e}")
     }
     let id_json = (doc.get("id") or json.Value.null()).to_json() or "null"
-    let method = (doc.get("method") or json.Value.null()).as_str() or {
-        return error_response(id_json, "the request has no `method`")
-    }
+    let method = (doc.get("method") or json.Value.null()).as_str() or return error_response(
+        id_json,
+        "the request has no `method`",
+    )
     let params = doc.get("params") or json.Value.map(Map[str, json.Value]())
     if params.is_null() {
         return handle_with(app, id_json, method, json.Value.map(Map[str, json.Value]()))

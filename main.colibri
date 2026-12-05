@@ -2,20 +2,17 @@
 //
 //   colibri run .                       the window, until it is closed
 //   colibri run . -- --vault=PATH       open this vault at start
-//   colibri run . -- --ui=some/folder   another UI folder (default: ./ui)
+//   colibri run . -- --ui=some/folder   another UI folder (default: the package's ui folder)
 //   colibri run . -- --selftest         headless-friendly check on a temporary copy of the sample vault:
 //                                       prints QUARTZ OK and exits 0
 //
-// The UI folder and the sample vault are resolved against the current folder (`colibri run .` from
-// the package folder, which `tools/run.ps1` makes sure of), because a Colibri program has no way to
-// ask where its own files are (see the README).
+// The default UI folder and the sample vault are found in the package folder (`os.program_dir`);
+// `--ui=` and `--vault=` paths are taken from the current folder.
 import args
 import fs
-import fsutil
 import os
 import path
 import protocol
-import scripts
 import shell
 import time
 
@@ -92,24 +89,19 @@ fn main() -> Result[()] {
         }
     }
 
-    let ui = args.value("ui") or path.join(os.cwd()?, "ui")
+    let home = os.program_dir()?
+    let ui = args.value("ui") or path.join(home, "ui")
     let mut vault_arg: str? = none
     if let some(v) = args.value("vault") {
         vault_arg = some(absolute(v)?)
     }
 
     if selftest {
-        let source = vault_arg or absolute("sample-vault")?
+        let source = vault_arg or path.join(home, "sample-vault")
         let dir = fs.make_temp_dir("quartz-selftest-vault-")?
         copy = some(dir)
         let target = path.join(dir, path.file_name(source) or "vault")
-        fsutil.copy_tree(source, target)?
-        // The copy leaves out names that start with a dot; the vault's scripts live in one.
-        let scripts_from = path.join(source, scripts.SCRIPTS_DIR)
-        if fs.exists(scripts_from) {
-            fs.create_dir(path.join(target, ".colibri"))?
-            fsutil.copy_tree(scripts_from, path.join(target, scripts.SCRIPTS_DIR))?
-        }
+        fs.copy_tree(source, target)?
         vault_arg = some(target)
     }
 
@@ -126,14 +118,15 @@ fn main() -> Result[()] {
         return ok(())
     }
 
-    // The self-test ends the program itself: the pump may be stuck in a dialog nobody can answer.
+    // The pump may be stuck in a dialog nobody can answer: that wait is a background one, so the
+    // program ends when `main` returns.
     (go judge(win, app)).join()
     if app.done && app.done_ok {
         if app.done_detail != "" {
             print("self-test: {app.done_detail}")
         }
         print("QUARTZ OK")
-        os.exit(0)
+        return ok(())
     }
     print("QUARTZ FAILED: {app.done_detail}")
     os.exit(1)

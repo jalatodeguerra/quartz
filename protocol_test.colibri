@@ -490,9 +490,7 @@ test "renaming with update_links rewrites the notes that link to it" {
 }
 
 fn changes_known(app: protocol.App, rel: str, mtime: float) -> bool {
-    let seen = app.writes.mtimes.get(rel) or {
-        return false
-    }
+    let seen = app.writes.mtimes.get(rel) or return false
     return (seen - mtime).abs() < 0.000001
 }
 

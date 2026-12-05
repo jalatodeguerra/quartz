@@ -116,16 +116,12 @@ fn join_rel(dir: str, name: str) -> str {
 }
 
 fn parent_rel(rel: str) -> str {
-    let cut = rel.rfind("/") or {
-        return ""
-    }
+    let cut = rel.rfind("/") or return ""
     return rel[0..cut]
 }
 
 fn base_name(rel: str) -> str {
-    let cut = rel.rfind("/") or {
-        return rel
-    }
+    let cut = rel.rfind("/") or return rel
     return rel[cut + 1..rel.len()]
 }
 

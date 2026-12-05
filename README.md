@@ -73,9 +73,8 @@ is in the palette, and Settings > Hotkeys lists every command that has a key.
 - `ui/` is the page, served to the WebView from disk through a `quartz` protocol.
 - `sample-vault/` is a small vault for trying the app and for the self-test.
 
-The UI folder and the sample vault are taken from the current folder or from `--ui=` / `--vault=`: a
-Colibri program cannot ask where its own files are, so run it from the package folder (the scripts
-below do).
+The UI folder and the sample vault are taken from the package folder (`os.program_dir`) unless
+`--ui=` / `--vault=` name others, so the program can be started from any folder.
 
 ## Arguments
 

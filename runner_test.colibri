@@ -2,7 +2,6 @@
 import fs
 import json
 import path
-import process
 import shell
 import time
 
@@ -326,7 +325,7 @@ test "a symlink that leads out of the vault is refused" {
     let outside = fs.make_temp_dir("quartz-outside-").expect("temp")
     defer fs.remove_tree(outside).expect("cleanup")
     fs.write(path.join(outside, "secret.md"), "secret").expect("secret")
-    if process.run("ln", ["-s", outside, path.join(root, "link")]).is_err() {
+    if fs.symlink(outside, path.join(root, "link")).is_err() {
         return
     }
     let r = shell.Runner.start()
