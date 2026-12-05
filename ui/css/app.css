@@ -73,6 +73,9 @@ kbd { font: 12px var(--mono); padding: 2px 8px; border: 1px solid var(--border);
 .title-left { flex: 0 0 auto; display: flex; align-items: center; gap: 2px; padding: 0 8px; }
 .title-left .ic + .ic { margin-left: 0; }
 .title-left .gap { margin-left: 6px; }
+.title-nav { flex: 0 0 auto; display: flex; align-items: center; gap: 0; padding: 0 2px 0 0; }
+.nav-btn { flex: 0 0 26px; width: 26px; height: 28px; }
+.nav-btn:disabled { opacity: 0.35; background: none; color: var(--muted); }
 .title-right { flex: 0 0 auto; display: flex; align-items: center; gap: 2px; padding: 0 6px; }
 #app.left-open .title-left { width: calc(49px + var(--left-w)); }
 

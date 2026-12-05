@@ -7,7 +7,7 @@ Milestone 3 makes it an editor: a window with a file tree, tabs and settings ove
 notes), notes you can edit and save, and files you can create, rename, move and delete. Colibri is the
 backend; the page in `ui/` is the front end.
 
-Milestone 4 adds live preview and editing helpers (below).
+Milestone 4 adds live preview and editing helpers, and milestone 5 links between notes (both below).
 
 ## How it fits together
 
@@ -23,7 +23,8 @@ Milestone 4 adds live preview and editing helpers (below).
   top documents the messages); `vault.colibri` checks paths, lists the tree, reads notes and keeps
   `<vault>/.colibri/workspace.json`; `config.colibri` holds the settings, the recent vaults and the
   config folder; `fileops.colibri` saves notes and creates, renames, moves and trashes entries;
-  `changes.colibri` decides which watcher reports are news; `fsutil.colibri` writes files atomically
+  `changes.colibri` decides which watcher reports are news; `links.colibri` is the link index (who links
+  to whom, completion, rewriting links on rename); `fsutil.colibri` writes files atomically
   (`<name>.quartz-tmp`, then rename).
 - `ui/` is the page, served to the WebView from disk through a `quartz` protocol.
 - `sample-vault/` is a small vault for trying the app and for the self-test.
@@ -63,14 +64,44 @@ below do).
   Windows `http://quartz.localhost/vault/<path>`) is served from the open vault (`Window.set_vault_root`,
   set by Colibri on `vault.open` / `vault.close`; dot folders and anything outside the vault are refused).
 
+## Links
+
+- **The index** (`links.colibri`) lives in memory: it is built when a vault opens (the app reads the notes a few
+  per 16 ms turn, so the window stays responsive; any `links.*` question or rename finishes the build first) and
+  follows saves, new notes, renames, moves, trashing and the file watcher. A generated vault of 5,000 notes
+  (about 10 links each) is indexed in about 2 s (`colibri test . --filter "five thousand" --nocapture`).
+- **What is a link**, outside fenced code blocks and `inline code`: `[[Note]]`, `[[Note|alias]]`,
+  `[[Note#Heading]]`, `[[Note#Heading|alias]]`, `![[Note]]`, and markdown links to local `.md` files
+  (`[text](Folder/Note.md)`, URL-decoded, relative to the note). Pictures, other files and web addresses are not
+  note links. Headings (`#` to `######`) are indexed too.
+- **How a link is resolved**, as in Obsidian: a name without a folder is the note of that name (case does not
+  matter); with several the one in the same folder wins, then the shortest path. A name with a folder
+  (`Projects/Overview`) is that path, or the note whose path ends with it. A link that finds nothing stays in the
+  index (unresolved: dimmed in the note, marked in the Outgoing links pane).
+- **`[[` completion**: notes by fuzzy match on name and path, recently opened (the last 50, kept in
+  `workspace.json`) and much linked notes first; a last row `Create note ‘name’` creates it (in the vault root, or
+  in the folder the name gives); `[[Note#` lists that note's headings; after `[[Note|` nothing is offered.
+- **Following links**: `Ctrl+click` (also on a rendered link in live preview) opens the note, at its `#Heading`
+  when it names one, and creates the note when no note is found. A plain click only puts the cursor in the link.
+  Right-click offers Open, Open in new tab (a note is open once, so it activates the tab) and Copy link target.
+- **Right panel**: under the outline, *Linked mentions* (the notes that link here, with the line of each link and
+  the link highlighted; click opens the note at that line) and *Outgoing links*, with counts.
+- **Back and forward**: `Alt+Left` / `Alt+Right`, the mouse's back and forward buttons and the arrows in the title
+  bar walk through the notes visited (and the cursor in them). Notes that are gone are skipped; renamed ones follow.
+- **Renaming and moving** (Settings > Files and links > *Update links when renaming*, on by default) rewrites the
+  links to the note, or to the notes in the folder: alias, `#heading` and the `!` of an embed stay; a short
+  `[[Name]]` stays short while the name is unique (else the shortest unambiguous path is written), a path stays a
+  path, markdown links get the new relative path (URL-encoded); the relative links of a moved note are fixed too.
+  Unsaved notes are saved first, the rewritten files are written atomically, and open notes reload.
+
 ## Editing, saving and outside changes
 
 - A note is saved atomically, and only when the file on disk still has the modification time the page
   last saw. If another program changed it meanwhile nothing is overwritten: the page gets the disk
   text and keeps its own as a `<name> (conflict <date time>).md` note.
 - New notes are `Untitled.md`, `Untitled 1.md`, ... and new folders `New folder`, `New folder 1`, ...
-  Names may not be empty, start with `.`, or contain `/ \ : * ? " < > |`. Links in notes are not
-  rewritten when a note is renamed (milestone 5).
+  Names may not be empty, start with `.`, or contain `/ \ : * ? " < > |`. Links in notes are rewritten
+  when a note is renamed or moved, unless that setting is off (see Links).
 - Delete moves an entry to `<vault>/.trash/` (keeping its path; a name already there gets ` 1`, ` 2`,
   ...). It is hidden like every dot folder; empty it by hand.
 - The open vault is watched (`notify`): when another program creates, deletes, renames or edits files,
@@ -114,7 +145,7 @@ On Linux or macOS: `tools/setup.sh`, then `tools/run.sh`.
 
 Copies `sample-vault/` (or the `--vault=` folder) to a temporary folder, opens that copy with a
 throw-away config folder, lets the page drive the app (tree, tabs, panels, settings, quick switcher,
-editing, file operations, an outside change through the self-test-only `selftest.touch`), and prints
+editing, links and back/forward, file operations, an outside change through the self-test-only `selftest.touch`), and prints
 `QUARTZ OK` and exits 0. The copy is deleted at the end; the original is never touched. Anything else
 prints `QUARTZ FAILED: reason` and exits 1 (also when the page does not report within 30 s):
 
@@ -127,7 +158,7 @@ Headless on Linux: `xvfb-run -a tools/run.sh --selftest`.
 ## Tests
 
 ```
-colibri test .                    # paths, tree, settings, file operations, own-write logic, the watcher
+colibri test .                    # paths, tree, settings, file operations, own-write logic, the watcher, the link index
 colibri bindings --check          # shell.cbi is up to date
 node tools/ui-smoke.mjs           # the page against the mock backend in headless Chromium (needs `playwright`)
 ```

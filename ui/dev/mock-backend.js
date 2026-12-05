@@ -7,10 +7,12 @@
 // operations and after outside changes) and the trash. window.__mock exposes the call log, the files and
 // `outside` helpers (write, create, remove) that change the "disk" behind the UI's back, for tests.
 
+import * as L from "./mock-links.js";
+
 const SAMPLE = {
   "Welcome.md": "# Welcome to Quartz\n\nQuartz is a small, fast notes app. Your notes are plain **markdown** files in a folder.\n\n- Press `Ctrl+O` to jump to any note\n- Browse the file tree on the left\n- See [[Getting started]] for the basics\n\n> Notes are editable: changes save by themselves.\n",
-  "Getting started.md": "# Getting started\n\n1. Open a folder as a vault\n2. Pick a note from the tree\n3. Open several notes in tabs\n\n```js\nconsole.log(\"hello\");\n```\n",
-  "Inbox.md": "# Inbox\n\n- [ ] Read the roadmap\n- [x] Open the sample vault\n- [ ] Try the quick switcher\n",
+  "Getting started.md": "# Getting started\n\n1. Open a folder as a vault\n2. Pick a note from the tree\n3. Open several notes in tabs\n\n```js\nconsole.log(\"hello\");\n```\n\nBack to [[Welcome]]. Plans live in [[Projects/Quartz/Roadmap#Milestones|the roadmap]].\n",
+  "Inbox.md": "# Inbox\n\n- [ ] Read the roadmap\n- [x] Open the sample vault\n- [ ] Try the quick switcher\n- [ ] Link it to [Welcome](Welcome.md)\n",
   "Formatting.md": "# Formatting\n\nLive preview renders *italics*, **bold**, ~~strikethrough~~, `inline code` and links as you write. Put the cursor on a line to see (and edit) its markdown. Link to a note like [[Welcome]], or to one that does not exist yet like [[Quick capture]]. Ctrl+click opens a link: a web address such as [the Colibri project](https://github.com/jalatodeguerra/Colibri) opens in your browser.\n\n## Lists and tasks\n\n- A bullet list\n  - with a nested item\n  - and another one\n- Press Tab to nest an item, Shift+Tab to go back out\n\n1. Numbered lists\n2. keep their numbers\n\n- [ ] Write the first note\n- [x] Open the sample vault\n- [ ] Try the `/` menu on an empty line\n\n## Quotes and callouts\n\n> A note is just text with a name.\n\n> [!note] A callout\n> Callouts are quotes that start with `[!type]`. This one is a note.\n\n> [!tip] Tip\n> Type `/` on an empty line to insert a table, a callout, a code block and more.\n\n> [!info]\n> A callout without a title shows its type.\n\n> [!warning] Careful\n> Folding a heading hides everything under it, up to the next heading of the same level.\n\n> [!danger] Danger zone\n> Deleting a note moves it to the vault's `.trash` folder.\n\n> [!success] Done\n> All of the types have their own colour and icon.\n\n> [!question]- Is this callout folded?\n> Yes: `[!question]-` starts folded. Click the arrow in the margin to open it.\n\n## Code\n\n```colibri\n/// Counts the words of a note.\nfn word_count(text: str) -> int {\n    let mut n = 0\n    for w in text.split(\" \") {\n        if w != \"\" and not w.starts_with(\"#\") {\n            n += 1\n        }\n    }\n    return n\n}\n\nfn main() {\n    let name = \"Quartz\"\n    print(\"Hello, {name}! {{literal braces}} and {word_count(\"a b c\") + 1}\")\n}\n```\n\n```js\nconst greet = (name) => `Hello, ${name}!`;\nconsole.log(greet(\"Quartz\"), 42, true);\n```\n\n```python\ndef greet(name: str) -> str:\n    return f\"Hello, {name}!\"  # a comment\n```\n\n## Table\n\n| Feature | Shortcut | Status |\n| --- | :---: | ---: |\n| Quick switcher | `Ctrl+O` | done |\n| **Live preview** | n/a | *new* |\n| Fold headings | `Ctrl+Shift+[` | done |\n\n## Images\n\nAn image from the vault, by path:\n\n![Quartz facets](Attachments/quartz.png)\n\nAnd by name with the wikilink form:\n\n![[quartz.png]]\n\n---\n\n## Folding\n\nFold this section with the arrow that appears next to the heading when you hover it.\n\n### A subsection\n\nEverything under a heading folds with it.\n\n- Lists with nested items fold too\n  - like this one\n",
   "Attachments/quartz.png": null,
   "logo.png": null,
@@ -42,7 +44,7 @@ export function createMockBackend(deliver) {
   const params = new URLSearchParams(location.search);
   const selftest = params.has("selftest");
   const log = [];
-  const settings = { theme: "dark", font_size: 16, open_last_vault: true, readable_line_length: true, show_line_numbers: false, live_preview: true };
+  const settings = { theme: "dark", font_size: 16, open_last_vault: true, readable_line_length: true, show_line_numbers: false, live_preview: true, update_links_on_rename: true };
   const SETTING_KEYS = Object.keys(settings);
   let recent = [
     { path: "/home/user/Notes", name: "Notes", opened_at: 1796400000, exists: true },
@@ -59,6 +61,16 @@ export function createMockBackend(deliver) {
   const folders = new Set();
   const trash = new Map();
   for (const [p, text] of Object.entries(SAMPLE)) files.set(p, { text, mtime: MTIME0 });
+  if (selftest) {
+    // The self-test is written for the real sample vault: give the mock the links it relies on.
+    const fixtures = {
+      "Welcome.md": "# Welcome to Quartz\n\nLink notes together with wikilinks, like [[Projects/Quartz/Roadmap]] or [[Daily/2025-01-15]].\n\nSee also [[Ideas]] and [[Reading list]].\n",
+      "Ideas.md": "# Ideas\n\nRelated: [[Projects/Quartz/Roadmap]]\n",
+      "Reading list.md": "# Reading list\n\nBack to [[Welcome]].\n",
+      "Daily/2025-01-15.md": "# 2025-01-15\n\n- Wrote the first sketch of the roadmap: [[Projects/Quartz/Roadmap]]\n- Read two chapters from the [[Reading list]]\n",
+    };
+    for (const [p, text] of Object.entries(fixtures)) files.set(p, { text, mtime: MTIME0 });
+  }
 
   const parentOf = (p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
   const nameOf = (p) => p.slice(p.lastIndexOf("/") + 1);
@@ -142,7 +154,63 @@ export function createMockBackend(deliver) {
     for (const p of [...folders]) if (mv(p) !== p) { folders.delete(p); folders.add(mv(p)); }
   }
 
+  /** Moves `from` to `to` on the "disk" and, when asked, rewrites the links like the real backend. */
+  function relink(from, to, update) {
+    const old = L.build(files);
+    const under = [...old.notes.keys()].filter((p) => p === from || p.startsWith(from + "/"));
+    rebase(from, to);
+    const moves = under.map((p) => [p, p === from ? to : to + p.slice(from.length)]);
+    if (!update || !moves.length) return [];
+    const now = L.build(files);
+    const newOf = new Map(moves);
+    const texts = {};
+    for (const src of L.rewriteSources(old, moves)) {
+      const f = files.get(newOf.get(src) || src);
+      if (f && f.text !== null) texts[src] = f.text;
+    }
+    const updated = [];
+    for (const r of L.applyMoves(old, now, moves, texts)) {
+      const f = files.get(r.path);
+      f.text = r.text;
+      f.mtime = nextMtime();
+      updated.push(r.path);
+      const mtime = f.mtime;
+      setTimeout(() => emit("note.changed", { path: r.path, text: r.text, mtime }), 30);
+    }
+    if (updated.length) setTimeout(() => emit("links.changed", {}), 60);
+    return updated;
+  }
+
+  const recentNotes = [];
+  const index = () => L.build(files);
+
   const handlers = {
+    "links.complete"({ query = "", from = "" }) {
+      needVault();
+      return L.complete(index(), query, from, recentNotes);
+    },
+    "links.headings"({ target, from = "" }) {
+      needVault();
+      const idx = index();
+      return L.headingsOf(idx, L.resolve(idx, target, from));
+    },
+    "links.resolve"({ target, from = "" }) {
+      needVault();
+      return { path: L.resolve(index(), target, from) || null };
+    },
+    "links.backlinks"({ path }) {
+      needVault();
+      return L.backlinks(index(), path);
+    },
+    "links.opened"({ path }) {
+      needVault();
+      checkRel(path);
+      const i = recentNotes.indexOf(path);
+      if (i >= 0) recentNotes.splice(i, 1);
+      recentNotes.unshift(path);
+      recentNotes.length = Math.min(recentNotes.length, 50);
+      return null;
+    },
     "app.ready"() {
       let vault = null;
       if (selftest || params.has("vault")) {
@@ -224,7 +292,7 @@ export function createMockBackend(deliver) {
       emitTreeSoon();
       return { path, tree: buildTree() };
     },
-    "entry.rename"({ path, new_name }) {
+    "entry.rename"({ path, new_name, update_links = false }) {
       needVault();
       checkRel(path);
       if (!exists(path)) throw new Error("Not found: " + path);
@@ -233,22 +301,22 @@ export function createMockBackend(deliver) {
       if (files.has(path) && /\.md$/i.test(path) && !/\.md$/i.test(name)) name += ".md";
       const to = joinPath(parentOf(path), name);
       if (to !== path && exists(to)) throw new Error(`"${name}" already exists in this folder.`);
-      if (to !== path) rebase(path, to);
+      const rewritten = to !== path ? relink(path, to, update_links) : [];
       emitTreeSoon();
-      return { path: to, tree: buildTree() };
+      return { path: to, tree: buildTree(), updated: rewritten, link_errors: [] };
     },
-    "entry.move"({ path, to_folder }) {
+    "entry.move"({ path, to_folder, update_links = false }) {
       needVault();
       checkRel(path);
       if (!exists(path)) throw new Error("Not found: " + path);
       checkFolder(to_folder);
       if (isFolder(path) && !files.has(path) && (to_folder === path || to_folder.startsWith(path + "/"))) throw new Error("A folder can't be moved into itself.");
       const to = joinPath(to_folder, nameOf(path));
-      if (to === path) return { path, tree: buildTree() };
+      if (to === path) return { path, tree: buildTree(), updated: [], link_errors: [] };
       if (exists(to)) throw new Error(`"${nameOf(path)}" already exists in ${to_folder || "the vault root"}.`);
-      rebase(path, to);
+      const rewritten = relink(path, to, update_links);
       emitTreeSoon();
-      return { path: to, tree: buildTree() };
+      return { path: to, tree: buildTree(), updated: rewritten, link_errors: [] };
     },
     "entry.trash"({ path }) {
       needVault();

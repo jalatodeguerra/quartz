@@ -30,7 +30,7 @@
 .cm-editor .cm-link, .cm-editor .cm-wikilink, .cm-table .cm-link, .cm-table .cm-wikilink {
   color: var(--acc); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--acc) 40%, transparent); text-underline-offset: 3px;
 }
-.cm-editor .cm-wikilink-missing { opacity: 0.75; text-decoration-style: dashed; }
+.cm-editor .cm-wikilink-missing { color: var(--muted); opacity: 0.8; text-decoration-style: dashed; text-decoration-color: var(--faint); }
 .cm-editor .cm-olist-mark { color: var(--muted); }
 .cm-editor .cm-bullet { display: inline-block; width: 1.1em; text-align: center; color: var(--muted); }
 .cm-editor .cm-rule { height: 1px; margin: 0.85em 0; background: var(--border); }
@@ -107,6 +107,8 @@
 .cm-editor .cm-tooltip.cm-tooltip-autocomplete::before { display: block; padding: 6px 10px 4px; font-size: 11px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); }
 .cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-slash::before { content: "Insert"; }
 .cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-fence::before { content: "Language"; }
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-link::before { content: "Notes"; }
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-heading::before { content: "Headings"; }
 .cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul { font-family: Inter, system-ui, sans-serif; max-height: 420px; }
 .cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul > li { display: flex; align-items: center; gap: 10px; padding: 5px 10px; border-radius: 5px; line-height: 1.4; color: var(--text); }
 .cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected] { background: var(--acc-soft); color: var(--text); }
@@ -120,3 +122,21 @@
 .outline-item { display: block; width: 100%; height: 26px; padding-right: 8px; border-radius: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; color: var(--soft); }
 .outline-item[data-level="1"] { font-weight: 600; color: var(--text); }
 .outline-item[aria-current] { background: var(--acc-soft); color: var(--acc); font-weight: 600; }
+
+/* ---- links panes (right panel) ---- */
+.right-section .count { margin-left: 4px; font-weight: 500; }
+.backlinks { display: flex; flex-direction: column; gap: 6px; padding: 0 10px 8px; }
+.bl-card { display: flex; flex-direction: column; gap: 2px; padding: 6px 4px 6px 4px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border); }
+.bl-title { display: flex; align-items: center; gap: 8px; padding: 2px 6px; border-radius: 4px; font-weight: 600; font-size: 12.5px; color: var(--acc); }
+.bl-title:hover, .bl-ctx:hover { background: var(--hover); }
+.bl-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bl-count { flex: 0 0 auto; min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--hover); color: var(--muted); font-size: 11px; font-weight: 600; text-align: center; line-height: 17px; }
+.bl-ctx { display: block; padding: 3px 6px; border-radius: 4px; font-size: 12px; line-height: 1.45; color: var(--soft); overflow-wrap: anywhere; }
+.bl-hit { background: var(--acc-soft); color: var(--acc); border-radius: 3px; padding: 0 2px; }
+.outgoing { display: flex; flex-direction: column; padding: 0 6px 12px; }
+.og-item { display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px; border-radius: 5px; color: var(--text); }
+.og-item svg { color: var(--muted); }
+.og-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.og-item.missing { color: var(--muted); }
+.og-item.missing .og-name { text-decoration: underline dashed var(--faint); text-underline-offset: 3px; }
+.og-missing { flex: 0 0 auto; font-size: 11px; color: var(--faint); }

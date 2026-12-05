@@ -16,6 +16,7 @@ import { isModalOpen, closeModal } from "./modal.js";
 import { matchHotkey } from "./hotkeys.js";
 import { initWorkspace, restore, setEnabled, flush } from "./workspace.js";
 import { runSelftest } from "./selftest.js";
+import { initHistory, goBack, goForward } from "./history.js";
 
 function showScreen(name) {
   const app = name === "app";
@@ -91,6 +92,16 @@ function onKeydown(e) {
   else if (hk.id === "right") toggleRight();
 }
 
+/** Alt+Left / Alt+Right: back and forward (in the capture phase, before the editor moves the cursor by word). */
+function onNavKey(e) {
+  if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || (e.key !== "ArrowLeft" && e.key !== "ArrowRight")) return;
+  if (!state.vault || isModalOpen()) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (isMenuOpen()) closeMenu();
+  (e.key === "ArrowLeft" ? goBack : goForward)();
+}
+
 async function boot() {
   await backend.init();
   const ready = await backend.request("app.ready", {});
@@ -99,6 +110,7 @@ async function boot() {
   state.recent = ready.recent;
   applySettings();
 
+  initHistory(); // before the editor: it reads the cursor of the note being left
   initPanels();
   initShell();
   initTabs();
@@ -111,6 +123,15 @@ async function boot() {
   setOpenVaultHandler(openVault);
   setLeaveVaultHandler(leaveVault);
   document.addEventListener("keydown", onKeydown);
+  document.addEventListener("keydown", onNavKey, true);
+  // The mouse's back and forward buttons (the page itself has no history to go back in).
+  for (const type of ["mousedown", "mouseup", "auxclick"]) {
+    document.addEventListener(type, (e) => {
+      if ((e.button !== 3 && e.button !== 4) || !state.vault) return;
+      e.preventDefault();
+      if (type === "mouseup") (e.button === 3 ? goBack : goForward)();
+    });
+  }
 
   if (ready.vault) await enterVault(ready.vault);
   else showScreen("welcome");

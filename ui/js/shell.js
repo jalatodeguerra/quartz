@@ -5,6 +5,7 @@ import { icon } from "./icons.js";
 import { toggleLeft, toggleRight, registerToggles } from "./panels.js";
 import { setPane } from "./tree.js";
 import { openSettings } from "./settings.js";
+import { goBack, goForward, canBack, canForward } from "./history.js";
 
 export function initShell() {
   const leftBtn = el("button.ic.ic-30", { id: "toggle-left", html: icon("panel-left") });
@@ -12,6 +13,13 @@ export function initShell() {
   const filesBtn = el("button.ic.ic-30.gap", { id: "pane-files-btn", "aria-label": "Files", title: "Files", html: icon("files"), onclick: () => setPane("files") });
   const searchBtn = el("button.ic.ic-30", { id: "pane-search-btn", "aria-label": "Search all notes", title: "Search (coming later)", html: icon("search"), onclick: () => setPane("search") });
   document.getElementById("title-left").replaceChildren(leftBtn, filesBtn, searchBtn);
+
+  const backBtn = el("button.ic.nav-btn", { id: "nav-back", "aria-label": "Back, Alt+Left", title: "Back (Alt+←)", html: icon("back", 15, "", 2), onclick: () => goBack() });
+  const fwdBtn = el("button.ic.nav-btn", { id: "nav-forward", "aria-label": "Forward, Alt+Right", title: "Forward (Alt+→)", html: icon("forward", 15, "", 2), onclick: () => goForward() });
+  document.getElementById("title-nav").replaceChildren(backBtn, fwdBtn);
+  const navState = () => { backBtn.disabled = !canBack(); fwdBtn.disabled = !canForward(); };
+  for (const topic of ["history", "tree", "vault"]) on(topic, navState);
+  navState();
 
   const rightBtn = el("button.ic.ic-30", { id: "toggle-right", html: icon("panel-right"), onclick: () => toggleRight() });
   document.querySelector(".title-right").replaceChildren(rightBtn);

@@ -8,17 +8,24 @@ export const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|bmp|svg|ico)$/i;
 
 let indexed = null; // the files Map the name index was built from
 let byName = new Map(); // "Name" (a note without .md, or a file name) -> first path with it
+let notesByName = new Map(); // lower case note name -> paths of the notes with it
 
 function index() {
   if (indexed === state.files) return;
   indexed = state.files;
   byName = new Map();
+  notesByName = new Map();
   for (const [path, node] of state.files) {
     if (node.kind === "folder") continue;
     const name = baseName(path);
     const bare = name.replace(/\.md$/i, "");
     if (!byName.has(bare)) byName.set(bare, path);
     if (!byName.has(name)) byName.set(name, path);
+    if (/\.md$/i.test(name)) {
+      const key = bare.toLowerCase();
+      if (!notesByName.has(key)) notesByName.set(key, []);
+      notesByName.get(key).push(path);
+    }
   }
 }
 
@@ -33,17 +40,46 @@ export function parseWikiTarget(text) {
   return { page, heading, alias };
 }
 
-/** The vault path of the note a wikilink names, by exact name (or exact path), or null. */
-export function findNote(page) {
+/** The better of two notes with one name for a link written in the folder `dir` (as links.colibri does). */
+function better(a, b, dir) {
+  const ah = dirName(a) === dir;
+  const bh = dirName(b) === dir;
+  if (ah !== bh) return ah ? a : b;
+  const da = a.split("/").length;
+  const db = b.split("/").length;
+  if (da !== db) return da < db ? a : b;
+  if (a.length !== b.length) return a.length < b.length ? a : b;
+  return a < b ? a : b;
+}
+
+/**
+ * The vault path of the note a wikilink names, or null. The same rules as the backend's index: the name
+ * without a folder finds the note of that name (case does not matter; with several the one in the same
+ * folder, then the shortest path); a name with a folder finds that path, or the note whose path ends with it.
+ */
+export function findNote(page, from = state.active) {
   index();
-  if (!page) return state.active; // [[#Heading]] is a link inside this note
-  for (const cand of [page + ".md", page]) {
-    const node = state.files.get(cand);
-    if (node && node.kind !== "folder") return cand;
+  let t = page.trim();
+  if (!t) return from;
+  if (t.startsWith("/")) t = t.slice(1);
+  const exact = state.files.get(t);
+  if (exact && exact.kind !== "folder" && /\.(md|txt)$/i.test(t)) return t;
+  t = t.replace(/\.md$/i, "");
+  const lower = t.toLowerCase();
+  if (lower.includes("/")) {
+    let found = null;
+    const withMd = lower + ".md";
+    for (const p of notesByName.get(lower.slice(lower.lastIndexOf("/") + 1)) || []) {
+      const lp = p.toLowerCase();
+      if (lp === withMd) return p;
+      if (lp.endsWith("/" + withMd)) found = found ? better(found, p, "") : p;
+    }
+    return found;
   }
-  if (page.includes("/")) return null;
-  const path = byName.get(page);
-  return path && /\.(md|txt)$/i.test(path) ? path : null;
+  const cands = notesByName.get(lower);
+  if (!cands) return null;
+  const dir = dirName(from || "");
+  return cands.reduce((best, c) => better(best, c, dir));
 }
 
 /** Normalises "a/./b/../c" (no leading ..; a path that climbs above the vault is null). */

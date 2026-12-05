@@ -19,7 +19,8 @@ import { markdownSupport } from "./md-lang.js";
 import { livePreview, refreshPreview } from "./preview.js";
 import { folding, initialFolds } from "./fold.js";
 import { helpers } from "./helpers.js";
-import { linkClicks } from "./links.js";
+import { linkClicks, linkMenuItems } from "./links.js";
+import { findHeading } from "./headings.js";
 import { codeStyle, previewProse, sourceProse } from "./highlight.js";
 
 const SAVE_DELAY_MS = 800;
@@ -122,6 +123,31 @@ export function jumpTo(pos) {
   view.focus();
 }
 
+let pendingReveal = null; // { path, heading? | line? | pos? }: where to put the cursor once the note is shown
+
+/**
+ * Opens a place in a note: `{ heading }` (the text after # in a link), `{ line }` (1-based) or `{ pos }`.
+ * Applied at once when the note is shown, else when it has been loaded into the editor.
+ */
+export function revealIn(path, target) {
+  pendingReveal = { path, ...target };
+  if (shown && view && shown.path === path) applyReveal();
+}
+
+function applyReveal() {
+  const r = pendingReveal;
+  if (!r || !shown || !view || shown.path !== r.path) return;
+  pendingReveal = null;
+  const doc = view.state.doc;
+  let pos = null;
+  if (r.heading) pos = findHeading(view.state, r.heading);
+  else if (r.line) pos = doc.line(Math.min(Math.max(1, r.line), doc.lines)).from;
+  else if (typeof r.pos === "number") pos = Math.min(r.pos, doc.length);
+  if (pos === null) return;
+  view.dispatch({ selection: { anchor: pos }, effects: EditorView.scrollIntoView(pos, { y: r.heading || r.line ? "start" : "center", yMargin: 24 }) });
+  if (!isModalOpen()) view.focus();
+}
+
 function onEdit(entry) {
   entry.rev++;
   entry.status = "Unsaved";
@@ -172,6 +198,7 @@ async function doSave(entry) {
     entry.status = "Unsaved"; // typed during the save: the debounce timer is already running
   }
   renderStatus();
+  notifyEditor("saved");
 }
 
 /** Resolves when every unsaved note under `path` (the note itself or a folder) is on disk. */
@@ -378,6 +405,7 @@ function renderCrumbs(path) {
 async function show() {
   const mine = ++token;
   const path = state.active;
+  if (pendingReveal && pendingReveal.path !== path) pendingReveal = null;
   // Same note under the same entry (a rename or move): keep the view as it is.
   if (path && shown && shown.path === path) {
     renderCrumbs(path);
@@ -420,6 +448,7 @@ async function show() {
   renderStats();
   notifyEditor("shown");
   if (!isModalOpen()) view.focus();
+  applyReveal();
 }
 
 // ---- status bar ------------------------------------------------------------------------------------
@@ -462,7 +491,9 @@ function renderStats() {
 function openEditorMenu(e) {
   const sel = view.state.selection.main;
   const has = !sel.empty;
+  const link = linkMenuItems(e);
   menuAt(e, [
+    ...(link ? [...link, { sep: true }] : []),
     { label: "Cut", keys: "Ctrl+X", disabled: !has, run: () => clip("cut") },
     { label: "Copy", keys: "Ctrl+C", disabled: !has, run: () => clip("copy") },
     { label: "Paste", keys: "Ctrl+V", run: () => clip("paste") },

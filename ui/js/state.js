@@ -1,9 +1,9 @@
 // Shared UI state plus a minimal topic based change notification.
-// Topics: "settings", "recent", "vault", "tree", "tabs", "active", "layout", "expanded", "dirty".
+// Topics: "settings", "recent", "vault", "tree", "tabs", "active", "layout", "expanded", "dirty", "history".
 
 export const state = {
   version: "",
-  settings: { theme: "dark", font_size: 16, open_last_vault: true, readable_line_length: true, show_line_numbers: false, live_preview: true },
+  settings: { theme: "dark", font_size: 16, open_last_vault: true, readable_line_length: true, show_line_numbers: false, live_preview: true, update_links_on_rename: true },
   recent: [],
   vault: null, // { path, name }
   tree: [], // [Node]
