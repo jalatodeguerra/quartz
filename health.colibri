@@ -1,0 +1,749 @@
+// Two questions about the whole vault, answered from the link index (links.colibri) and the text the
+// search store (search.colibri) holds:
+//
+//  - unlinked mentions: which other notes write the name of a note (or one of its front matter
+//    `aliases:`) as plain text, and turning one of those mentions into a link;
+//  - the health report: broken links, orphan notes, unused attachments, empty notes and note names
+//    that two folders share.
+//
+// A mention is a whole word (letters, digits and `_` do not touch it), matched without regard to case,
+// outside links (`[[...]]`, `[text](url)`, a bare address), `inline code`, fenced code, the front
+// matter and heading lines.
+import fs
+import json
+import links
+import path
+import search
+import time
+
+/// How many notes `unlinked` lists, and how many mentions of each.
+const MAX_MENTION_NOTES = 200
+const MAX_MENTION_LINES = 20
+
+/// How many entries of each kind the health report lists (the counts are always whole).
+const MAX_LIST = 1000
+
+/// Mentions are shown cut to about this many characters.
+const MAX_CONTEXT = 160
+
+// ---- names -------------------------------------------------------------------------------------------
+
+/// The line (0-based) that closes the front matter, or -1 when the note has none.
+fn front_end(lines: List[str]) -> int {
+    if lines.is_empty() || lines[0].trim_end() != "---" {
+        return -1
+    }
+    for i in 1..lines.len() {
+        let t = lines[i].trim_end()
+        if t == "---" || t == "..." {
+            return i
+        }
+    }
+    return -1
+}
+
+/// One alias as written in the front matter: the quotes around it go.
+fn add_alias(raw: str, out: List[str]) {
+    let mut t = raw.trim()
+    if t.len() >= 2
+        && (
+            (t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))
+        ) {
+        t = t[1..t.len() - 1].trim()
+    }
+    if t != "" {
+        out.push(t)
+    }
+}
+
+/// The `aliases:` (or `alias:`) of the front matter of a note: `aliases: [A b, C]`, `aliases: A b, C` or
+/// a block list of `- item` lines. Names may hold spaces.
+pub fn aliases_of(text: str) -> List[str] {
+    let out: List[str] = []
+    if !text.starts_with("---") || !text.contains("alias") {
+        return out
+    }
+    let lines = text.split("\n")
+    let end = front_end(lines)
+    if end < 0 {
+        return out
+    }
+    let mut i = 1
+    while i < end {
+        let line = lines[i]
+        i += 1
+        if line.starts_with(" ") || line.starts_with("\t") {
+            continue
+        }
+        let kv = line.split_once(":") or {
+            continue
+        }
+        let (key, rest) = kv
+        let k = key.trim().to_lower()
+        if k != "aliases" && k != "alias" {
+            continue
+        }
+        let value = rest.trim()
+        if value != "" {
+            let mut v = value
+            if v.starts_with("[") {
+                v = v[1..v.len()]
+                if let some(close) = v.rfind("]") {
+                    v = v[0..close]
+                }
+            }
+            for part in v.split(",") {
+                add_alias(part, out)
+            }
+            continue
+        }
+        while i < end {
+            let t = lines[i].trim()
+            if t == "" {
+                i += 1
+            } else if t == "-" || t.starts_with("- ") {
+                add_alias(t[1..t.len()], out)
+                i += 1
+            } else {
+                break
+            }
+        }
+    }
+    return out
+}
+
+/// The names a mention of the note `p` can have: its own name, then its aliases (no empty ones, none twice).
+pub fn names_of(idx: links.Index, st: search.Store, p: str) -> List[str] {
+    let out: List[str] = []
+    let seen = Set[str]()
+    let mine = links.no_md(links.file_of(p))
+    let all = [mine]
+    if let some(d) = st.docs.get(p) {
+        for a in aliases_of(d.text) {
+            all.push(a)
+        }
+    }
+    for n in all {
+        let key = n.to_lower()
+        if key != "" && !seen.contains(key) {
+            seen.add(key)
+            out.push(n)
+        }
+    }
+    return out
+}
+
+// ---- finding mentions ----------------------------------------------------------------------------------
+
+/// A plain-text mention of a note. `line` is 1-based, `n` counts the mentions of the line from 0, `start`
+/// and `end` are bytes of the line. `text` is the line cut around the mention and `from`..`to` where the
+/// mention stands in it (in characters).
+pub struct Mention {
+    line: int
+    n: int
+    start: int
+    end: int
+    matched: str
+    text: str
+    from: int
+    to: int
+}
+
+/// The byte ranges of a line where a mention does not count: code, links, embeds and web addresses.
+fn blocked_ranges(s: str) -> List[(int, int)] {
+    let out: List[(int, int)] = []
+    for r in links.code_spans(s) {
+        out.push(r)
+    }
+    let n = s.len()
+    let mut from = 0
+    while from < n {
+        let a = s[from..n].find("[[") or {
+            break
+        }
+        let open = from + a
+        let close = s[open + 2..n].find("]]") or {
+            break
+        }
+        let end = open + 2 + close + 2
+        out.push((open, end))
+        from = end
+    }
+    from = 0
+    while from < n {
+        let c = s[from..n].find("](") or {
+            break
+        }
+        let at = from + c
+        let open = s[0..at].rfind("[") or {
+            from = at + 2
+            continue
+        }
+        let close = s[at + 2..n].find(")") or {
+            break
+        }
+        let end = at + 2 + close + 1
+        out.push((open, end))
+        from = end
+    }
+    from = 0
+    while from < n {
+        let u = s[from..n].find("://") or {
+            break
+        }
+        let at = from + u
+        let head = s[0..at]
+        let begin = (head.rfind(" ") or -1) + 1
+        let tail = s[at..n]
+        let stop = tail.find(" ") or tail.len()
+        out.push((begin, at + stop))
+        from = at + 3
+    }
+    return out
+}
+
+fn overlaps(ranges: List[(int, int)], a: int, b: int) -> bool {
+    for (x, y) in ranges {
+        if a < y && b > x {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_word_char(c: char) -> bool => c.is_alphanumeric() || c == '_'
+
+/// Whether the match `start..end` of `s` stands alone: no letter, digit or `_` right before or after.
+fn is_whole_word(s: str, start: int, end: int) -> bool {
+    if start > 0 {
+        let before = s[0..start].chars().to_list()
+        if is_word_char(before[before.len() - 1]) {
+            return false
+        }
+    }
+    if end < s.len() {
+        let after = s[end..s.len()].chars().to_list()
+        if is_word_char(after[0]) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether the line is a heading (`#` to `######`, then a space).
+fn is_heading_line(line: str) -> bool {
+    let t = line.trim_start()
+    if line.len() - t.len() > 3 || !t.starts_with("#") {
+        return false
+    }
+    let mut k = 0
+    while k < t.len() && t[k..k + 1] == "#" {
+        k += 1
+    }
+    return k <= 6 && (k == t.len() || t[k..k + 1] == " " || t[k..k + 1] == "\t")
+}
+
+/// The line shortened around the mention `start..end` to about MAX_CONTEXT characters, and where the
+/// mention stands in the result (characters).
+fn mention_context(s: str, start: int, end: int) -> (str, int, int) {
+    let t = s.trim()
+    let lead = s.len() - s.trim_start().len()
+    let cs = s[0..start].chars().count() - s[0..lead].chars().count()
+    let cl = s[start..end].chars().count()
+    let chars = t.chars().to_list()
+    if chars.len() <= MAX_CONTEXT {
+        return (t, cs, cs + cl)
+    }
+    let mut from = (cs - 60).max(0)
+    if cs + cl > from + MAX_CONTEXT {
+        from = (cs + cl - MAX_CONTEXT).max(0).min(cs)
+    }
+    let to = (from + MAX_CONTEXT).min(chars.len())
+    let b = StrBuilder()
+    let shift = if from > 0 { 1 } else { 0 }
+    if from > 0 {
+        b.push("…")
+    }
+    for i in from..to {
+        b.push_char(chars[i])
+    }
+    if to < chars.len() {
+        b.push("…")
+    }
+    return (b.to_str(), cs - from + shift, cs - from + shift + cl)
+}
+
+/// The mentions of `names` in one line, left to right; the longer one wins where two overlap. Empty
+/// when the line cannot be searched (lower casing it changed its length).
+fn line_mentions(s: str, names: List[str], line_no: int) -> List[Mention] {
+    let out: List[Mention] = []
+    let lower = s.to_lower()
+    if lower.len() != s.len() {
+        return out
+    }
+    let found: List[(int, int)] = []
+    for name in names {
+        let nl = name.to_lower()
+        if nl == "" || !lower.contains(nl) {
+            continue
+        }
+        let mut pos = 0
+        while pos < lower.len() {
+            let f = lower[pos..lower.len()].find(nl) or {
+                break
+            }
+            let at = pos + f
+            let end = at + nl.len()
+            pos = end
+            if is_whole_word(lower, at, end) {
+                found.push((at, end))
+            }
+        }
+    }
+    if found.is_empty() {
+        return out
+    }
+    let blocked = blocked_ranges(s)
+    found.sort_by_key(fn(m) => (m.0, 0 - (m.1 - m.0)))
+    let mut last = 0
+    let mut n = 0
+    for (a, b) in found {
+        if a < last || overlaps(blocked, a, b) {
+            continue
+        }
+        last = b
+        let (text, from, to) = mention_context(s, a, b)
+        out.push(
+            Mention {
+                line: line_no,
+                n: n,
+                start: a,
+                end: b,
+                matched: s[a..b],
+                text: text,
+                from: from,
+                to: to,
+            },
+        )
+        n += 1
+    }
+    return out
+}
+
+/// Every mention of `names` in the text of a note. Not looked into: the front matter, fenced code and
+/// heading lines.
+pub fn mentions_in(text: str, names: List[str]) -> List[Mention] {
+    let out: List[Mention] = []
+    let lines = text.split("\n")
+    let mut mark = ""
+    let mut mark_len = 0
+    let mut front = lines.len() > 0 && lines[0].trim_end() == "---" && front_end(lines) > 0
+    let mut n = 0
+    for raw in lines {
+        n += 1
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1] } else { raw }
+        if front {
+            if n > 1 && (line.trim_end() == "---" || line.trim_end() == "...") {
+                front = false
+            }
+            continue
+        }
+        if mark != "" {
+            if links.closes_fence(line, mark, mark_len) {
+                mark = ""
+            }
+            continue
+        }
+        if line.contains("```") || line.contains("~~~") {
+            let (m, k, _) = links.fence_of(line)
+            if m != "" {
+                mark = m
+                mark_len = k
+                continue
+            }
+        }
+        if is_heading_line(line) {
+            continue
+        }
+        for m in line_mentions(line, names, n) {
+            out.push(m)
+        }
+    }
+    return out
+}
+
+fn obj(entries: List[(str, json.Value)]) -> json.Value {
+    let m = Map[str, json.Value]()
+    for (k, v) in entries {
+        m[k] = v
+    }
+    return json.Value.map(m)
+}
+
+fn text_value(s: str) -> json.Value => json.Value.str(s)
+
+fn int_value(n: int) -> json.Value => json.Value.int(n)
+
+/// `links.unlinked`: the notes that mention `p` (or one of its aliases) without linking to it. `root` is
+/// the folder of the vault (for the modification times the page gives back to `link_in_text`'s caller).
+pub fn unlinked_value(idx: links.Index, st: search.Store, root: str, p: str) -> json.Value {
+    let start = time.now()
+    let names = names_of(idx, st, p)
+    let folded = names.map(fn(n) => search.fold(st, n))
+    let hits: List[(str, List[Mention])] = []
+    for (q, d) in st.docs {
+        if q == p || d.text == "" {
+            continue
+        }
+        let mut maybe = false
+        for f in folded {
+            if f != "" && d.folded.contains(f) {
+                maybe = true
+                break
+            }
+        }
+        if !maybe {
+            continue
+        }
+        let found = mentions_in(d.text, names)
+        if !found.is_empty() {
+            hits.push((q, found))
+        }
+    }
+    hits.sort_by_key(fn(h) => (links.no_md(links.file_of(h.0)).to_lower(), h.0))
+    let total = hits.len()
+    let list: List[json.Value] = []
+    for (q, found) in hits {
+        if list.len() >= MAX_MENTION_NOTES {
+            break
+        }
+        let mtime = match fs.stat_follow(path.join(root, q)) {
+            ok(info) => info.modified
+            err(_)   => 0.0
+        }
+        let contexts: List[json.Value] = []
+        for m in found {
+            if contexts.len() >= MAX_MENTION_LINES {
+                break
+            }
+            contexts.push(
+                obj(
+                    [
+                        ("line", int_value(m.line)),
+                        ("n", int_value(m.n)),
+                        ("text", text_value(m.text)),
+                        ("from", int_value(m.from)),
+                        ("to", int_value(m.to)),
+                        ("matched", text_value(m.matched)),
+                    ],
+                ),
+            )
+        }
+        list.push(
+            obj(
+                [
+                    ("path", text_value(q)),
+                    ("name", text_value(links.no_md(links.file_of(q)))),
+                    ("mtime", json.Value.float(mtime)),
+                    ("count", int_value(found.len())),
+                    ("contexts", json.Value.list(contexts)),
+                ],
+            ),
+        )
+    }
+    return obj(
+        [
+            ("mentions", json.Value.list(list)),
+            ("total", int_value(total)),
+            ("names", json.Value.list(names.map(fn(n) => text_value(n)))),
+            ("took_ms", json.Value.float((time.now() - start) * 1000.0)),
+        ],
+    )
+}
+
+/// The result of turning a mention into a link: the new text of the source note, or `done` false when the
+/// mention is not there any more.
+pub struct Linked {
+    done: bool
+    text: str
+}
+
+/// Turns the `n`-th mention on `line` of `text` (it must read `matched`) into a link to the note `target`:
+/// `[[Name]]`, or `[[Name|as written]]` when the text differs from the name (case, or an alias).
+pub fn link_in_text(
+    idx: links.Index,
+    st: search.Store,
+    target: str,
+    text: str,
+    line: int,
+    n: int,
+    matched: str,
+) -> Linked {
+    let none_found = Linked { done: false, text: text }
+    let names = names_of(idx, st, target)
+    let mut hit: Mention? = none
+    for m in mentions_in(text, names) {
+        if m.line == line && m.n == n {
+            hit = some(m)
+        }
+    }
+    let m = hit or {
+        return none_found
+    }
+    if m.matched != matched {
+        return none_found
+    }
+    let name = links.shortest_link(idx, target)
+    let link = if name == matched { "[[{name}]]" } else { "[[{name}|{matched}]]" }
+    let lines = text.split("\n")
+    let s = lines[line - 1]
+    lines[line - 1] = s[0..m.start] + link + s[m.end..s.len()]
+    return Linked { done: true, text: lines.join("\n") }
+}
+
+// ---- the health report -------------------------------------------------------------------------------
+
+/// The files of the vault that are not notes: (path, size in bytes). Hidden entries (dot names) and
+/// links to folders are left out, like in the tree.
+pub fn list_files(root: str) -> List[(str, int)] {
+    let out: List[(str, int)] = []
+    walk_files(root, "", out, 0)
+    return out
+}
+
+fn walk_files(abs: str, rel: str, out: List[(str, int)], depth: int) {
+    if depth > 40 {
+        return
+    }
+    let names = fs.list(abs) or {
+        return
+    }
+    for name in names {
+        if name.starts_with(".") {
+            continue
+        }
+        let full = path.join(abs, name)
+        let info = fs.stat(full) or {
+            continue
+        }
+        let mut kind = info.kind
+        let mut size = info.size
+        if kind == "symlink" {
+            let target = fs.stat_follow(full) or {
+                continue
+            }
+            kind = if target.kind == "file" { "file" } else { "" }
+            size = target.size
+        }
+        let child = links.join_rel(rel, name)
+        if kind == "dir" {
+            walk_files(full, child, out, depth + 1)
+        } else if kind == "file" && !links.is_md(name) {
+            out.push((child, size))
+        }
+    }
+}
+
+/// The trailing parts of a path, lower case, each from a folder boundary: `a/b/c.png` -> `c.png`,
+/// `b/c.png`, `a/b/c.png`.
+fn suffixes_of(lpath: str) -> List[str] {
+    let parts = lpath.split("/")
+    let out: List[str] = []
+    for k in 1..parts.len() + 1 {
+        out.push(parts[parts.len() - k..parts.len()].join("/"))
+    }
+    return out
+}
+
+/// The set of lower case paths and names the notes link or embed as files: `paths` for markdown links
+/// (resolved against the note), `names` for wikilinks (a name or a trailing part of a path).
+fn used_files(idx: links.Index) -> (Set[str], Set[str]) {
+    let paths = Set[str]()
+    let names = Set[str]()
+    for (_, note) in idx.notes {
+        for f in note.files {
+            if f.kind == "md" {
+                let rel = if f.target.starts_with("/") {
+                    links.normalize_rel(f.target)
+                } else {
+                    links.normalize_rel(links.join_rel(links.dir_of(note.path), f.target))
+                }
+                if let some(r) = rel {
+                    paths.add(r.to_lower())
+                }
+            } else {
+                let mut t = f.target.to_lower()
+                if t.starts_with("/") {
+                    t = t[1..t.len()]
+                }
+                names.add(t)
+            }
+        }
+    }
+    return (paths, names)
+}
+
+fn is_daily(p: str) -> bool => p.to_lower().starts_with("daily/")
+
+/// `vault.health`: what is wrong or untidy in the vault.
+pub fn health_value(idx: links.Index, st: search.Store, root: str) -> json.Value {
+    let start = time.now()
+    let paths: List[str] = []
+    for (p, _) in idx.notes {
+        paths.push(p)
+    }
+    paths.sort_by_key(fn(p) => p.to_lower())
+
+    // Links that find no note, and block references to a block that is not there.
+    let broken: List[json.Value] = []
+    let mut broken_total = 0
+    for p in paths {
+        let note = idx.notes[p]
+        for l in note.links {
+            let mut kind = ""
+            if l.resolved == "" {
+                kind = "note"
+            } else if links.block_of(l) != ""
+                && !links.has_block(idx, l.resolved, links.block_of(l)) {
+                kind = "block"
+            }
+            if kind == "" {
+                continue
+            }
+            broken_total += 1
+            if broken.len() < MAX_LIST {
+                broken.push(
+                    obj(
+                        [
+                            ("path", text_value(p)),
+                            ("name", text_value(note.name)),
+                            ("line", int_value(l.line)),
+                            ("target", text_value(l.target)),
+                            ("raw", text_value(l.raw)),
+                            ("kind", text_value(kind)),
+                            ("create", json.Value.bool(kind == "note" && l.kind == "wiki")),
+                        ],
+                    ),
+                )
+            }
+        }
+    }
+
+    // Notes nothing links to and that link to nothing.
+    let orphans: List[json.Value] = []
+    let mut orphan_total = 0
+    for p in paths {
+        let note = idx.notes[p]
+        if links.incoming_count(idx, p) > 0 {
+            continue
+        }
+        if note.links.any(fn(l) => l.resolved != "" && l.resolved != p) {
+            continue
+        }
+        orphan_total += 1
+        if orphans.len() < MAX_LIST {
+            orphans.push(
+                obj(
+                    [
+                        ("path", text_value(p)),
+                        ("name", text_value(note.name)),
+                        ("daily", json.Value.bool(is_daily(p))),
+                    ],
+                ),
+            )
+        }
+    }
+
+    // Notes with nothing in them.
+    let empty: List[json.Value] = []
+    let mut empty_total = 0
+    for p in paths {
+        let d = st.docs.get(p) or {
+            continue
+        }
+        if d.size == 0 || (d.text != "" && d.text.trim() == "") {
+            empty_total += 1
+            if empty.len() < MAX_LIST {
+                empty.push(obj([("path", text_value(p)), ("name", text_value(idx.notes[p].name))]))
+            }
+        }
+    }
+
+    // Names two notes share, which makes a short link between them ambiguous.
+    let duplicates: List[json.Value] = []
+    let keys: List[str] = []
+    for (k, list) in idx.by_name {
+        if list.len() > 1 {
+            keys.push(k)
+        }
+    }
+    keys.sort()
+    for k in keys {
+        let list = idx.by_name[k].map(fn(p) => p)
+        list.sort_by_key(fn(p) => p)
+        if duplicates.len() < MAX_LIST {
+            duplicates.push(
+                obj(
+                    [
+                        ("name", text_value(idx.notes[list[0]].name)),
+                        ("paths", json.Value.list(list.map(fn(p) => text_value(p)))),
+                    ],
+                ),
+            )
+        }
+    }
+
+    // Files no note links or embeds.
+    let files = list_files(root)
+    let (used_paths, used_names) = used_files(idx)
+    let unused: List[(str, int)] = []
+    for (rel, size) in files {
+        let lower = rel.to_lower()
+        if used_paths.contains(lower) {
+            continue
+        }
+        let mut used = false
+        for s in suffixes_of(lower) {
+            if used_names.contains(s) {
+                used = true
+                break
+            }
+        }
+        if !used {
+            unused.push((rel, size))
+        }
+    }
+    unused.sort_by_key(fn(f) => f.0.to_lower())
+    let attachments: List[json.Value] = []
+    for (rel, size) in unused {
+        if attachments.len() >= MAX_LIST {
+            break
+        }
+        attachments.push(obj([("path", text_value(rel)), ("size", int_value(size))]))
+    }
+
+    return obj(
+        [
+            ("broken", json.Value.list(broken)),
+            ("orphans", json.Value.list(orphans)),
+            ("attachments", json.Value.list(attachments)),
+            ("empty", json.Value.list(empty)),
+            ("duplicates", json.Value.list(duplicates)),
+            (
+                "counts",
+                obj(
+                    [
+                        ("broken", int_value(broken_total)),
+                        ("orphans", int_value(orphan_total)),
+                        ("attachments", int_value(unused.len())),
+                        ("empty", int_value(empty_total)),
+                        ("duplicates", int_value(keys.len())),
+                    ],
+                ),
+            ),
+            ("notes", int_value(paths.len())),
+            ("files", int_value(files.len())),
+            ("took_ms", json.Value.float((time.now() - start) * 1000.0)),
+        ],
+    )
+}

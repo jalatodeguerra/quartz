@@ -15,6 +15,7 @@
 import fs
 import json
 import path
+import rand
 import str
 import url
 
@@ -64,9 +65,25 @@ pub class Link {
     resolved: str
 }
 
+/// A block id (`^id` at the end of a line, or alone on a line after the block) and the line it is on.
+pub struct BlockId {
+    id: str
+    line: int
+}
+
+/// A link or embed of a note that is not to a note: `[[photo.png]]`, `![](Attachments/a.pdf)`. `target`
+/// is as written (URL-decoded for a markdown link), `kind` is "wiki" or "md".
+pub struct FileRef {
+    target: str
+    kind: str
+    line: int
+}
+
 pub struct Parsed {
     links: List[Link]
     headings: List[Heading]
+    blocks: List[BlockId]
+    files: List[FileRef]
 }
 
 pub class Note {
@@ -79,6 +96,8 @@ pub class Note {
     lpath: str
     links: List[Link]
     headings: List[Heading]
+    blocks: List[BlockId]
+    files: List[FileRef]
     /// The links and where they stand, as text: two notes with the same `sig` link alike.
     sig: str
 }
@@ -118,16 +137,16 @@ pub fn new_index() -> Index {
 
 // ---- paths -------------------------------------------------------------------------------------------
 
-fn is_md(p: str) -> bool => p.to_lower().ends_with(".md")
+pub fn is_md(p: str) -> bool => p.to_lower().ends_with(".md")
 
-fn dir_of(p: str) -> str {
+pub fn dir_of(p: str) -> str {
     return match p.rfind("/") {
         some(i) => p[0..i]
         none    => ""
     }
 }
 
-fn file_of(p: str) -> str {
+pub fn file_of(p: str) -> str {
     return match p.rfind("/") {
         some(i) => p[i + 1..p.len()]
         none    => p
@@ -135,14 +154,14 @@ fn file_of(p: str) -> str {
 }
 
 /// `x.md` -> `x` (the ending in any case), anything else unchanged.
-fn no_md(p: str) -> str {
+pub fn no_md(p: str) -> str {
     if is_md(p) {
         return p[0..p.len() - 3]
     }
     return p
 }
 
-fn join_rel(dir: str, name: str) -> str {
+pub fn join_rel(dir: str, name: str) -> str {
     if dir == "" {
         return name
     }
@@ -150,7 +169,7 @@ fn join_rel(dir: str, name: str) -> str {
 }
 
 /// `a/./b/../c` -> `a/c`; none when it climbs above the top.
-fn normalize_rel(p: str) -> str? {
+pub fn normalize_rel(p: str) -> str? {
     let out: List[str] = []
     for part in p.split("/") {
         if part == "" || part == "." {
@@ -295,7 +314,7 @@ fn make_link(
 }
 
 /// The `[[...]]` that starts at `at`; adds the link when it is one. Returns where to go on from.
-fn scan_wiki(s: str, at: int, line_no: int, out: List[Link]) -> int {
+fn scan_wiki(s: str, at: int, line_no: int, out: List[Link], files: List[FileRef]) -> int {
     let n = s.len()
     let embed = s[0..at].ends_with("!")
     let start = if embed { at - 1 } else { at }
@@ -328,6 +347,7 @@ fn scan_wiki(s: str, at: int, line_no: int, out: List[Link]) -> int {
         return end
     }
     if has_file_ext(trimmed) {
+        files.push(FileRef { target: trimmed, kind: "wiki", line: line_no })
         return end
     }
     let lead = page.len() - page.trim_start().len()
@@ -364,7 +384,7 @@ fn has_scheme(p: str) -> bool {
 }
 
 /// The `](` at `c`: a markdown link to a note, or nothing. Returns where to go on from.
-fn scan_md(s: str, c: int, floor: int, line_no: int, out: List[Link]) -> int {
+fn scan_md(s: str, c: int, floor: int, line_no: int, out: List[Link], files: List[FileRef]) -> int {
     let n = s.len()
     let o = floor + (
         s[floor..c].rfind("[") or {
@@ -426,7 +446,11 @@ fn scan_md(s: str, c: int, floor: int, line_no: int, out: List[Link]) -> int {
         frag = raw[h + 1..raw.len()]
     }
     let decoded = url.decode(rawpath) or rawpath
-    if decoded == "" || has_scheme(decoded) || !is_md(decoded) {
+    if decoded == "" || has_scheme(decoded) {
+        return end
+    }
+    if !is_md(decoded) {
+        files.push(FileRef { target: decoded, kind: "md", line: line_no })
         return end
     }
     let heading = url.decode(frag) or frag
@@ -450,7 +474,7 @@ fn scan_md(s: str, c: int, floor: int, line_no: int, out: List[Link]) -> int {
 }
 
 /// The links of one line (not inside code).
-fn scan_line(s: str, line_no: int, out: List[Link]) {
+fn scan_line(s: str, line_no: int, out: List[Link], files: List[FileRef]) {
     if !s.contains("[[") && !s.contains("](") {
         return
     }
@@ -480,9 +504,9 @@ fn scan_line(s: str, line_no: int, out: List[Link]) {
             continue
         }
         if kind == "w" {
-            from = scan_wiki(s, at, line_no, out)
+            from = scan_wiki(s, at, line_no, out, files)
         } else {
-            from = scan_md(s, at, from, line_no, out)
+            from = scan_md(s, at, from, line_no, out, files)
         }
     }
 }
@@ -555,7 +579,7 @@ fn plain_heading(text: str) -> str {
 }
 
 /// `## Title ##` -> (2, "Title"); none when the line is not an ATX heading.
-fn heading_of(line: str) -> (int, str)? {
+pub fn heading_of(line: str) -> (int, str)? {
     let t = line.trim_start()
     if !t.starts_with("#") || line.len() - t.len() > 3 {
         return none
@@ -585,10 +609,13 @@ fn heading_of(line: str) -> (int, str)? {
     return some((level, plain_heading(text)))
 }
 
-/// Reads the links and headings out of a note's text (the links are not resolved yet).
+/// Reads the links, headings, block ids and file references out of a note's text (the links are not
+/// resolved yet).
 pub fn parse(text: str) -> Parsed {
     let links: List[Link] = []
     let headings: List[Heading] = []
+    let blocks: List[BlockId] = []
+    let files: List[FileRef] = []
     let mut mark = ""
     let mut mark_len = 0
     let mut n = 0
@@ -610,10 +637,261 @@ pub fn parse(text: str) -> Parsed {
         }
         if let some((level, title)) = heading_of(line) {
             headings.push(Heading { level: level, text: title, line: n })
+        } else if line.contains("^") {
+            let id = block_id_in(line)
+            if id != "" {
+                blocks.push(BlockId { id: id, line: n })
+            }
         }
-        scan_line(line, n, links)
+        scan_line(line, n, links, files)
     }
-    return Parsed { links: links, headings: headings }
+    return Parsed { links: links, headings: headings, blocks: blocks, files: files }
+}
+
+// ---- block ids ---------------------------------------------------------------------------------------
+
+fn is_id_char(c: char) -> bool => c.is_alphanumeric() || c == '-'
+
+/// The block id at the end of a line (`Some paragraph ^abc123`, or a line that is only `^abc123`), or "".
+/// The `^` must start the line or follow a space, and the id is letters, digits and `-`.
+pub fn block_id_in(line: str) -> str {
+    let t = line.trim_end()
+    let at = t.rfind("^") or {
+        return ""
+    }
+    let id = t[at + 1..t.len()]
+    if id == "" || !id.chars().to_list().all(fn(c) => is_id_char(c)) {
+        return ""
+    }
+    if at > 0 && !t[0..at].ends_with(" ") && !t[0..at].ends_with("\t") {
+        return ""
+    }
+    return id
+}
+
+/// A paragraph, list item, quote or other run of lines a block reference can point at. `start` and
+/// `end` are 1-based lines (both included); `id` is its block id or "". `text` is its first line
+/// without the list or quote marker and the id, cut to MAX_BLOCK_TEXT characters.
+pub class Block {
+    id: str
+    start: int
+    end: int
+    text: str
+}
+
+/// How much of a block `links.blocks` shows.
+const MAX_BLOCK_TEXT = 80
+
+/// What a line is, for telling blocks apart: "blank", "heading", "fence" (a code fence line), "table",
+/// "list", "quote", "id" (only a block id) or "text".
+fn line_kind(line: str) -> str {
+    let t = line.trim()
+    if t == "" {
+        return "blank"
+    }
+    if heading_of(line).is_some() {
+        return "heading"
+    }
+    if t.starts_with("|") {
+        return "table"
+    }
+    if t.starts_with(">") {
+        return "quote"
+    }
+    if t.starts_with("^") && block_id_in(t) != "" && t[1..t.len()] == block_id_in(t) {
+        return "id"
+    }
+    if is_list_line(line) {
+        return "list"
+    }
+    return "text"
+}
+
+/// Whether the line starts a list item (`-`, `*`, `+` or `1.` / `1)` then a space).
+fn is_list_line(line: str) -> bool {
+    let t = line.trim_start()
+    if t.len() >= 2 && (t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ")) {
+        return true
+    }
+    let mut k = 0
+    while k < t.len() && t[k..k + 1] >= "0" && t[k..k + 1] <= "9" {
+        k += 1
+    }
+    return k > 0
+        && k + 1 < t.len()
+        && (t[k..k + 1] == "." || t[k..k + 1] == ")")
+        && t[k + 1..k + 2] == " "
+}
+
+/// The first line of a block as it is shown: markers and the id taken off, at most MAX_BLOCK_TEXT characters.
+fn block_label(line: str) -> str {
+    let mut t = line.trim()
+    while t.starts_with(">") {
+        t = t[1..t.len()].trim_start()
+    }
+    if is_list_line(t) {
+        let sp = t.find(" ") or {
+            return t
+        }
+        t = t[sp + 1..t.len()].trim_start()
+    }
+    if t.starts_with("[ ] ") || t.starts_with("[x] ") || t.starts_with("[X] ") {
+        t = t[4..t.len()]
+    }
+    let id = block_id_in(t)
+    if id != "" {
+        t = t[0..t.len() - id.len() - 1].trim_end()
+    }
+    let chars = t.chars().to_list()
+    if chars.len() <= MAX_BLOCK_TEXT {
+        return t
+    }
+    let b = StrBuilder()
+    for i in 0..MAX_BLOCK_TEXT {
+        b.push_char(chars[i])
+    }
+    return b.to_str().trim_end() + "…"
+}
+
+/// The blocks of a note, in order. Headings, code, front matter, blank lines and tables are not blocks;
+/// every list item is one; a quote is one; the lines of a paragraph are one. A line that is only
+/// `^id` gives that id to the block before it (a blank line may sit between them).
+pub fn blocks_of(text: str) -> List[Block] {
+    let out: List[Block] = []
+    let lines = text.split("\n")
+    let mut mark = ""
+    let mut mark_len = 0
+    let mut open = false
+    let mut open_kind = ""
+    let mut n = 0
+    let mut front = lines.len() > 0 && lines[0].trim_end() == "---"
+    for raw in lines {
+        n += 1
+        let line = raw.trim_end()
+        if front {
+            if n > 1 && (line == "---" || line == "...") {
+                front = false
+            }
+            continue
+        }
+        if mark != "" {
+            if closes_fence(line, mark, mark_len) {
+                mark = ""
+            }
+            continue
+        }
+        if line.contains("```") || line.contains("~~~") {
+            let (m, k, _) = fence_of(line)
+            if m != "" {
+                mark = m
+                mark_len = k
+                open = false
+                continue
+            }
+        }
+        let kind = line_kind(line)
+        if kind == "blank" || kind == "heading" || kind == "table" {
+            open = false
+            continue
+        }
+        if kind == "id" {
+            if !out.is_empty() && out[out.len() - 1].id == "" && out[out.len() - 1].end >= n - 2 {
+                out[out.len() - 1].id = block_id_in(line)
+            }
+            open = false
+            continue
+        }
+        // A line of text goes on with the open block; a quote line only with a quote; a list item starts a block.
+        if open && (kind == "text" || (kind == "quote" && open_kind == "quote")) {
+            out[out.len() - 1].end = n
+            continue
+        }
+        out.push(Block { id: block_id_in(line), start: n, end: n, text: block_label(line) })
+        open = true
+        open_kind = kind
+    }
+    // An id on the last line of a multi-line block belongs to the block, not to a block of its own.
+    for b in out {
+        if b.end > b.start && b.id == "" {
+            b.id = block_id_in(lines[b.end - 1])
+        }
+    }
+    return out
+}
+
+/// The letters a generated block id is made of.
+const ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+/// A block id of 6 random letters and digits that is not in `taken`.
+pub fn new_block_id(taken: Set[str]) -> str {
+    let alphabet = ID_ALPHABET.chars().to_list()
+    let mut id = ""
+    let mut guard = 0
+    while guard < 50 && (id == "" || taken.contains(id)) {
+        let b = StrBuilder()
+        for _i in 0..6 {
+            b.push_char(alphabet[rand.int(0, alphabet.len() - 1)])
+        }
+        id = b.to_str()
+        guard += 1
+    }
+    return id
+}
+
+/// The result of giving a block an id: the new text of the note and the id the block now has.
+pub struct Identified {
+    text: str
+    id: str
+    created: bool
+}
+
+/// Gives the block that starts at line `start` the id `want` (a new one when `want` is empty or used in
+/// another place), by appending ` ^id` to its last line. A block that has an id already keeps it and the
+/// text is returned unchanged. None when no block starts at that line.
+pub fn identify_block(text: str, start: int, want: str) -> Identified? {
+    let blocks = blocks_of(text)
+    let mut found: Block? = none
+    let taken = Set[str]()
+    for b in blocks {
+        if b.id != "" {
+            taken.add(b.id)
+        }
+        if b.start == start {
+            found = some(b)
+        }
+    }
+    let b = found or {
+        return none
+    }
+    if b.id != "" {
+        return some(Identified { text: text, id: b.id, created: false })
+    }
+    let mut id = want
+    if id == "" || taken.contains(id) || !id.chars().to_list().all(fn(c) => is_id_char(c)) {
+        id = new_block_id(taken)
+    }
+    let lines = text.split("\n")
+    let last = lines[b.end - 1]
+    let cr = last.ends_with("\r")
+    let body = if cr { last[0..last.len() - 1] } else { last }
+    lines[b.end - 1] = body.trim_end() + " ^" + id + (if cr { "\r" } else { "" })
+    return some(Identified { text: lines.join("\n"), id: id, created: true })
+}
+
+/// Whether the note `p` has the block id `id`.
+pub fn has_block(idx: Index, p: str, id: str) -> bool {
+    let note = idx.notes.get(p) or {
+        return false
+    }
+    return note.blocks.any(fn(b) => b.id == id)
+}
+
+/// The block id of a link (`[[Note#^id]]`), or "".
+pub fn block_of(l: Link) -> str {
+    if l.heading.starts_with("^") {
+        return l.heading[1..l.heading.len()]
+    }
+    return ""
 }
 
 // ---- resolving ---------------------------------------------------------------------------------------
@@ -838,6 +1116,8 @@ fn new_note(p: str, parsed: Parsed) -> Note {
         lpath: no_md(p).to_lower(),
         links: parsed.links,
         headings: parsed.headings,
+        blocks: parsed.blocks,
+        files: parsed.files,
         sig: sig_of(parsed.links),
     }
 }
@@ -860,6 +1140,8 @@ pub fn put(idx: Index, p: str, text: str) -> bool {
         unregister(idx, old)
         old.links = parsed.links
         old.headings = parsed.headings
+        old.blocks = parsed.blocks
+        old.files = parsed.files
         register(idx, old)
         let changed = sig != old.sig
         old.sig = sig

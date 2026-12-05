@@ -12,7 +12,7 @@
 // Methods: app.ready, app.pick_folder, vault.open, vault.close, vault.tree, note.read, note.write,
 // note.create, folder.create, entry.rename, entry.move, entry.trash, entry.reveal, app.open_url, settings.set,
 // workspace.save, recent.remove, code.run, code.cancel, repl.eval, repl.reset, links.complete, links.headings, links.resolve, links.backlinks,
-// links.opened, search.query, tags.list, tags.complete, scripts.list, scripts.start, scripts.run, scripts.toggle, scripts.new,
+// links.opened, links.blocks, links.ensure_block, links.unlinked, links.link_mention, vault.health, search.query, tags.list, tags.complete, scripts.list, scripts.start, scripts.run, scripts.toggle, scripts.new,
 // scripts.reveal, scripts.log.clear, code.complete, code.diagnose, selftest.done and (self-test only) selftest.touch. An unknown
 // method, a missing or wrong parameter, or a failing handler all end in an `error` answer; nothing
 // here panics on bad input. All paths are vault-relative with `/` (vault.validate_rel), and the
@@ -104,6 +104,34 @@
 //                                           (`text` is the line of the link, trimmed, at most ~160 characters,
 //                                           `link` the link as written inside it; a note's links to itself
 //                                           are left out; at most 20 contexts per note)
+//   links.blocks {target, from?} | {text}  -> {path, blocks: [{id, start, end, text}]}   the paragraphs, list items and quotes
+//                                           of the note `target` finds (or of the given `text`, for the note being
+//                                           edited; then `path` is null): `start`..`end` are 1-based lines, `text` the
+//                                           first line (list or quote marker and id left off, at most 80 characters),
+//                                           `id` the block id or "". `[[Note#^id]]` links to such a block.
+//   links.ensure_block {path, start, id?}  -> {id, created, mtime}   gives the block of `path` that starts at line `start`
+//                                           a block id (`id` when it is free and well formed, else a generated one) by
+//                                           appending ` ^id` to its last line, written like note.write (atomically,
+//                                           an own write: the page gets note.changed, which reloads the note where it
+//                                           is open). A block that has an id keeps it (`created` false). The page
+//                                           saves its unsaved text of that note first.
+//   links.unlinked {path}                 -> {mentions: [{path, name, mtime, count, contexts: [{line, n, text, from, to,
+//                                            matched}]}], total, names, took_ms}   notes that write the name of `path` (or an
+//                                           alias of its front matter `aliases:`) as plain text: whole words, any
+//                                           case, not inside links, code, headings or the front matter. `n` counts the
+//                                           mentions of the line, `from`..`to` is where it stands in `text` (characters).
+//   links.link_mention {path, source, line, n, text, mtime} -> {linked: true, mtime, text}, or {conflict: true}
+//                                           turns the `n`-th mention in line `line` of the note `source` (it must read
+//                                           `text`) into a link to `path`: `[[Name]]`, or `[[Name|text as written]]`
+//                                           when that differs. `mtime` is the one `links.unlinked` gave: when the file
+//                                           changed since, or the mention is gone, nothing is written (`conflict`).
+//                                           An own write, like ensure_block.
+//   vault.health {}                       -> {broken, orphans, attachments, empty, duplicates, counts, notes, files, took_ms}
+//                                           broken [{path, name, line, target, raw, kind: note|block, create}]; orphans
+//                                           [{path, name, daily}] (no link in or out); attachments [{path, size}] (files
+//                                           other than notes that no note links or embeds); empty [{path, name}];
+//                                           duplicates [{name, paths}]; `counts` has the whole numbers (the lists stop
+//                                           at 1000 entries).
 //   links.opened {path}                   -> null        the page opened this note (remembered: the last 50,
 //                                           also in workspace.json as `recent`)
 //
@@ -153,6 +181,7 @@ import config
 import fileops
 import fs
 import fsutil
+import health
 import json
 import links
 import search
@@ -590,6 +619,149 @@ fn tags_list(app: App) -> Result[json.Value] {
 fn tags_complete(app: App, params: json.Value) -> Result[json.Value] {
     let _ = need_index(app)?
     return ok(search.tag_complete(app.store, opt_str_param(params, "query")? or ""))
+}
+
+/// Tells everyone about a note the app wrote itself (not the watcher's business): the own-write
+/// bookkeeping, both indexes and the page, which reloads the note where it is open.
+fn own_write(app: App, rel: str, text: str, mtime: float) {
+    changes.remember(app.writes, rel, mtime)
+    index_put(app, rel, text)
+    let m = Map[str, json.Value]()
+    m["path"] = json.Value.str(rel)
+    m["text"] = json.Value.str(text)
+    m["mtime"] = json.Value.float(mtime)
+    push_event(app, "note.changed", json.Value.map(m).to_json() or "{{}}")
+}
+
+fn block_value(b: links.Block) -> json.Value {
+    return object(
+        [
+            ("id", json.Value.str(b.id)),
+            ("start", json.Value.int(b.start)),
+            ("end", json.Value.int(b.end)),
+            ("text", json.Value.str(b.text)),
+        ],
+    )
+}
+
+/// links.blocks {target, from?} | {text}
+fn links_blocks(app: App, params: json.Value) -> Result[json.Value] {
+    if let some(text) = opt_str_param(params, "text")? {
+        return ok(
+            object(
+                [
+                    ("path", json.Value.null()),
+                    ("blocks", json.Value.list(links.blocks_of(text).map(fn(b) => block_value(b)))),
+                ],
+            ),
+        )
+    }
+    let v = need_vault(app)?
+    let idx = need_index(app)?
+    let target = str_param(params, "target")?
+    let from = opt_str_param(params, "from")? or ""
+    let found = links.resolve(idx, target, from)
+    if found == "" {
+        return ok(object([("path", json.Value.null()), ("blocks", json.Value.list([]))]))
+    }
+    let note = vault.read_note(v, found)?
+    return ok(
+        object(
+            [
+                ("path", json.Value.str(found)),
+                (
+                    "blocks",
+                    json.Value.list(links.blocks_of(note.text).map(fn(b) => block_value(b))),
+                ),
+            ],
+        ),
+    )
+}
+
+/// links.ensure_block {path, start, id?}
+fn links_ensure_block(app: App, params: json.Value) -> Result[json.Value] {
+    let v = need_vault(app)?
+    let rel = str_param(params, "path")?
+    let start = match params.get("start") {
+        some(x) => x.as_int() or 0
+        none    => 0
+    }
+    let want = opt_str_param(params, "id")? or ""
+    let note = vault.read_note(v, rel)?
+    let done = links.identify_block(note.text, start, want) or {
+        return err(error("there is no block starting at line {start} of `{rel}`"))
+    }
+    let mut mtime = note.mtime
+    if done.created {
+        let out = fileops.write_note(v, rel, done.text, note.mtime)?
+        if out.conflict {
+            return err(error("`{rel}` changed on disk meanwhile; try again"))
+        }
+        mtime = out.mtime
+        own_write(app, rel, done.text, mtime)
+    }
+    return ok(
+        object(
+            [
+                ("id", json.Value.str(done.id)),
+                ("created", json.Value.bool(done.created)),
+                ("mtime", json.Value.float(mtime)),
+            ],
+        ),
+    )
+}
+
+/// links.unlinked {path}
+fn links_unlinked(app: App, params: json.Value) -> Result[json.Value] {
+    let v = need_vault(app)?
+    let idx = need_index(app)?
+    let rel = vault.validate_rel(str_param(params, "path")?)?
+    return ok(health.unlinked_value(idx, app.store, path.from_native(v.path), rel))
+}
+
+/// links.link_mention {path, source, line, n, text, mtime}
+fn links_link_mention(app: App, params: json.Value) -> Result[json.Value] {
+    let v = need_vault(app)?
+    let idx = need_index(app)?
+    let target = vault.validate_rel(str_param(params, "path")?)?
+    let source = vault.validate_rel(str_param(params, "source")?)?
+    let text = str_param(params, "text")?
+    let line = (params.get("line") or json.Value.null()).as_int() or 0
+    let n = (params.get("n") or json.Value.null()).as_int() or 0
+    let base = float_param(params, "mtime")?
+    let conflict = object([("conflict", json.Value.bool(true))])
+    if line < 1 || !links.has(idx, target) {
+        return ok(conflict)
+    }
+    let note = vault.read_note(v, source)?
+    if (note.mtime - base).abs() > 0.000001 {
+        return ok(conflict)
+    }
+    let made = health.link_in_text(idx, app.store, target, note.text, line, n, text)
+    if !made.done {
+        return ok(conflict)
+    }
+    let out = fileops.write_note(v, source, made.text, note.mtime)?
+    if out.conflict {
+        return ok(conflict)
+    }
+    own_write(app, source, made.text, out.mtime)
+    return ok(
+        object(
+            [
+                ("linked", json.Value.bool(true)),
+                ("mtime", json.Value.float(out.mtime)),
+                ("text", json.Value.str(made.text)),
+            ],
+        ),
+    )
+}
+
+/// vault.health {}
+fn vault_health(app: App) -> Result[json.Value] {
+    let v = need_vault(app)?
+    let idx = need_index(app)?
+    return ok(health.health_value(idx, app.store, path.from_native(v.path)))
 }
 
 /// links.opened
@@ -1313,6 +1485,16 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         return links_backlinks(app, params)
     } else if method == "links.opened" {
         return links_opened(app, params)
+    } else if method == "links.blocks" {
+        return links_blocks(app, params)
+    } else if method == "links.ensure_block" {
+        return links_ensure_block(app, params)
+    } else if method == "links.unlinked" {
+        return links_unlinked(app, params)
+    } else if method == "links.link_mention" {
+        return links_link_mention(app, params)
+    } else if method == "vault.health" {
+        return vault_health(app)
     } else if method == "search.query" {
         return search_query(app, params)
     } else if method == "tags.list" {

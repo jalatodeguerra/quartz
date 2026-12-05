@@ -111,6 +111,8 @@ pub class Doc {
     /// The path without `.md`, folded.
     lpath: str
     text: str
+    /// The size of the note in bytes (`text` is empty above MAX_TEXT, `size` is not).
+    size: int
     folded: str
     /// The tags as written, and every tag they stand for (`a/b` is `a/b` and `a`), lower case.
     tags: List[str]
@@ -201,6 +203,7 @@ fn make_doc(st: Store, p: str, text: str) -> Doc {
         lname: fold(st, name),
         lpath: fold(st, no_md(p)),
         text: body,
+        size: text.len(),
         folded: fold(st, body),
         tags: written,
         keys: keys,
