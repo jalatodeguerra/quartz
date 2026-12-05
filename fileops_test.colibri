@@ -347,3 +347,31 @@ test "links that lead out of the vault are refused" {
         assert(!fs.exists(path.join(outside, "new.md")))
     }
 }
+
+test "only web and mail links can be opened" {
+    for good in [
+        "http://example.com/a?b=1&c=2",
+        "https://example.com",
+        "HTTPS://Example.com",
+        "mailto:me@example.com",
+    ] {
+        let (program, argv) = fileops.open_url_command(good).expect("command")
+        assert(program == "explorer" || program == "open" || program == "xdg-open")
+        assert_eq(argv, [good])
+    }
+    for bad in [
+        "",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "ftp://example.com",
+        "-h",
+        "cmd /c calc",
+        "http://a b",
+        "https://x\ny",
+        "notepad.exe",
+        "http",
+        "data:text/html,hi",
+    ] {
+        assert(fileops.open_url_command(bad).is_err(), "open {bad}")
+    }
+}

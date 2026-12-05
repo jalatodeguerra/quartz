@@ -20,6 +20,8 @@ struct Settings {
     open_last_vault: bool = true
     readable_line_length: bool = true
     show_line_numbers: bool = false
+    /// Live preview in the editor (markup hides off the cursor); off means plain source mode.
+    live_preview: bool = true
 }
 
 /// One entry of the recent list, as stored.
@@ -71,7 +73,14 @@ pub fn config_dir() -> str {
 fn config_file() -> str => path.join(config_dir(), "config.json")
 
 /// What `apply` accepts for each key, for the error message.
-const KEYS = ["theme", "font_size", "open_last_vault", "readable_line_length", "show_line_numbers"]
+const KEYS = [
+    "theme",
+    "font_size",
+    "open_last_vault",
+    "readable_line_length",
+    "show_line_numbers",
+    "live_preview",
+]
 
 /// `settings` with `key` set to `value`. Unknown keys, values of the wrong type and values out of
 /// range are errors: nothing is changed (the settings are a value, a copy is returned).
@@ -100,6 +109,10 @@ pub fn apply(settings: Settings, key: str, value: json.Value) -> Result[Settings
     } else if key == "show_line_numbers" {
         s.show_line_numbers = value.as_bool() or {
             return err(error("`show_line_numbers` must be true or false"))
+        }
+    } else if key == "live_preview" {
+        s.live_preview = value.as_bool() or {
+            return err(error("`live_preview` must be true or false"))
         }
     } else {
         return err(error("unknown setting `{key}` (known: {KEYS.join(", ")})"))

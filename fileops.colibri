@@ -358,3 +358,32 @@ pub fn reveal_command(v: vault.Vault, rel: str) -> Result[(str, List[str])] {
     }
     return ok(("xdg-open", [path.parent(full) or path.from_native(v.path)]))
 }
+
+/// What to start to open a link in the system's browser (or mail program). Only `http://`,
+/// `https://` and `mailto:` are accepted, and no spaces or control characters: the text becomes a
+/// single argument of the program (never of a shell), so nothing in it can be taken for an option.
+pub fn open_url_command(url: str) -> Result[(str, List[str])] {
+    if url.len() > 4096 {
+        return err(error("the link is too long"))
+    }
+    let lower = url.to_lower()
+    let allowed = lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+    if !allowed {
+        return err(error("only http, https and mailto links can be opened"))
+    }
+    for c in url.chars() {
+        if str.ord(c) <= 32 || str.ord(c) == 127 {
+            return err(error("the link contains a space or a control character"))
+        }
+    }
+    let platform = os.platform()
+    if platform == "windows" {
+        return ok(("explorer", [url]))
+    }
+    if platform == "macos" {
+        return ok(("open", [url]))
+    }
+    return ok(("xdg-open", [url]))
+}
