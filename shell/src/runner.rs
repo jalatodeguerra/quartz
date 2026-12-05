@@ -46,8 +46,10 @@ const TICK: Duration = Duration::from_millis(30);
 const MAX_READ: u64 = 32 * 1024 * 1024;
 /// The most notes `vault.list` gives.
 const MAX_LIST: usize = 200_000;
-/// A step budget as a second line of defence behind the clock (steps are not time).
-const STEPS_PER_SECOND: u64 = 400_000_000;
+/// A step budget as a second line of defence behind the clock (steps are not time). It has to stay
+/// well above what the VM runs in a second on a fast machine, or a busy loop runs out of steps before
+/// it reaches the timeout.
+const STEPS_PER_SECOND: u64 = 4_000_000_000;
 
 // ---------------------------------------------------------------------------------------------
 // The class Colibri sees
