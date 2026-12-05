@@ -1,6 +1,6 @@
 // The DOM widgets of live preview: bullets, checkboxes, rules, callout icons, code language labels,
 // rendered tables and images, and the fold arrow.
-import { WidgetType, foldEffect, unfoldEffect, foldable, foldedRanges } from "../vendor/codemirror.js";
+import { WidgetType, EditorView, foldEffect, unfoldEffect, foldable, foldedRanges } from "../vendor/codemirror.js";
 import { icon } from "./icons.js";
 
 const SVG = "http://www.w3.org/2000/svg";
@@ -55,6 +55,7 @@ export class CheckboxWidget extends WidgetType {
     box.addEventListener("mousedown", (e) => {
       e.preventDefault();
       e.stopPropagation();
+      if (!view.state.facet(EditorView.editable)) return; // the hover preview does not edit
       const now = view.state.sliceDoc(this.at, this.at + 1);
       if (now !== " " && now !== "x" && now !== "X") return;
       view.dispatch({ changes: { from: this.at, to: this.at + 1, insert: now === " " ? "x" : " " }, userEvent: "input.toggle" });

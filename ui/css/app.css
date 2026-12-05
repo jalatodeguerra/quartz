@@ -419,3 +419,54 @@ input.con-input:focus, input.con-input:focus-visible { outline: none; box-shadow
 .sc-hint { padding: 0 14px; font-size: 11.5px; color: var(--muted); line-height: 1.45; }
 .panel-empty { padding: 4px 14px 12px; font-size: 12.5px; color: var(--muted); line-height: 1.5; }
 .statusbar .sb-script { color: var(--acc); max-width: 280px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Vault health (the "Vault health" dialog of the mockup) */
+.ic-32 { width: 32px; height: 32px; }
+.dialog.health { width: 620px; max-width: 100%; max-height: 100%; display: flex; flex-direction: column; }
+.hl-head { display: flex; align-items: center; justify-content: space-between; padding: 16px 16px 10px 22px; border-bottom: 1px solid var(--border); }
+.hl-heading { display: flex; flex-direction: column; gap: 2px; }
+.hl-heading h2 { margin: 0; font-size: 16px; font-weight: 600; }
+.hl-summary { font-size: 12.5px; color: var(--muted); }
+.hl-body { overflow: auto; padding: 8px 22px 20px; display: flex; flex-direction: column; gap: 16px; min-height: 120px; }
+.hl-section { display: flex; flex-direction: column; gap: 4px; }
+.hl-section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 8px 0 2px; }
+.hl-section h3 { margin: 0; font-size: 12px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); }
+.hl-desc { font-size: 12.5px; color: var(--muted); margin-bottom: 4px; }
+.hl-none { font-size: 12.5px; color: var(--faint); padding: 2px 2px 0; }
+.hl-toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; }
+.hl-toggle input { margin: 0; accent-color: var(--acc); }
+.hl-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); }
+.hl-item.confirming { border-color: var(--danger); }
+.hl-text { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; border-radius: 4px; }
+button.hl-text:hover .hl-label { color: var(--acc); }
+.hl-label { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hl-detail { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hl-detail.link:hover { color: var(--acc); text-decoration: underline; }
+.hl-path { display: flex; }
+.hl-item.dup .hl-text { gap: 0; }
+.hl-actions { display: flex; flex: 0 0 auto; gap: 6px; }
+.hl-btn { height: 28px; padding: 0 12px; border-radius: 6px; border: 1px solid var(--border); font-size: 12.5px; white-space: nowrap; }
+.hl-btn:hover { background: var(--hover); }
+.hl-btn.danger { border-color: var(--danger); color: var(--danger); }
+
+/* Hover preview of a note (hover.js): a read-only editor in a small popover */
+#hover-root { position: fixed; inset: 0; pointer-events: none; z-index: 60; }
+.hover-pop { --editor-fs: 14px; position: fixed; width: 420px; max-width: calc(100vw - 16px); max-height: 320px; display: flex; flex-direction: column; pointer-events: auto; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); overflow: hidden; }
+.hover-head { flex: 0 0 auto; display: flex; align-items: center; padding: 4px 6px; border-bottom: 1px solid var(--border); background: var(--panel); }
+.hover-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; max-width: 100%; padding: 3px 6px; border-radius: 5px; font-weight: 600; font-size: 12.5px; color: var(--text); }
+button.hover-title:hover { background: var(--hover); color: var(--acc); }
+.hover-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hover-where { flex: 0 0 auto; font-weight: 500; font-size: 11.5px; color: var(--acc); }
+.hover-dir { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; font-size: 11.5px; color: var(--faint); }
+.hover-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.hover-body .cm-editor { flex: 1 1 auto; min-height: 0; max-height: 276px; }
+.hover-body .cm-content { padding: 10px 18px 16px; }
+.hover-body .cm-line.cm-h1 { font-size: 1.45em; }
+.hover-missing { padding: 12px 14px 14px; font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+
+/* Unlinked mentions (right panel) */
+.unlinked { display: flex; flex-direction: column; gap: 6px; padding: 0 10px 8px; }
+.ul-row { display: flex; align-items: flex-start; gap: 4px; border-radius: 4px; }
+.ul-row .bl-ctx { flex: 1 1 auto; min-width: 0; }
+.ul-link { flex: 0 0 auto; margin: 2px 2px 0 0; height: 22px; padding: 0 8px; border-radius: 5px; border: 1px solid var(--border); font-size: 11.5px; font-weight: 600; color: var(--acc); }
+.ul-link:hover { background: var(--acc-soft); border-color: var(--acc); }

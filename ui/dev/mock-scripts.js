@@ -11,8 +11,8 @@ export const SCRIPTS_DIR = ".colibri/scripts";
 const HOOKS = ["app.start", "note.opened", "note.saved", "note.created", "note.renamed", "note.deleted"];
 const MAX_LOG = 500;
 
-export const WORD_COUNT = `// @name Word count
-// @description Shows the number of words of the open note in the status bar.
+export const WORD_COUNT = `// @name Word count goal
+// @description Shows progress toward a 500-word goal for the open note in the status bar.
 // @on note.opened
 // @on note.saved
 
@@ -40,7 +40,7 @@ fn main() -> Result[()] {
         return ok(())
     }
     let words = count_words(vault.read(note)?)
-    app.status("{words} words")
+    app.status("{words} / 500 words")
     return ok(())
 }
 `;
@@ -160,7 +160,7 @@ export function createMockScripts({ files, emit, isOpen, write }) {
       const f = files.get(path);
       if (!f || f.text === null) return { error: `cannot read \`${path}\`: not found` };
       const words = (f.text.match(/\S+/g) || []).length;
-      calls.push(["app.status", `${words} words`]);
+      calls.push(["app.status", `${words} / 500 words`]);
       return { out, calls };
     }
     if (/vault\.exists\(note\)/.test(src)) {

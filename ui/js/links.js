@@ -1,4 +1,5 @@
-// Following links. Ctrl+click on a link in a note (the same in live preview and source mode):
+// Following links. Ctrl+click on a link in a note (the same in live preview and source mode; hovering one shows a
+// preview of the note, see hover.js):
 //  - http, https and mailto addresses open in the system's browser (backend method app.open_url);
 //  - a [[wikilink]] opens the note it finds (the backend resolves it like the link index does: by name
 //    or path, the nearest of several notes with one name), at its #Heading when it names one; when no
@@ -24,7 +25,7 @@ export function openExternal(url) {
 /** Opens a note, at a heading or a line when given. Tabs are unique per note, so this also activates an open one. */
 export function gotoNote(path, where = {}) {
   if (!openFile(path)) return false;
-  if (where.heading || where.line) revealIn(path, where);
+  if (where.heading || where.block || where.line) revealIn(path, where);
   return true;
 }
 
@@ -53,16 +54,16 @@ export function localTarget(url, from = state.active) {
  * Follows the inside of a wikilink (`Note#Heading|alias`): opens the note it finds, or creates it.
  * Resolves through the backend (the link index), and falls back to the tree when that fails.
  */
-export async function followWiki(raw) {
-  const { page, heading } = parseWikiTarget(raw);
+export async function followWiki(raw, from = state.active || "") {
+  const { page, heading, block } = parseWikiTarget(raw);
   let path = null;
   try {
-    path = (await request("links.resolve", { target: raw, from: state.active || "" })).path;
+    path = (await request("links.resolve", { target: raw, from })).path;
   } catch (e) {
-    path = findNote(page);
+    path = findNote(page, from);
   }
   if (path) {
-    if (!gotoNote(path, { heading })) toast("Can't open " + path);
+    if (!gotoNote(path, { heading, block })) toast("Can't open " + path);
     return path;
   }
   try {
@@ -76,19 +77,19 @@ export async function followWiki(raw) {
 }
 
 /** Follows what a decorated link node stands for. */
-export function followNode(node) {
+export function followNode(node, from = state.active) {
   if (node.dataset.url !== undefined) {
     const url = node.dataset.url;
-    const local = localTarget(url);
+    const local = localTarget(url, from);
     if (local) {
-      if (local.path) gotoNote(local.path, { heading: local.heading });
+      if (local.path) gotoNote(local.path, local.heading.startsWith("^") ? { block: local.heading.slice(1) } : { heading: local.heading });
       else toast("There is no note at " + url);
     } else {
       openExternal(url);
     }
     return;
   }
-  followWiki(node.dataset.wiki);
+  followWiki(node.dataset.wiki, from || "");
 }
 
 const linkNode = (target) => (target instanceof Element ? target.closest("[data-url], [data-wiki]") : null);

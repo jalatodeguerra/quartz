@@ -72,6 +72,8 @@ function link(kind, embed, target, heading, alias, line, tstart, tend, s, start,
 export function parse(text) {
   const links = [];
   const headings = [];
+  const blocks = [];
+  const files = [];
   let fence = null;
   text.split("\n").forEach((s, i) => {
     const line = i + 1;
@@ -84,6 +86,10 @@ export function parse(text) {
     if (f) { fence = f; return; }
     const h = /^( {0,3})(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/.exec(s);
     if (h) headings.push({ level: h[2].length, text: plainHeading((h[3] || "").replace(/[ \t]+#+$/, "").replace(/^#+$/, "")), line });
+    else if (s.includes("^")) {
+      const id = blockIdIn(s);
+      if (id) blocks.push({ id, line });
+    }
     if (!s.includes("[[") && !s.includes("](")) return;
     const spans = codeSpans(s);
     const inCode = (p) => spans.some(([a, b]) => p >= a && p < b);
@@ -105,7 +111,8 @@ export function parse(text) {
         const hash = tpart.indexOf("#");
         if (hash >= 0) { heading = tpart.slice(hash + 1).trim(); page = tpart.slice(0, hash); }
         const trimmed = page.trim();
-        if ((trimmed === "" && heading === "") || (/\.([a-z0-9]+)$/i.exec(fileOf(trimmed)) && FILE_EXTS.has(RegExp.$1.toLowerCase()))) continue;
+        if (trimmed === "" && heading === "") continue;
+        if (/\.([a-z0-9]+)$/i.exec(fileOf(trimmed)) && FILE_EXTS.has(RegExp.$1.toLowerCase())) { files.push({ target: trimmed, kind: "wiki", line }); continue; }
         const tstart = base + (page.length - page.trimStart().length);
         links.push(link("wiki", m[1] === "!", trimmed, heading, alias, line, tstart, tstart + trimmed.length, s, start, end));
       } else {
@@ -116,14 +123,15 @@ export function parse(text) {
         const rawPath = hash >= 0 ? raw.slice(0, hash) : raw;
         let decoded = rawPath;
         try { decoded = decodeURIComponent(rawPath); } catch (e) { /* as written */ }
-        if (!decoded || /^[a-z][a-z0-9+.-]*:/i.test(decoded) || decoded.startsWith("//") || !isMd(decoded)) continue;
+        if (!decoded || /^[a-z][a-z0-9+.-]*:/i.test(decoded) || decoded.startsWith("//")) continue;
+        if (!isMd(decoded)) { files.push({ target: decoded, kind: "md", line }); continue; }
         let heading = hash >= 0 ? raw.slice(hash + 1) : "";
         try { heading = decodeURIComponent(heading); } catch (e) { /* as written */ }
         links.push(link("md", m[3] === "!", decoded, heading, m[4], line, rawAt, rawAt + rawPath.length, s, start, end));
       }
     }
   });
-  return { links, headings };
+  return { links, headings, blocks, files };
 }
 
 /** The index over `files` (a Map of path -> { text }): only the .md notes. */
@@ -131,9 +139,9 @@ export function build(files) {
   const idx = { notes: new Map(), byName: new Map(), byLpath: new Map(), recent: [] };
   for (const [path, f] of files) {
     if (!isMd(path) || f.text == null) continue;
-    const { links, headings } = parse(f.text);
+    const { links, headings, blocks, files: refs } = parse(f.text);
     const name = noMd(fileOf(path));
-    idx.notes.set(path, { path, name, key: name.toLowerCase(), lpath: noMd(path).toLowerCase(), links, headings });
+    idx.notes.set(path, { path, name, key: name.toLowerCase(), lpath: noMd(path).toLowerCase(), links, headings, blocks, files: refs });
     idx.byLpath.set(path.toLowerCase(), path);
     const k = name.toLowerCase();
     if (!idx.byName.has(k)) idx.byName.set(k, []);
@@ -344,4 +352,344 @@ export function applyMoves(old, now, moves, texts) {
     out.push({ oldPath: src, path: map.get(src) || src, text: lines.join("\n") });
   }
   return out;
+}
+
+// ---- block ids -----------------------------------------------------------------------------------------
+
+const isIdChar = (c) => /[\p{L}\p{N}-]/u.test(c);
+
+/** The block id at the end of a line, or "". */
+export function blockIdIn(line) {
+  const t = line.trimEnd();
+  const at = t.lastIndexOf("^");
+  if (at < 0) return "";
+  const id = t.slice(at + 1);
+  if (!id || ![...id].every(isIdChar)) return "";
+  if (at > 0 && t[at - 1] !== " " && t[at - 1] !== "\t") return "";
+  return id;
+}
+
+export function blockOf(l) {
+  return l.heading.startsWith("^") ? l.heading.slice(1) : "";
+}
+
+export function hasBlock(idx, path, id) {
+  const n = idx.notes.get(path);
+  return !!n && n.blocks.some((b) => b.id === id);
+}
+
+const isListLine = (line) => /^\s*([-*+]|\d+[.)])\s/.test(line) && line.trim().length >= 2;
+
+function lineKind(line) {
+  const t = line.trim();
+  if (!t) return "blank";
+  if (/^ {0,3}#{1,6}([ \t]|$)/.test(line)) return "heading";
+  if (t.startsWith("|")) return "table";
+  if (t.startsWith(">")) return "quote";
+  if (t.startsWith("^") && blockIdIn(t) && t.slice(1) === blockIdIn(t)) return "id";
+  if (isListLine(line)) return "list";
+  return "text";
+}
+
+function blockLabel(line) {
+  let t = line.trim();
+  while (t.startsWith(">")) t = t.slice(1).trimStart();
+  if (isListLine(t)) t = t.slice(t.indexOf(" ") + 1).trimStart();
+  t = t.replace(/^\[[ xX]\] /, "");
+  const id = blockIdIn(t);
+  if (id) t = t.slice(0, t.length - id.length - 1).trimEnd();
+  const chars = [...t];
+  return chars.length <= 80 ? t : chars.slice(0, 80).join("").trimEnd() + "…";
+}
+
+/** The paragraphs, list items and quotes of a text: [{ id, start, end, text }] (1-based lines). */
+export function blocksOf(text) {
+  const out = [];
+  const lines = text.split("\n");
+  let fence = null;
+  let open = false;
+  let openKind = "";
+  let front = lines.length > 0 && lines[0].trimEnd() === "---" && lines.slice(1).some((l) => l.trimEnd() === "---" || l.trimEnd() === "...");
+  lines.forEach((raw, i) => {
+    const n = i + 1;
+    const line = raw.trimEnd();
+    if (front) { if (n > 1 && (line === "---" || line === "...")) front = false; return; }
+    if (fence) {
+      const f = fenceOf(line);
+      if (f && f.mark === fence.mark && f.len >= fence.len && f.rest.trim() === "") fence = null;
+      return;
+    }
+    const f = fenceOf(line);
+    if (f) { fence = f; open = false; return; }
+    const kind = lineKind(line);
+    if (kind === "blank" || kind === "heading" || kind === "table") { open = false; return; }
+    if (kind === "id") {
+      const last = out[out.length - 1];
+      if (last && last.id === "" && last.end >= n - 2) last.id = blockIdIn(line);
+      open = false;
+      return;
+    }
+    if (open && (kind === "text" || (kind === "quote" && openKind === "quote"))) { out[out.length - 1].end = n; return; }
+    out.push({ id: blockIdIn(line), start: n, end: n, text: blockLabel(line) });
+    open = true;
+    openKind = kind;
+  });
+  for (const b of out) if (b.end > b.start && !b.id) b.id = blockIdIn(lines[b.end - 1]);
+  return out;
+}
+
+const ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
+export function newBlockId(taken) {
+  let id = "";
+  for (let g = 0; g < 50 && (!id || taken.has(id)); g++) {
+    id = Array.from({ length: 6 }, () => ALPHABET[Math.floor(Math.random() * ALPHABET.length)]).join("");
+  }
+  return id;
+}
+
+/** Gives the block starting at line `start` an id. null when no block starts there. */
+export function identifyBlock(text, start, want) {
+  const blocks = blocksOf(text);
+  const taken = new Set(blocks.filter((b) => b.id).map((b) => b.id));
+  const b = blocks.find((x) => x.start === start);
+  if (!b) return null;
+  if (b.id) return { text, id: b.id, created: false };
+  const id = want && !taken.has(want) && [...want].every(isIdChar) ? want : newBlockId(taken);
+  const lines = text.split("\n");
+  const last = lines[b.end - 1];
+  const cr = last.endsWith("\r");
+  lines[b.end - 1] = (cr ? last.slice(0, -1) : last).trimEnd() + " ^" + id + (cr ? "\r" : "");
+  return { text: lines.join("\n"), id, created: true };
+}
+
+// ---- unlinked mentions -------------------------------------------------------------------------------
+
+export function aliasesOf(text) {
+  const out = [];
+  if (!text.startsWith("---") || !text.includes("alias")) return out;
+  const lines = text.split("\n");
+  let end = -1;
+  if (lines[0].trimEnd() === "---") for (let i = 1; i < lines.length; i++) if (["---", "..."].includes(lines[i].trimEnd())) { end = i; break; }
+  if (end < 0) return out;
+  const add = (raw) => {
+    let t = raw.trim();
+    if (t.length >= 2 && ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")))) t = t.slice(1, -1).trim();
+    if (t) out.push(t);
+  };
+  let i = 1;
+  while (i < end) {
+    const line = lines[i++];
+    if (/^[ \t]/.test(line)) continue;
+    const c = line.indexOf(":");
+    if (c < 0) continue;
+    const k = line.slice(0, c).trim().toLowerCase();
+    if (k !== "aliases" && k !== "alias") continue;
+    const value = line.slice(c + 1).trim();
+    if (value) {
+      let v = value;
+      if (v.startsWith("[")) { v = v.slice(1); const close = v.lastIndexOf("]"); if (close >= 0) v = v.slice(0, close); }
+      v.split(",").forEach(add);
+      continue;
+    }
+    while (i < end) {
+      const t = lines[i].trim();
+      if (t === "") i++;
+      else if (t === "-" || t.startsWith("- ")) { add(t.slice(1)); i++; } else break;
+    }
+  }
+  return out;
+}
+
+export function namesOf(idx, files, path) {
+  const out = [];
+  const seen = new Set();
+  const f = files.get(path);
+  for (const n of [noMd(fileOf(path)), ...aliasesOf((f && f.text) || "")]) {
+    const k = n.toLowerCase();
+    if (k && !seen.has(k)) { seen.add(k); out.push(n); }
+  }
+  return out;
+}
+
+function blockedRanges(s) {
+  const out = codeSpans(s).slice();
+  let m;
+  const wiki = /\[\[/g;
+  while ((m = wiki.exec(s))) { const close = s.indexOf("]]", m.index + 2); if (close < 0) break; out.push([m.index, close + 2]); wiki.lastIndex = close + 2; }
+  const md = /\]\(/g;
+  while ((m = md.exec(s))) {
+    const open = s.lastIndexOf("[", m.index);
+    const close = s.indexOf(")", m.index + 2);
+    if (close < 0) break;
+    if (open >= 0) { out.push([open, close + 1]); md.lastIndex = close + 1; }
+  }
+  const url = /:\/\//g;
+  while ((m = url.exec(s))) {
+    const begin = s.lastIndexOf(" ", m.index) + 1;
+    let stop = s.indexOf(" ", m.index);
+    if (stop < 0) stop = s.length;
+    out.push([begin, stop]);
+  }
+  return out;
+}
+
+const isWordChar = (c) => /[\p{L}\p{N}_]/u.test(c);
+
+function mentionContext(s, start, end) {
+  const t = s.trim();
+  const lead = s.length - s.trimStart().length;
+  const cs = [...s.slice(0, start)].length - [...s.slice(0, lead)].length;
+  const cl = [...s.slice(start, end)].length;
+  const chars = [...t];
+  if (chars.length <= 160) return [t, cs, cs + cl];
+  let from = Math.max(0, cs - 60);
+  if (cs + cl > from + 160) from = Math.min(cs, Math.max(0, cs + cl - 160));
+  const to = Math.min(chars.length, from + 160);
+  const shift = from > 0 ? 1 : 0;
+  return [(from > 0 ? "…" : "") + chars.slice(from, to).join("") + (to < chars.length ? "…" : ""), cs - from + shift, cs - from + shift + cl];
+}
+
+function lineMentions(s, names, lineNo) {
+  const lower = s.toLowerCase();
+  if (lower.length !== s.length) return [];
+  const found = [];
+  for (const name of names) {
+    const nl = name.toLowerCase();
+    if (!nl || !lower.includes(nl)) continue;
+    let pos = 0;
+    for (;;) {
+      const at = lower.indexOf(nl, pos);
+      if (at < 0) break;
+      const end = at + nl.length;
+      pos = end;
+      const before = at > 0 ? [...lower.slice(0, at)].pop() : "";
+      const after = end < lower.length ? [...lower.slice(end)][0] : "";
+      if ((before && isWordChar(before)) || (after && isWordChar(after))) continue;
+      found.push([at, end]);
+    }
+  }
+  if (!found.length) return [];
+  const blocked = blockedRanges(s);
+  found.sort((a, b) => a[0] - b[0] || b[1] - b[0] - (a[1] - a[0]));
+  const out = [];
+  let last = 0;
+  for (const [a, b] of found) {
+    if (a < last || blocked.some(([x, y]) => a < y && b > x)) continue;
+    last = b;
+    const [text, from, to] = mentionContext(s, a, b);
+    out.push({ line: lineNo, n: out.length, start: a, end: b, matched: s.slice(a, b), text, from, to });
+  }
+  return out;
+}
+
+export function mentionsIn(text, names) {
+  const out = [];
+  const lines = text.split("\n");
+  let fence = null;
+  let front = lines[0] !== undefined && lines[0].trimEnd() === "---" && lines.slice(1).some((l) => ["---", "..."].includes(l.trimEnd()));
+  lines.forEach((raw, i) => {
+    const n = i + 1;
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (front) { if (n > 1 && ["---", "..."].includes(line.trimEnd())) front = false; return; }
+    if (fence) {
+      const f = fenceOf(line);
+      if (f && f.mark === fence.mark && f.len >= fence.len && f.rest.trim() === "") fence = null;
+      return;
+    }
+    const f = fenceOf(line);
+    if (f) { fence = f; return; }
+    if (/^ {0,3}#{1,6}([ \t]|$)/.test(line)) return;
+    out.push(...lineMentions(line, names, n));
+  });
+  return out;
+}
+
+/** links.unlinked: `files` is the mock disk (path -> { text, mtime }). */
+export function unlinked(idx, files, path) {
+  const start = performance.now();
+  const names = namesOf(idx, files, path);
+  const hits = [];
+  for (const [q, f] of files) {
+    if (q === path || !isMd(q) || !f.text) continue;
+    const lower = f.text.toLowerCase();
+    if (!names.some((n) => lower.includes(n.toLowerCase()))) continue;
+    const found = mentionsIn(f.text, names);
+    if (found.length) hits.push([q, found]);
+  }
+  hits.sort((a, b) => (noMd(fileOf(a[0])).toLowerCase() < noMd(fileOf(b[0])).toLowerCase() ? -1 : 1));
+  return {
+    mentions: hits.slice(0, 200).map(([q, found]) => ({
+      path: q, name: noMd(fileOf(q)), mtime: files.get(q).mtime, count: found.length,
+      contexts: found.slice(0, 20).map((m) => ({ line: m.line, n: m.n, text: m.text, from: m.from, to: m.to, matched: m.matched })),
+    })),
+    total: hits.length, names, took_ms: performance.now() - start,
+  };
+}
+
+/** The text with the mention linked, or null when it is not there any more. */
+export function linkInText(idx, files, target, text, line, n, matched) {
+  const m = mentionsIn(text, namesOf(idx, files, target)).find((x) => x.line === line && x.n === n);
+  if (!m || m.matched !== matched) return null;
+  const name = shortestLink(idx, target);
+  const link = name === matched ? `[[${name}]]` : `[[${name}|${matched}]]`;
+  const lines = text.split("\n");
+  lines[line - 1] = lines[line - 1].slice(0, m.start) + link + lines[line - 1].slice(m.end);
+  return lines.join("\n");
+}
+
+// ---- the health report ---------------------------------------------------------------------------------
+
+/** vault.health: `files` is the mock disk (path -> { text | null, mtime }); hidden paths are not looked at. */
+export function health(idx, files) {
+  const start = performance.now();
+  const paths = [...idx.notes.keys()].sort((a, b) => (a.toLowerCase() < b.toLowerCase() ? -1 : 1));
+  const incomingTo = new Map();
+  for (const n of idx.notes.values()) for (const l of n.links) if (l.resolved && l.resolved !== n.path) incomingTo.set(l.resolved, true);
+  const broken = [];
+  const orphans = [];
+  const empty = [];
+  for (const p of paths) {
+    const note = idx.notes.get(p);
+    for (const l of note.links) {
+      let kind = "";
+      if (!l.resolved) kind = "note";
+      else if (blockOf(l) && !hasBlock(idx, l.resolved, blockOf(l))) kind = "block";
+      if (kind) broken.push({ path: p, name: note.name, line: l.line, target: l.target, raw: l.raw, kind, create: kind === "note" && l.kind === "wiki" });
+    }
+    if (!incomingTo.has(p) && !note.links.some((l) => l.resolved && l.resolved !== p)) orphans.push({ path: p, name: note.name, daily: p.toLowerCase().startsWith("daily/") });
+    const f = files.get(p);
+    if (f && f.text !== null && f.text.trim() === "") empty.push({ path: p, name: note.name });
+  }
+  const duplicates = [];
+  for (const k of [...idx.byName.keys()].sort()) {
+    const list = idx.byName.get(k);
+    if (list.length > 1) duplicates.push({ name: idx.notes.get(list[0]).name, paths: [...list].sort() });
+  }
+  const usedPaths = new Set();
+  const usedNames = new Set();
+  for (const note of idx.notes.values()) {
+    for (const f of note.files) {
+      if (f.kind === "md") {
+        const rel = normalize(f.target.startsWith("/") ? f.target : joinRel(dirOf(note.path), f.target));
+        if (rel !== null) usedPaths.add(rel.toLowerCase());
+      } else usedNames.add(f.target.toLowerCase().replace(/^\//, ""));
+    }
+  }
+  const attachments = [];
+  let fileCount = 0;
+  for (const [p, f] of files) {
+    if (isMd(p) || p.split("/").some((x) => x.startsWith("."))) continue;
+    fileCount++;
+    const lower = p.toLowerCase();
+    if (usedPaths.has(lower)) continue;
+    const parts = lower.split("/");
+    if (parts.some((_, k) => usedNames.has(parts.slice(k).join("/")))) continue;
+    attachments.push({ path: p, size: f.text === null ? (f.size || 0) : f.text.length });
+  }
+  attachments.sort((a, b) => (a.path.toLowerCase() < b.path.toLowerCase() ? -1 : 1));
+  return {
+    broken, orphans, attachments, empty, duplicates,
+    counts: { broken: broken.length, orphans: orphans.length, attachments: attachments.length, empty: empty.length, duplicates: duplicates.length },
+    notes: paths.length, files: fileCount, took_ms: performance.now() - start,
+  };
 }

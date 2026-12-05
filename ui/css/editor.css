@@ -109,6 +109,10 @@
 .cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-fence::before { content: "Language"; }
 .cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-link::before { content: "Notes"; }
 .cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-heading::before { content: "Headings"; }
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-block::before { content: "Paragraphs"; }
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-block { min-width: 380px; max-width: 520px; }
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-block .cm-completionLabel { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-block .cm-completionDetail { flex: 0 0 auto; font-family: var(--mono); font-size: 11.5px; }
 .cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-tag::before { content: "Tags"; }
 .cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-tag { min-width: 240px; }
 .cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul { font-family: Inter, system-ui, sans-serif; max-height: 420px; }

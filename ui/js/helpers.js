@@ -129,7 +129,7 @@ const completion = autocompletion({
   maxRenderedOptions: 30,
   tooltipClass: (state) => {
     const link = linkContext(state, state.selection.main.head);
-    if (link) return link.kind === "heading" ? "cm-menu-heading" : "cm-menu-link";
+    if (link) return link.kind === "heading" ? "cm-menu-heading" : link.kind === "block" ? "cm-menu-block" : "cm-menu-link";
     if (tagContext(state, state.selection.main.head)) return "cm-menu-tag";
     if (colibriContext(state, state.selection.main.head)) return "cm-menu-code";
     const line = state.doc.lineAt(state.selection.main.head);

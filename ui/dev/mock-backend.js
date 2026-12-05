@@ -85,6 +85,8 @@ export function createMockBackend(deliver) {
       "Projects/Quartz/Roadmap.md": "# Quartz roadmap\n\n## Done\n\n- Window and messaging spike\n- App shell: file tree, tabs, settings\n\n## Next\n\n1. Editing with live preview\n2. Saving and a file watcher\n3. Search across the vault\n\n## Later\n\nBacklinks and a graph view. See [[Ideas]].\n\nTags: #project/quartz #roadmap\n",
     };
     for (const [p, text] of Object.entries(fixtures)) files.set(p, { text, mtime: MTIME0 });
+    files.set("Projects/diagram.png", { mtime: MTIME0, text: null });
+    files.set("Projects/notes.txt", { mtime: MTIME0, text: "Scratch notes.\n" });
     // The first two blocks of the real sample vault's Colibri.md (the mock only runs simple code).
     files.set("Colibri.md", { mtime: MTIME0, text: "# Colibri in notes\n\nCode blocks marked `colibri` run right here.\n\n## Hello\n\n```colibri\nlet name = \"Quartz\"\nprint(\"Hello from a note, {name}!\")\n```\n\n## How many notes?\n\n```colibri\nimport vault\n\nlet notes = vault.list(\"\") or []\nprint(\"{notes.len()} notes in this vault\")\n```\n" });
   }
@@ -244,6 +246,58 @@ export function createMockBackend(deliver) {
     "links.backlinks"({ path }) {
       needVault();
       return L.backlinks(index(), path);
+    },
+    "links.blocks"({ target, from = "", text }) {
+      needVault();
+      if (typeof text === "string") return { path: null, blocks: L.blocksOf(text) };
+      const idx = index();
+      const path = L.resolve(idx, target, from);
+      if (!path) return { path: null, blocks: [] };
+      return { path, blocks: L.blocksOf(files.get(path).text || "") };
+    },
+    "links.ensure_block"({ path, start, id = "" }) {
+      needVault();
+      checkRel(path);
+      const f = files.get(path);
+      if (!f || f.text === null) throw new Error("File not found: " + path);
+      const done = L.identifyBlock(f.text, start, id);
+      if (!done) throw new Error(`there is no block starting at line ${start} of \`${path}\``);
+      if (done.created) {
+        f.text = done.text;
+        f.mtime = nextMtime();
+        setTimeout(() => emit("note.changed", { path, text: f.text, mtime: f.mtime }), 30);
+        setTimeout(() => emit("links.changed", {}), 60);
+        searchSoon();
+      }
+      return { id: done.id, created: done.created, mtime: f.mtime };
+    },
+    "links.unlinked"({ path }) {
+      needVault();
+      checkRel(path);
+      return L.unlinked(index(), files, path);
+    },
+    "links.link_mention"({ path, source, line, n, text, mtime }) {
+      needVault();
+      checkRel(path);
+      checkRel(source);
+      const f = files.get(source);
+      if (!f || f.text === null) throw new Error("File not found: " + source);
+      if (f.mtime !== mtime) return { conflict: true };
+      const idx = index();
+      if (!idx.notes.has(path)) return { conflict: true };
+      const made = L.linkInText(idx, files, path, f.text, line, n, text);
+      if (made === null) return { conflict: true };
+      f.text = made;
+      f.mtime = nextMtime();
+      const out = { linked: true, mtime: f.mtime, text: made };
+      setTimeout(() => emit("note.changed", { path: source, text: made, mtime: f.mtime }), 30);
+      setTimeout(() => emit("links.changed", {}), 60);
+      searchSoon();
+      return out;
+    },
+    "vault.health"() {
+      needVault();
+      return L.health(index(), files);
     },
     "links.opened"({ path }) {
       needVault();

@@ -16,11 +16,11 @@ import { icon, fileIcon, fileKind, isPreviewable } from "./icons.js";
 import { isModalOpen } from "./modal.js";
 import { menuAt } from "./menu.js";
 import { markdownSupport } from "./md-lang.js";
-import { livePreview, refreshPreview } from "./preview.js";
+import { livePreview, sourceLinks, refreshPreview } from "./preview.js";
 import { folding, initialFolds } from "./fold.js";
 import { helpers } from "./helpers.js";
 import { linkClicks, tagClicks, linkMenuItems } from "./links.js";
-import { findHeading } from "./headings.js";
+import { findHeading, findBlock } from "./headings.js";
 import { codeStyle, previewProse, sourceProse } from "./highlight.js";
 import { codeBlocks, setCodeHost } from "./code-blocks.js";
 import { isColibriFile, codeFileSupport, blockDiagnostics } from "./colibri-complete.js";
@@ -29,7 +29,7 @@ const SAVE_DELAY_MS = 800;
 
 // Colours come from CSS variables so the theme switches without rebuilding the editor. The look of
 // the markdown itself (headings, callouts, code blocks, ...) is in css/editor.css.
-const theme = EditorView.theme({
+export const theme = EditorView.theme({
   "&": { height: "100%", color: "var(--text)", backgroundColor: "var(--bg)", fontSize: "var(--editor-fs)" },
   "&.cm-focused": { outline: "none" },
   ".cm-scroller": { fontFamily: "Inter, system-ui, sans-serif", lineHeight: "1.7", overflow: "auto" },
@@ -43,7 +43,7 @@ const theme = EditorView.theme({
 /** Live preview (markup hides off the cursor) or plain source mode, by the setting. */
 const previewExt = () => (state.settings.live_preview !== false
   ? [livePreview, syntaxHighlighting(previewProse), EditorView.editorAttributes.of({ class: "cm-live" })]
-  : [syntaxHighlighting(sourceProse), EditorView.editorAttributes.of({ class: "cm-source" })]);
+  : [sourceLinks, syntaxHighlighting(sourceProse), EditorView.editorAttributes.of({ class: "cm-source" })]);
 
 let view = null;
 let host, empty, msg, crumbs, bar;
@@ -179,7 +179,7 @@ let flashTimer = null;
 let pendingReveal = null; // { path, heading? | line? | pos?, needle? }: where to put the cursor once the note is shown
 
 /**
- * Opens a place in a note: `{ heading }` (the text after # in a link), `{ line }` (1-based) or `{ pos }`;
+ * Opens a place in a note: `{ heading }` (the text after # in a link), `{ block }` (an id after #^), `{ line }` (1-based) or `{ pos }`;
  * with `line`, `needle` is text on that line to select and light up (a search match).
  * Applied at once when the note is shown, else when it has been loaded into the editor.
  */
@@ -195,6 +195,7 @@ function applyReveal() {
   const doc = view.state.doc;
   let pos = null;
   if (r.heading) pos = findHeading(view.state, r.heading);
+  else if (r.block) pos = findBlock(view.state, r.block);
   else if (r.line) pos = doc.line(Math.min(Math.max(1, r.line), doc.lines)).from;
   else if (typeof r.pos === "number") pos = Math.min(r.pos, doc.length);
   if (pos === null) return;
@@ -205,7 +206,7 @@ function applyReveal() {
     if (i < 0) i = line.text.toLowerCase().indexOf(r.needle.toLowerCase());
     if (i >= 0) hit = { from: line.from + i, to: line.from + i + r.needle.length };
   }
-  const effects = [EditorView.scrollIntoView(hit ? hit.from : pos, { y: hit ? "center" : r.heading || r.line ? "start" : "center", yMargin: 24 })];
+  const effects = [EditorView.scrollIntoView(hit ? hit.from : pos, { y: hit ? "center" : r.heading || r.block || r.line ? "start" : "center", yMargin: 24 })];
   if (hit) effects.push(flashEffect.of(hit));
   view.dispatch({ selection: hit ? { anchor: hit.from, head: hit.to } : { anchor: pos }, effects });
   if (hit) {

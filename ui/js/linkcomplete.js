@@ -1,6 +1,8 @@
 // Completion after "[[": the notes of the vault (backend method links.complete: fuzzy on name and path,
 // recently opened and much linked notes first), a last row that creates the note being typed, and after
-// "[[Note#" the headings of that note. After "[[Note|" there is nothing to offer. Accepting writes the name
+// "[[Note#" the headings of that note, and after "[[Note#^" its paragraphs (a block reference: the one you pick gets a
+// generated "^abc123" id at the end of its last line when it has none, and the link names that id). After
+// "[[Note|" there is nothing to offer. Accepting writes the name
 // and the closing "]]" unless they are already there (the editor closes "[[" by itself).
 import { syntaxTree } from "../vendor/codemirror.js";
 import { request } from "./backend.js";
@@ -8,8 +10,10 @@ import { state } from "./state.js";
 import { toast } from "./dom.js";
 import { headingsOf } from "./headings.js";
 import { createNamed } from "./fileops.js";
+import { flushPath } from "./editor.js";
 
 const NOTE = /!?\[\[([^\[\]|#]*)$/;
+const BLOCK = /!?\[\[([^\[\]|#]*)#\^([^\[\]|#]*)$/;
 const HEADING = /!?\[\[([^\[\]|#]*)#([^\[\]|#]*)$/;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -24,7 +28,9 @@ function inCode(st, pos) {
 export function linkContext(st, pos) {
   const line = st.doc.lineAt(pos);
   const before = line.text.slice(0, pos - line.from);
-  let m = HEADING.exec(before);
+  let m = BLOCK.exec(before);
+  if (m) return { kind: "block", page: m[1], query: m[2], from: pos - m[2].length, line: line.number };
+  m = HEADING.exec(before);
   if (m) return { kind: "heading", page: m[1], query: m[2], from: pos - m[2].length };
   m = NOTE.exec(before);
   if (m) return { kind: "note", query: m[1], from: pos - m[1].length };
@@ -112,9 +118,72 @@ async function headingOptions(context, ctx) {
   return { from: ctx.from, options, filter: false };
 }
 
+const ID_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789";
+
+/** A fresh block id: six random letters and digits (the backend makes sure it is not used in the note). */
+export function newBlockId() {
+  return Array.from({ length: 6 }, () => ID_CHARS[Math.floor(Math.random() * ID_CHARS.length)]).join("");
+}
+
+/**
+ * Block references: the paragraphs, list items and quotes of the note (the note being written, or the one the
+ * link names). Picking one writes its id into the link. A block without an id gets one: in this note by an edit
+ * of the text, in another note through the backend (links.ensure_block), after that note's unsaved text is saved.
+ */
+async function blockOptions(context, ctx) {
+  const here = ctx.page.trim() === "";
+  let data;
+  await sleep(40);
+  if (context.aborted) return null;
+  try {
+    if (here) data = await request("links.blocks", { text: context.state.doc.toString() });
+    else {
+      const found = await request("links.resolve", { target: ctx.page, from: state.active || "" });
+      if (!found.path) return null;
+      await flushPath(found.path); // the lines the backend counts are the ones on disk
+      data = await request("links.blocks", { target: ctx.page, from: state.active || "" });
+    }
+  } catch (e) {
+    return null;
+  }
+  if (context.aborted || !data.blocks) return null;
+  const want = ctx.query.trim().toLowerCase();
+  const cursorLine = context.state.doc.lineAt(context.pos).number;
+  const blocks = data.blocks.filter((b) => b.text && (!here || cursorLine < b.start || cursorLine > b.end) && (!want || b.text.toLowerCase().includes(want) || b.id.toLowerCase().startsWith(want)));
+  if (!blocks.length) return null;
+  const options = blocks.map((b, i) => ({
+    label: b.text,
+    detail: b.id ? "^" + b.id : "new id",
+    type: "block",
+    boost: -i,
+    apply: (view, c, from, to) => acceptBlock(view, from, to, b, here ? null : data.path),
+  }));
+  return { from: ctx.from, options, filter: false };
+}
+
+function acceptBlock(view, from, to, block, path) {
+  const id = block.id || newBlockId();
+  acceptLink(view, from, to, id);
+  if (block.id) return;
+  if (!path) {
+    // This note: the id goes on the last line of the block, in the same note the link is written in.
+    const line = view.state.doc.line(Math.min(block.end, view.state.doc.lines));
+    view.dispatch({ changes: { from: line.to, insert: " ^" + id }, userEvent: "input.complete" });
+    return;
+  }
+  request("links.ensure_block", { path, start: block.start, id }).then((r) => {
+    if (r.id === id) return;
+    // The paragraph had an id after all: the link names that one.
+    const doc = view.state.doc.toString();
+    const at = doc.indexOf("#^" + id);
+    if (at >= 0) view.dispatch({ changes: { from: at + 2, to: at + 2 + id.length, insert: r.id }, userEvent: "input.complete" });
+  }).catch((e) => toast("Could not give the paragraph an id: " + e.message));
+}
+
 /** The completion source for the editor (see helpers.js). */
 export function linkSource(context) {
   const ctx = linkContext(context.state, context.pos);
   if (!ctx || inCode(context.state, context.pos)) return null;
+  if (ctx.kind === "block") return blockOptions(context, ctx);
   return ctx.kind === "heading" ? headingOptions(context, ctx) : noteOptions(context, ctx);
 }

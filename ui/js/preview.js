@@ -25,7 +25,8 @@ export const refreshPreview = StateEffect.define();
 const hide = Decoration.replace({});
 const CALLOUT_HEAD = /^([ \t]*>[ \t]?)\[!([A-Za-z0-9_-]+)\]([+-])?[ \t]*/;
 
-const touches = (state, from, to) => state.selection.ranges.some((r) => r.from <= to && r.to >= from);
+// A view that cannot be edited (the hover preview of a note) has no cursor to show the raw text for.
+const touches = (state, from, to) => state.facet(EditorView.editable) && state.selection.ranges.some((r) => r.from <= to && r.to >= from);
 
 // ---- inside lines ------------------------------------------------------------------------------------------
 
@@ -389,3 +390,49 @@ const blockField = StateField.define({
 
 /** The extensions of live preview (add them to the editor, or leave them out for source mode). */
 export const livePreview = [inlinePlugin, blockField];
+
+// ---- links in source mode ----------------------------------------------------------------------------------
+
+/**
+ * Source mode shows the markdown as it is written, but a link is still a link: this marks the ranges of
+ * [[wikilinks]], [text](url) and bare addresses with the same data attributes live preview uses, so that
+ * Ctrl+click and the hover preview work the same in both modes. Nothing is hidden or restyled.
+ */
+function buildSourceLinks(view) {
+  const { state } = view;
+  const doc = state.doc;
+  const out = [];
+  for (const range of view.visibleRanges) {
+    syntaxTree(state).iterate({
+      from: range.from,
+      to: range.to,
+      enter: (ref) => {
+        const name = ref.name;
+        if (name === "WikiLink" || name === "WikiEmbed") {
+          const target = ref.node.getChild("WikiTarget");
+          if (target) out.push(Decoration.mark({ attributes: { "data-wiki": doc.sliceString(target.from, target.to), title: "Ctrl+click to open" } }).range(ref.from, ref.to));
+          return false;
+        }
+        if (name === "Link") {
+          const url = ref.node.getChild("URL");
+          if (url) out.push(Decoration.mark({ attributes: { "data-url": doc.sliceString(url.from, url.to), title: "Ctrl+click to open" } }).range(ref.from, ref.to));
+          return false;
+        }
+        if (name === "URL") {
+          out.push(Decoration.mark({ attributes: { "data-url": doc.sliceString(ref.from, ref.to), title: "Ctrl+click to open" } }).range(ref.from, ref.to));
+          return false;
+        }
+        if (name === "FencedCode" || name === "CodeBlock" || name === "InlineCode" || name === "Image") return false;
+        return undefined;
+      },
+    });
+  }
+  return Decoration.set(out, true);
+}
+
+export const sourceLinks = ViewPlugin.fromClass(class {
+  constructor(view) { this.decorations = buildSourceLinks(view); }
+  update(u) {
+    if (u.docChanged || u.viewportChanged || syntaxTree(u.startState) !== syntaxTree(u.state)) this.decorations = buildSourceLinks(u.view);
+  }
+}, { decorations: (v) => v.decorations });

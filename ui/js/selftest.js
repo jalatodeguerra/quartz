@@ -69,6 +69,9 @@ export async function runSelftest({ note }) {
 
     // 11. Milestone 7 part 2: vault scripts (hooks, the palette, the app API) and completions.
     await vaultScripts();
+
+    // 12. Batch A: hover preview, unlinked mentions, the vault health report.
+    await hoverHealth();
     result = { ok: true, detail: "ui selftest passed" };
   } catch (e) {
     result = { ok: false, detail: String(e && e.message ? e.message : e) };
@@ -410,12 +413,12 @@ async function vaultScripts() {
   openFile(note);
   await waitFor(() => shownPath() === note, "Ideas.md in the editor");
   const count = () => (currentText().match(/\S+/g) || []).length;
-  await waitFor(() => scriptStatusText() === `${count()} words`, "the word count of the opened note in the status bar", 10000);
+  await waitFor(() => scriptStatusText() === `${count()} / 500 words`, "the word count of the opened note in the status bar", 10000);
   insertText(" alpha beta gamma");
   const expected = count();
   await waitFor(() => !isDirty(note), "the autosave of Ideas.md", 5000);
-  await waitFor(() => scriptStatusText() === `${expected} words`, `"${expected} words" in the status bar after the save`, 10000);
-  assert(document.querySelector(".statusbar .sb-script") && document.querySelector(".statusbar .sb-script").textContent.includes(`${expected} words`), "the status bar shows the script's text");
+  await waitFor(() => scriptStatusText() === `${expected} / 500 words`, `"${expected} / 500 words" in the status bar after the save`, 10000);
+  assert(document.querySelector(".statusbar .sb-script") && document.querySelector(".statusbar .sb-script").textContent.includes(`${expected} / 500 words`), "the status bar shows the script's text");
   await waitFor(() => state.scriptLog.some((e) => e.script === "word-count" && e.kind === "ok"), "an ok entry in the script log");
 
   // 2. The daily note: a palette script that makes today's note when it is missing, and opens it.
@@ -432,4 +435,36 @@ async function vaultScripts() {
   const source = "import vault\n\nfn main() {\n    vault.";
   const items = await request("code.complete", { source, offset: source.length });
   assert(Array.isArray(items) && items.some((i) => i.label === "read"), "code.complete after `vault.` offers read, got " + JSON.stringify((items || []).slice(0, 5)));
+}
+
+/** Hover preview of a link, an unlinked mention of a note, and the vault health report. */
+async function hoverHealth() {
+  // 1. Hover: Formatting.md links to [[Welcome]]; holding the pointer there (Ctrl: at once) shows that note.
+  openFile("Formatting.md");
+  await waitFor(() => shownPath() === "Formatting.md" && document.querySelector('.cm-content [data-wiki="Welcome"]'), "the Welcome link in Formatting.md", 5000);
+  await sleep(300); // the editor redraws its decorations once more after opening
+  const hoverIt = () => {
+    const link = document.querySelector('.cm-content [data-wiki="Welcome"]');
+    if (link && !document.querySelector(".hover-pop")) link.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, ctrlKey: true, clientX: 10, clientY: 10 }));
+    return document.querySelector(".hover-pop .cm-content");
+  };
+  await waitFor(() => hoverIt() && document.querySelector(".hover-pop .cm-content").textContent.includes("Welcome to Quartz"), "the hover preview of Welcome.md", 5000);
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await waitFor(() => !document.querySelector(".hover-pop"), "the hover preview to close on Esc");
+
+  // 2. Unlinked mentions: Daily/2025-01-16.md says "the roadmap" without a link.
+  const un = await request("links.unlinked", { path: "Projects/Quartz/Roadmap.md" });
+  const daily = un.mentions.find((m) => m.path === "Daily/2025-01-16.md");
+  assert(daily && daily.contexts.some((c) => /roadmap/i.test(c.matched)), "an unlinked mention of the Roadmap in Daily/2025-01-16.md, got " + JSON.stringify(un.mentions.map((m) => m.path)));
+
+  // 3. Vault health: a broken link, the unused attachment and the empty-note list answer.
+  const h = await request("vault.health", {});
+  assert(h.broken.some((b) => b.path === "Formatting.md" && /quick capture/i.test(b.target)), "Formatting.md's [[Quick capture]] in the broken links, got " + JSON.stringify(h.broken.slice(0, 4)));
+  const unused = h.attachments.map((a) => a.path);
+  assert(unused.includes("Projects/diagram.png") && unused.includes("Projects/notes.txt"), "the unused attachments, got " + JSON.stringify(unused));
+  assert(!unused.includes("Attachments/quartz.png"), "quartz.png is embedded, so it is not unused");
+  assert(runCommand("vault-health"), "the Vault health command should be in the palette");
+  await waitFor(() => document.querySelector('.dialog[aria-label="Vault health"] .hl-section'), "the health report");
+  esc();
+  await waitFor(() => !$(".overlay"), "the health report to close");
 }

@@ -92,11 +92,11 @@ function render(data) {
     const shown = r.matches.length + r.more;
     const last = r.matches[r.matches.length - 1];
     return el("section.sr-card", { "data-path": r.path },
-      el("button.sr-title", { type: "button", title: r.path, onclick: () => openMatch(r, r.matches[0]) },
+      el("button.sr-title", { type: "button", title: r.path, "data-preview-path": r.path, onclick: () => openMatch(r, r.matches[0]) },
         el("span.sr-name", {}, r.name),
         dir ? el("span.sr-dir", {}, dir) : null,
         shown > 1 ? el("span.bl-count", { title: shown + " matching lines" }, String(shown)) : null),
-      ...r.matches.map((m) => el("button.sr-line", { type: "button", "data-line": m.line, title: "Line " + m.line, onclick: () => openMatch(r, m) },
+      ...r.matches.map((m) => el("button.sr-line", { type: "button", "data-line": m.line, "data-preview-path": r.path, "data-preview-line": m.line, title: "Line " + m.line, onclick: () => openMatch(r, m) },
         el("span.sr-ln", {}, String(m.line)),
         el("span.sr-text", {}, ...highlighted(m.text, m.ranges)))),
       r.more > 0 ? el("button.sr-more", { type: "button", onclick: () => openMatch(r, last) }, `${r.more} more`) : null);

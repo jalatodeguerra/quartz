@@ -1,13 +1,15 @@
 // The links panes of the right panel: "Linked mentions" (the notes that link to the open note, with the
-// line of each link and the link itself highlighted) and "Outgoing links" (what the open note links to;
-// notes that do not exist yet are dimmed, and a click creates them). Both come from the backend's link
-// index (links.backlinks). They are looked up again when another note becomes active, when a note is saved
-// and when the backend says the index changed (links.changed).
+// line of each link and the link itself highlighted), "Unlinked mentions" (notes that write the open note's
+// name, or an alias from its front matter, as plain text: a Link button turns that mention into a [[link]])
+// and "Outgoing links" (what the open note links to; notes that do not exist yet are dimmed, and a click
+// creates them). They come from the backend (links.backlinks, links.unlinked). They are looked up again when
+// another note becomes active, when a note is saved and when the backend says the index changed (links.changed).
+// Hovering a note's name shows a preview of it (hover.js).
 import { state, on } from "./state.js";
 import { request, onEvent } from "./backend.js";
 import { el, toast } from "./dom.js";
 import { icon } from "./icons.js";
-import { onEditorChange } from "./editor.js";
+import { onEditorChange, isDirty, flushPath } from "./editor.js";
 import { gotoNote, followWiki } from "./links.js";
 import { parseWikiTarget } from "./notes.js";
 
@@ -40,12 +42,70 @@ function contextNodes(text, link) {
   return out;
 }
 
-export function initBacklinks(mentions, outgoing, mentionsCount, outgoingCount) {
+/** The text of an unlinked mention with the mention itself marked (`from`..`to` count characters). */
+function mentionNodes(c) {
+  const chars = Array.from(c.text);
+  return [chars.slice(0, c.from).join(""), el("mark.bl-hit", {}, chars.slice(c.from, c.to).join("")), chars.slice(c.to).join("")];
+}
+
+export function initBacklinks(mentions, outgoing, mentionsCount, outgoingCount, unlinked, unlinkedCount) {
   let token = 0;
+  let unlinkedToken = 0;
   let timer = null;
 
   function empty(host, text) {
     host.replaceChildren(el("div.panel-empty", {}, text));
+  }
+
+  /** Turns one unlinked mention into a link (the note is saved first when it has unsaved changes). */
+  async function linkMention(note, c, target) {
+    try {
+      let mtime = note.mtime;
+      if (isDirty(note.path)) {
+        await flushPath(note.path);
+        const fresh = await request("links.unlinked", { path: target });
+        const again = fresh.mentions.find((m) => m.path === note.path);
+        const same = again && again.contexts.find((x) => x.line === c.line && x.n === c.n && x.matched === c.matched);
+        if (!same) { toast("The note changed while it was saved; the list is up to date again.", "warn"); return renderUnlinked(fresh); }
+        mtime = again.mtime;
+      }
+      const r = await request("links.link_mention", { path: target, source: note.path, line: c.line, n: c.n, text: c.matched, mtime });
+      if (r.conflict) toast(`"${note.name}" changed since the list was made; it is up to date again.`, "warn");
+      else toast(`Linked "${c.matched}" in ${note.name}.`, "info");
+    } catch (e) {
+      toast("Could not link the mention: " + e.message);
+    }
+    refresh();
+  }
+
+  function renderUnlinked(data) {
+    const target = state.active;
+    unlinkedCount.textContent = data.total ? String(data.total) : "";
+    if (!data.mentions.length) return empty(unlinked, "No other note mentions this one by name.");
+    unlinked.replaceChildren(...data.mentions.map((b) => el("section.bl-card.ul-card", { "data-path": b.path },
+      el("button.bl-title", { type: "button", title: b.path, "data-preview-path": b.path, onclick: () => gotoNote(b.path, b.contexts[0] ? { line: b.contexts[0].line } : {}) },
+        el("span.bl-name", {}, b.name),
+        b.count > 1 ? el("span.bl-count", { title: b.count + " mentions" }, String(b.count)) : null),
+      ...b.contexts.map((c) => el("div.ul-row", { "data-line": c.line },
+        el("button.bl-ctx", { type: "button", title: "Line " + c.line, "data-preview-path": b.path, "data-preview-line": c.line, onclick: () => gotoNote(b.path, { line: c.line, needle: c.matched }) }, ...mentionNodes(c)),
+        el("button.ul-link", { type: "button", title: `Turn “${c.matched}” into a link`, onclick: () => linkMention(b, c, target) }, "Link"))))));
+  }
+
+  async function refreshUnlinked(path) {
+    const mine = ++unlinkedToken;
+    if (!state.vault || !path || !/\.md$/i.test(path) || !state.rightOpen) {
+      unlinkedCount.textContent = "";
+      empty(unlinked, path && /\.md$/i.test(path) ? "" : "No note open.");
+      return;
+    }
+    let data;
+    try {
+      data = await request("links.unlinked", { path });
+    } catch (e) {
+      return;
+    }
+    if (mine !== unlinkedToken || state.active !== path) return;
+    renderUnlinked(data);
   }
 
   function render(data) {
@@ -54,10 +114,10 @@ export function initBacklinks(mentions, outgoing, mentionsCount, outgoingCount) 
     if (!data.backlinks.length) empty(mentions, "No notes link here yet.");
     else {
       mentions.replaceChildren(...data.backlinks.map((b) => el("section.bl-card", { "data-path": b.path },
-        el("button.bl-title", { type: "button", title: b.path, onclick: () => gotoNote(b.path, b.contexts[0] ? { line: b.contexts[0].line } : {}) },
+        el("button.bl-title", { type: "button", title: b.path, "data-preview-path": b.path, onclick: () => gotoNote(b.path, b.contexts[0] ? { line: b.contexts[0].line } : {}) },
           el("span.bl-name", {}, b.name),
           b.count > 1 ? el("span.bl-count", { title: b.count + " links" }, String(b.count)) : null),
-        ...b.contexts.map((c) => el("button.bl-ctx", { type: "button", title: "Line " + c.line, onclick: () => gotoNote(b.path, { line: c.line }) },
+        ...b.contexts.map((c) => el("button.bl-ctx", { type: "button", title: "Line " + c.line, "data-preview-path": b.path, "data-preview-line": c.line, onclick: () => gotoNote(b.path, { line: c.line }) },
           ...contextNodes(c.text, c.link))))));
     }
     if (!data.outgoing.length) empty(outgoing, "This note has no links.");
@@ -66,7 +126,7 @@ export function initBacklinks(mentions, outgoing, mentionsCount, outgoingCount) 
         const missing = !o.path;
         const label = o.path ? o.path.split("/").pop().replace(/\.md$/i, "") : o.target;
         return el("button.row.og-item" + (missing ? ".missing" : ""), {
-          type: "button", "data-path": o.path || "", "data-target": o.target,
+          type: "button", "data-path": o.path || "", "data-target": o.target, "data-preview-path": o.path || false,
           title: missing ? `“${o.target}” does not exist yet. Click to create it.` : o.path,
           onclick: () => (missing ? followWiki(o.target) : gotoNote(o.path)),
         },
@@ -81,6 +141,7 @@ export function initBacklinks(mentions, outgoing, mentionsCount, outgoingCount) 
   async function refresh() {
     const mine = ++token;
     const path = state.active;
+    refreshUnlinked(path);
     if (!state.vault || !path || !/\.md$/i.test(path)) {
       mentionsCount.textContent = outgoingCount.textContent = "";
       empty(mentions, path ? "Links are shown for markdown notes." : "No note open.");

@@ -29,15 +29,20 @@ function index() {
   }
 }
 
-/** Splits the inside of a wikilink: "Note#Heading|alias" -> { page: "Note", heading: "Heading", alias: "alias" }. */
+/**
+ * Splits the inside of a wikilink: "Note#Heading|alias" -> { page: "Note", heading: "Heading", block: "", alias: "alias" };
+ * "Note#^abc123" is a block reference: heading is "" and block is "abc123".
+ */
 export function parseWikiTarget(text) {
   const bar = text.indexOf("|");
   const alias = bar < 0 ? "" : text.slice(bar + 1).trim();
   let page = (bar < 0 ? text : text.slice(0, bar)).trim();
   let heading = "";
+  let block = "";
   const hash = page.search(/[#^]/);
   if (hash >= 0) { heading = page.slice(hash + 1); page = page.slice(0, hash).trim(); }
-  return { page, heading, alias };
+  if (heading.startsWith("^")) { block = heading.slice(1).trim(); heading = ""; }
+  return { page, heading, block, alias };
 }
 
 /** The better of two notes with one name for a link written in the folder `dir` (as links.colibri does). */
