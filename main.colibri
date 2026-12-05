@@ -31,7 +31,7 @@ fn absolute(p: str) -> Result[str] {
 }
 
 /// Drains the page's messages ~60 times a second and answers them, then collects what the watcher
-/// saw and sends the events that are waiting. While a handler waits (the folder dialog) the other
+/// saw and the runner's output and sends the events that are waiting. While a handler waits (the folder dialog) the other
 /// coroutines keep running.
 fn pump(win: shell.Window, app: protocol.App) {
     while win.is_open() {
@@ -39,6 +39,7 @@ fn pump(win: shell.Window, app: protocol.App) {
             win.send(protocol.handle(app, text)) or print("send failed")
         }
         protocol.poll_watcher(app)
+        protocol.poll_runner(app)
         protocol.index_step(app)
         protocol.poll_links(app)
         while !app.events.is_empty() {

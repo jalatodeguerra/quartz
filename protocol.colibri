@@ -11,7 +11,7 @@
 //
 // Methods: app.ready, app.pick_folder, vault.open, vault.close, vault.tree, note.read, note.write,
 // note.create, folder.create, entry.rename, entry.move, entry.trash, entry.reveal, app.open_url, settings.set,
-// workspace.save, recent.remove, links.complete, links.headings, links.resolve, links.backlinks,
+// workspace.save, recent.remove, code.run, code.cancel, repl.eval, repl.reset, links.complete, links.headings, links.resolve, links.backlinks,
 // links.opened, search.query, tags.list, tags.complete, selftest.done and (self-test only) selftest.touch. An unknown
 // method, a missing or wrong parameter, or a failing handler all end in an `error` answer; nothing
 // here panics on bad input. All paths are vault-relative with `/` (vault.validate_rel), and the
@@ -36,6 +36,20 @@
 //   entry.trash {path}                   -> {tree}         (moved to `<vault>/.trash/<path>`)
 //   entry.reveal {path}                  -> null           (shows it in the system's file manager)
 //   app.open_url {url}                   -> null           (http, https or mailto only: the system's browser)
+//
+// Colibri code in notes (the `Runner` of shell/, a Vm of its own per run; the standard library without
+// fs/os/process/net, plus the `vault` module scoped to the open vault):
+//   code.run {id, source, note?}          -> null     runs `source` as a program (top-level statements, then `fn main()`);
+//                                           `id` names the run (one run per id at a time, four at once);
+//                                           `note` is the vault-relative path of the note the code is in (informational)
+//   code.cancel {id}                      -> null     stops a run (or a console entry)
+//   repl.eval {id, input}                 -> null     one entry of the console, a session that keeps its definitions and
+//                                           values between entries (`colibri repl` style); entries queue, one at a time
+//   repl.reset {}                         -> null     the console forgets everything (also when a vault opens or closes)
+// The runs report as events (see `poll_runner`): `code.output {id, kind, text}` while they go (`kind` is "stdout",
+// "stderr", or "result" for the value of a console expression, `= 2 : int`) and `code.done {id, ok, ms, error?, line?}`
+// at the end (`error` is the rendered diagnostic or panic, `line` the line of it in the source given).
+// The settings `code_timeout` (seconds, 1 to 60) and `code_allow_write` (`vault.write`) apply to every run.
 //
 // The link index (links.colibri) is built when a vault opens, a few notes per pump turn; the `links.*`
 // methods and renames finish the build first. It follows note.write / note.create / entry.* and the
@@ -92,6 +106,8 @@
 //   links.changed {}                     the link index changed (a note was saved, created, moved or
 //                                        changed by someone else, or the build finished); sent at most
 //                                        about every 200 ms
+//   code.output {id, kind, text}         output of a Colibri run or console entry
+//   code.done {id, ok, ms, error?, line?} a run or console entry ended
 import changes
 import config
 import fileops
@@ -147,6 +163,8 @@ pub class App {
     links_due: float
     /// When `search.changed` is due, 0 when nothing is waiting.
     search_due: float
+    /// Runs the code of the notes and the console (a Vm of its own for each).
+    runner: shell.Runner
 }
 
 /// A new app state from the saved config.
@@ -171,6 +189,7 @@ pub fn new_app(selftest: bool) -> App {
         index_root: "",
         links_due: 0.0,
         search_due: 0.0,
+        runner: shell.Runner.start(),
     }
 }
 
@@ -536,6 +555,7 @@ pub fn open_vault(app: App, p: str) -> Result[vault.Vault] {
         return err(error("the vault path must be absolute: `{p}`"))
     }
     let v = vault.open(p)?
+    app.runner.repl_reset()
     app.current = some(v)
     app.writes = changes.new_own()
     app.last_tree = tree_text(v)
@@ -634,6 +654,64 @@ pub fn poll_watcher(app: App) {
     while let some(text) = w.poll() {
         apply_batch(app, text)
     }
+}
+
+/// Hands the runner's events on to the page: output as `code.output`, the end as `code.done`.
+/// The pump calls it on every turn.
+pub fn poll_runner(app: App) {
+    while let some(text) = app.runner.poll() {
+        let doc = json.parse(text) or {
+            continue
+        }
+        let kind = (doc.get("kind") or json.Value.null()).as_str() or ""
+        if kind == "done" {
+            push_event(app, "code.done", text)
+        } else {
+            push_event(app, "code.output", text)
+        }
+    }
+}
+
+/// The folder code runs in: the open vault, or none.
+fn code_root(app: App) -> str {
+    if let some(v) = app.current {
+        return path.from_native(v.path)
+    }
+    return ""
+}
+
+fn code_run(app: App, params: json.Value) -> Result[json.Value] {
+    let id = str_param(params, "id")?
+    let source = str_param(params, "source")?
+    if let some(note) = opt_str_param(params, "note")? {
+        if note != "" {
+            vault.validate_rel(note)?
+        }
+    }
+    app.runner.run(
+        id,
+        source,
+        code_root(app),
+        app.settings.code_timeout,
+        app.settings.code_allow_write,
+    )?
+    return ok(json.Value.null())
+}
+
+fn repl_eval(app: App, params: json.Value) -> Result[json.Value] {
+    let id = str_param(params, "id")?
+    if !id.starts_with("repl") {
+        return err(error("a console entry's `id` must start with `repl`"))
+    }
+    let input = str_param(params, "input")?
+    app.runner.repl_eval(
+        id,
+        input,
+        code_root(app),
+        app.settings.code_timeout,
+        app.settings.code_allow_write,
+    )?
+    return ok(json.Value.null())
 }
 
 fn app_ready(app: App) -> Result[json.Value] {
@@ -776,7 +854,18 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         let p = str_param(params, "path")?
         let v = open_vault(app, p)?
         return vault_value(v)
+    } else if method == "code.run" {
+        return code_run(app, params)
+    } else if method == "code.cancel" {
+        app.runner.cancel(str_param(params, "id")?)
+        return ok(json.Value.null())
+    } else if method == "repl.eval" {
+        return repl_eval(app, params)
+    } else if method == "repl.reset" {
+        app.runner.repl_reset()
+        return ok(json.Value.null())
     } else if method == "vault.close" {
+        app.runner.repl_reset()
         app.current = none
         app.watcher = none
         app.index = links.new_index()
