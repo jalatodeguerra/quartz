@@ -2108,6 +2108,49 @@ try {
   await p9.waitForSelector('.dialog[aria-label="Vault health"]');
   await p9.keyboard.press("Escape");
   await p9.waitForSelector(".overlay", { state: "detached" });
+  step = "image viewer: an image opens from the tree as a viewer with zoom and a footer";
+  await p9.locator("#pane-files-btn").click();
+  const attach = p9.locator('#left .tnode[data-path="Attachments"]');
+  if ((await p9.locator('#left .tnode[data-path="Attachments/quartz.png"]').count()) === 0) await attach.click();
+  await p9.locator('#left .tnode[data-path="Attachments/quartz.png"]').click();
+  await p9.waitForSelector('.tab.active[data-path="Attachments/quartz.png"]');
+  await p9.waitForSelector("#image-view:not([hidden]) img.iv-img");
+  await p9.waitForFunction(() => { const i = document.querySelector("#image-view img.iv-img"); return i && i.complete && i.naturalWidth > 0; });
+  check((await p9.locator("#editor-host").isHidden()) && (await p9.locator("#note-msg").isHidden()), "the editor and the message are hidden");
+  check((await p9.locator(".iv-name").innerText()) === "quartz.png", "the footer names the file");
+  check(/\d+ × \d+ px/.test(await p9.locator(".iv-dims").innerText()), "the footer shows the pixel size");
+  const fitW = await p9.locator("img.iv-img").evaluate((i) => i.getBoundingClientRect().width);
+  const stageW = await p9.locator(".iv-stage").evaluate((e) => e.clientWidth);
+  check(fitW <= stageW, "the picture fits the pane");
+  await p9.locator("img.iv-img").click();
+  check((await p9.locator(".iv-zoom").innerText()) === "100%", "a click switches to 100%");
+  await p9.locator("button.iv-toggle").click();
+  check((await p9.locator(".iv-toggle").innerText()) === "100%", "the button goes back to fit");
+  await p9.locator(".iv-stage").focus();
+  await p9.keyboard.press("+");
+  const z1 = parseInt(await p9.locator(".iv-zoom").innerText(), 10);
+  await p9.keyboard.press("-");
+  await p9.keyboard.press("-");
+  check(parseInt(await p9.locator(".iv-zoom").innerText(), 10) < z1, "+ and - zoom");
+
+  step = "hover: a link to an image shows the picture";
+  await p9.evaluate(() => window.__mock.outside.write("Pics.md", "# Pics\n\nSee [[quartz.png]] and [the logo](Attachments/quartz.png) here.\n"));
+  await p9.waitForSelector('#left .tnode[data-path="Pics.md"]');
+  await open9("Pics.md");
+  await p9.waitForSelector(".cm-wikilink");
+  const wl = await p9.locator(".cm-wikilink").first().boundingBox();
+  await p9.mouse.move(wl.x + 6, wl.y + wl.height / 2);
+  await p9.waitForSelector(".hover-pop .hover-image img", { timeout: 2000 });
+  await p9.waitForFunction(() => document.querySelector(".hover-pop img").naturalWidth > 0);
+  check((await p9.locator(".hover-pop img").evaluate((i) => i.getBoundingClientRect().width)) <= 361, "the preview image is at most 360px wide");
+  await p9.keyboard.press("Escape");
+  await p9.mouse.move(700, 700);
+  await p9.waitForFunction(() => !document.querySelector(".hover-pop"));
+  const ml = await p9.locator(".cm-link, .cm-md-link, [data-url]").first().boundingBox();
+  await p9.mouse.move(ml.x + 6, ml.y + ml.height / 2);
+  await p9.waitForSelector(".hover-pop .hover-image img", { timeout: 2000 });
+  await p9.keyboard.press("Escape");
+
   await p9.context().close();
 
 
