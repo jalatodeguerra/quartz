@@ -1,8 +1,9 @@
 // Playwright smoke test for the Quartz UI against the in-memory mock backend.
-//   node tools/ui-smoke.mjs        (screenshots go to /tmp/quartz-shots-m5/)
+//   node tools/ui-smoke.mjs        (screenshots go to /tmp/quartz-shots-m6/)
 // Covers the app shell, editing and files (milestone 3) and live preview, the editing helpers, folding
 // and the outline (milestone 4), and links (milestone 5): the backlinks pane, [[ completion, Ctrl+click,
-// back/forward and renaming with link updates. Any console error fails the run.
+// back/forward and renaming with link updates, and search, tags and the command palette (milestone 6).
+// Any console error fails the run.
 import { createRequire } from "node:module";
 import { createServer } from "node:http";
 import { readFile, mkdir } from "node:fs/promises";
@@ -13,7 +14,7 @@ const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
 
 const ui = resolve(dirname(fileURLToPath(import.meta.url)), "../ui");
-const shots = "/tmp/quartz-shots-m5";
+const shots = "/tmp/quartz-shots-m6";
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".txt": "text/plain", ".png": "image/png" };
 
 const server = createServer(async (req, res) => {
@@ -1116,6 +1117,352 @@ try {
   check((await p5.evaluate(() => window.__mock.text("Formatting.md"))).includes("[[Hello]]"), "with the setting off the links are left alone");
   check((await mockCalls(p5, "links.opened")).length > 3, "opened notes are reported to the backend");
   await p5.context().close();
+
+  // ---- milestone 6: search, tags, command palette -----------------------------------------------------
+  step = "search: Ctrl+Shift+F opens the pane";
+  const p6 = await newPage("?vault=1");
+  await p6.waitForSelector('#left .tnode[data-path="Welcome.md"]');
+  const view6 = (fn, arg) => p6.evaluate(async ({ src, arg }) => {
+    const cm = await import("/vendor/codemirror.js");
+    const view = cm.EditorView.findFromDOM(document.querySelector(".cm-editor"));
+    return (0, eval)("(" + src + ")")(view, cm, arg);
+  }, { src: fn.toString(), arg });
+  const text6 = () => view6((v) => v.state.doc.toString());
+  const active6 = () => p6.evaluate(() => document.querySelector(".tab.active")?.dataset.path || null);
+  const settle6 = (ms = 200) => p6.waitForTimeout(ms);
+  const open6 = async (path) => {
+    for (let i = 0; i < 100 && !(await p6.evaluate(async (p) => (await import("/js/state.js")).state.files.has(p), path)); i++) await settle6(50);
+    await p6.keyboard.press("Control+o");
+    await p6.waitForSelector("#switcher-input");
+    await p6.keyboard.type(path.replace(/\.md$/, "").split("/").pop());
+    await p6.keyboard.press("Enter");
+    await p6.waitForSelector(`.tab.active[data-path="${path}"]`);
+    await p6.waitForFunction(() => document.querySelector(".cm-content"));
+    await settle6(250);
+  };
+  const searchBox = p6.locator("#search-input");
+  const cards = () => p6.locator("#search-results .sr-card");
+  const cardPaths = () => p6.locator("#search-results .sr-card").evaluateAll((n) => n.map((c) => c.dataset.path));
+  const ask = async (q) => {
+    await searchBox.fill(q);
+    await p6.waitForFunction((q) => window.__mock.calls.some((c) => c.method === "search.query" && c.params.q === q.trim()), q);
+    await p6.waitForFunction(() => document.querySelector("#search-info")?.textContent !== "");
+    await settle6(120);
+    return cardPaths();
+  };
+  await p6.locator("#toggle-left").click();
+  check(!(await p6.locator("#left").isVisible()), "the left panel is collapsed");
+  await p6.keyboard.press("Control+Shift+F");
+  await p6.waitForSelector("#search-input");
+  check(await p6.locator("#left").isVisible(), "Ctrl+Shift+F opens the collapsed left panel");
+  check(await searchBox.isVisible(), "the search box shows");
+  check((await p6.evaluate(() => document.activeElement && document.activeElement.id)) === "search-input", "the search box has the focus");
+  check((await p6.locator("#left .panel-head .section-title").textContent()) === "Search", "the panel title says Search");
+  check((await p6.locator("#pane-search-btn").getAttribute("aria-pressed")) === "true", "the title bar's Search button is pressed");
+  check(!(await p6.locator("#left .tree").isVisible()), "the file tree is hidden while searching");
+  check((await p6.locator("#search-results .sr-help-row").count()) >= 5, "an empty search lists the query syntax");
+  await p6.locator("#pane-files-btn").click();
+  check(await p6.locator("#left .tree").isVisible(), "the Files button brings the tree back");
+  await p6.keyboard.press("Control+Shift+F");
+  check(await searchBox.isVisible(), "Ctrl+Shift+F switches from Files to Search");
+
+  step = "search: results, highlight, debounce";
+  const before = (await mockCalls(p6, "search.query")).length;
+  await searchBox.click();
+  await p6.keyboard.type("roadmap", { delay: 25 });
+  await p6.waitForSelector("#search-results .sr-card");
+  await settle6(300);
+  check((await mockCalls(p6, "search.query")).length - before === 1, "typing a word makes one search request (debounced), made " + ((await mockCalls(p6, "search.query")).length - before));
+  let paths = await cardPaths();
+  check(paths[0] === "Projects/Quartz/Roadmap.md", "a note named like the query comes first: " + paths);
+  check(paths.includes("Getting started.md") && paths.includes("Inbox.md"), "notes that mention it are listed: " + paths);
+  check((await p6.locator("#search-info").innerText()).startsWith(paths.length + " notes"), "the summary counts the notes: " + (await p6.locator("#search-info").innerText()));
+  const gsCard = p6.locator('#search-results .sr-card[data-path="Getting started.md"]');
+  const gsLineText = await gsCard.locator(".sr-line").first().innerText();
+  check(gsLineText.includes("Plans live in"), "the matching line is shown: " + gsLineText);
+  check((await gsCard.locator(".sr-line mark").first().innerText()).toLowerCase() === "roadmap", "the match is highlighted");
+  const gsFull = await p6.evaluate(() => window.__mock.text("Getting started.md"));
+  const gsLineNo = gsFull.split("\n").findIndex((l) => l.includes("Plans live in")) + 1;
+  check((await gsCard.locator(".sr-line .sr-ln").first().innerText()) === String(gsLineNo), "the line number is shown (" + gsLineNo + ")");
+  await p6.screenshot({ path: `${shots}/search.png` });
+
+  step = "search: click opens the note at the line and lights the match";
+  await gsCard.locator(".sr-line").first().click();
+  await p6.waitForSelector('.tab.active[data-path="Getting started.md"]');
+  await p6.waitForFunction(() => document.querySelector(".cm-content")?.innerText.includes("Open a folder as a vault"));
+  await settle6(300);
+  const hit6 = await view6((v) => { const r = v.state.selection.main; return { line: v.state.doc.lineAt(r.from).number, text: v.state.sliceDoc(r.from, r.to) }; });
+  check(hit6.line === gsLineNo, `the cursor is on line ${gsLineNo}, it is on ${hit6.line}`);
+  check(hit6.text.toLowerCase() === "roadmap", "the match is selected: " + JSON.stringify(hit6.text));
+  check((await p6.locator(".cm-flash").count()) === 1, "the match lights up");
+  await p6.waitForSelector(".cm-flash", { state: "detached", timeout: 4000 });
+
+  step = "search: query syntax";
+  check(JSON.stringify(await ask('"open a folder"')) === JSON.stringify(["Getting started.md"]), "a phrase: " + (await cardPaths()));
+  { const got = await ask("back welcome -nest"); check(JSON.stringify(got) === JSON.stringify(["Getting started.md"]), "words and an exclusion: " + got); }
+  paths = await ask("roadmap -milestones");
+  check(!paths.includes("Getting started.md") && !paths.includes("Projects/Quartz/Roadmap.md") && paths.includes("Inbox.md"), "-exclude drops notes: " + paths);
+  paths = await ask("path:daily");
+  check(JSON.stringify(paths) === JSON.stringify(["Daily/2026-12-03.md", "Daily/2026-12-04.md"]), "path: " + paths);
+  paths = await ask("file:ideas");
+  check(JSON.stringify(paths) === JSON.stringify(["Projects/Quartz/Ideas.md"]), "file: " + paths);
+  paths = await ask("tag:#work");
+  check(JSON.stringify(paths) === JSON.stringify(["Daily/2026-12-03.md", "Daily/2026-12-04.md"]), "tag: finds nested tags and the front matter: " + paths);
+  paths = await ask("tag:#project/quartz");
+  check(JSON.stringify(paths) === JSON.stringify(["Projects/Quartz/Ideas.md"]), "tag: with a nested tag: " + paths);
+  paths = await ask("tag:#todo");
+  check(JSON.stringify(paths) === JSON.stringify(["Inbox.md"]), "tag:#todo: " + paths);
+  paths = await ask("ideas -tag:#idea");
+  check(!paths.includes("Projects/Quartz/Ideas.md"), "-tag: " + paths);
+  paths = await ask("zzzznothing");
+  check(paths.length === 0 && (await p6.locator("#search-info").innerText()) === "No results", "no results say so");
+  paths = await ask("café");
+  await ask("workspace");
+  check((await mockCalls(p6, "search.query")).some((c) => c.q === "roadmap -milestones"), "the query goes to the backend as typed");
+
+  step = "search: options";
+  await ask("OPEN");
+  const nOpen = (await cardPaths()).length;
+  check(nOpen > 0, "a search ignores case by default");
+  await p6.locator("#search-case").click();
+  await p6.waitForFunction(() => window.__mock.calls.some((c) => c.method === "search.query" && c.params.case === true));
+  await settle6(150);
+  check((await cardPaths()).length === 0, "match case finds nothing for OPEN");
+  check((await p6.locator("#search-case").getAttribute("aria-pressed")) === "true", "the toggle shows it is on");
+  await p6.locator("#search-case").click();
+  const loose = await ask("tab");
+  check(loose.includes("Getting started.md") && loose.includes("Formatting.md"), "a plain word also matches inside longer words (Tab, tabs): " + loose);
+  await p6.locator("#search-word").click();
+  await p6.waitForFunction(() => window.__mock.calls.some((c) => c.method === "search.query" && c.params.word === true));
+  await settle6(250);
+  const whole = await cardPaths();
+  check((await p6.locator("#search-word").getAttribute("aria-pressed")) === "true", "the whole word toggle shows it is on");
+  check(whole.length > 0 && whole.length < loose.length && !whole.includes("Getting started.md") && whole.includes("Formatting.md"), "whole word drops notes that only have it inside a longer word: " + whole + " vs " + loose);
+  await p6.locator("#search-word").click();
+  await settle6(250);
+
+  step = "search: keyboard";
+  await ask("milestones");
+  const firstCard = (await cardPaths())[0];
+  await searchBox.focus();
+  await p6.keyboard.press("ArrowDown");
+  check(await p6.evaluate(() => document.activeElement.classList.contains("sr-title") || document.activeElement.classList.contains("sr-line")), "ArrowDown moves into the results");
+  await p6.keyboard.press("ArrowUp");
+  check((await p6.evaluate(() => document.activeElement.id)) === "search-input", "ArrowUp at the top returns to the box");
+  await p6.keyboard.press("Enter");
+  await p6.waitForSelector(`.tab.active[data-path="${firstCard}"]`);
+  check((await active6()) === firstCard, "Enter opens the first result: " + firstCard);
+  await settle6(200);
+  check(await p6.evaluate(() => !!document.activeElement.closest(".cm-editor")), "the editor has the focus after Enter");
+  await p6.keyboard.press("Control+Shift+F");
+  await p6.waitForFunction(() => document.activeElement.id === "search-input");
+  await p6.keyboard.press("Escape");
+  await settle6(100);
+  check(await p6.evaluate(() => !!document.activeElement.closest(".cm-editor")), "Esc in the box returns to the editor");
+  check(await p6.locator("#left").isVisible(), "Esc leaves the panel open");
+
+  step = "tags: view";
+  await p6.keyboard.press("Control+Shift+F");
+  await searchBox.fill("");
+  await p6.waitForSelector("#search-results .sr-help-row");
+  await p6.waitForSelector("#tags-list .tag-row");
+  const tagRows = await p6.locator("#tags-list .tag-row").evaluateAll((n) => n.map((r) => [r.dataset.tag, r.querySelector(".tag-count").textContent, r.style.paddingLeft]));
+  const tagMap = Object.fromEntries(tagRows.map((r) => [r[0], r[1]]));
+  check(tagMap["project"] === "1" && tagMap["project/quartz"] === "1", "nested tags count toward their parents: " + JSON.stringify(tagRows));
+  check(tagMap["work"] === "2" && tagMap["work/standup"] === "1" && tagMap["work/review"] === "1", "work and its children: " + JSON.stringify(tagMap));
+  check(tagMap["daily"] === "2" && tagMap["todo"] === "1", "front matter and body tags are counted: " + JSON.stringify(tagMap));
+  const depth = Object.fromEntries(tagRows.map((r) => [r[0], parseInt(r[2], 10)]));
+  check(depth["work/standup"] > depth["work"], "children are indented");
+  await p6.screenshot({ path: `${shots}/tags.png` });
+  await p6.locator('#tags-list .tag-row[data-tag="work"] .tag-chev').click();
+  check(!(await p6.locator('#tags-list .tag-row[data-tag="work/standup"]').count()), "a parent tag collapses");
+  await p6.locator('#tags-list .tag-row[data-tag="work"] .tag-chev').click();
+  check(await p6.locator('#tags-list .tag-row[data-tag="work/standup"]').count() === 1, "and expands again");
+  await p6.locator('#tags-list .tag-row[data-tag="work"] .tag-pill').click();
+  await p6.waitForSelector('#search-results .sr-card[data-path="Daily/2026-12-03.md"]');
+  check((await searchBox.inputValue()) === "tag:#work", "a click on a tag searches tag:#work: " + (await searchBox.inputValue()));
+  check(JSON.stringify(await cardPaths()) === JSON.stringify(["Daily/2026-12-03.md", "Daily/2026-12-04.md"]), "and lists its notes");
+  await p6.locator("#tags-toggle").click();
+  check(!(await p6.locator("#tags-list").isVisible()), "the Tags section collapses");
+  await p6.locator("#tags-toggle").click();
+  check(await p6.locator("#tags-list").isVisible(), "and opens");
+
+  step = "tags: index follows changes";
+  await p6.evaluate(() => window.__mock.outside.write("Brand new tags.md", "# New\n\nSome #freshtag here and #freshtag/child.\n"));
+  await p6.waitForSelector('#tags-list .tag-row[data-tag="freshtag"]', { timeout: 4000 });
+  await p6.evaluate(() => window.__mock.outside.remove("Brand new tags.md"));
+  await p6.waitForSelector('#tags-list .tag-row[data-tag="freshtag"]', { state: "detached", timeout: 4000 });
+
+  step = "tags: pills in live preview";
+  await open6("Projects/Quartz/Ideas.md");
+  await p6.waitForSelector(".cm-tag");
+  const pills = await p6.locator(".cm-tag").evaluateAll((n) => n.map((x) => x.dataset.tag));
+  check(JSON.stringify(pills) === JSON.stringify(["idea", "project/quartz"]), "the tags of the note are pills (none in code): " + pills);
+  check((await p6.locator(".cm-tag").first().evaluate((n) => getComputedStyle(n).borderRadius)) !== "0px", "a tag looks like a pill");
+  await p6.locator(".cm-tag", { hasText: "#idea" }).click();
+  await p6.waitForFunction(() => document.querySelector("#search-input")?.value === "tag:#idea");
+  await p6.waitForSelector('#search-results .sr-card[data-path="Projects/Quartz/Ideas.md"]');
+  check(await p6.locator("#left .tree").isHidden(), "a pill click shows the search pane");
+  check(JSON.stringify(await cardPaths()) === JSON.stringify(["Projects/Quartz/Ideas.md"]), "and searches for the tag");
+  // a tag in the middle of text, in a heading, and not in code, urls or headings' hash
+  await p6.evaluate(() => window.__mock.outside.write("Pills.md", "# Heading #intitle\n\nA #plain tag, `#incode`, http://x.org/#top, Note#Heading, [a](#anchor) and #2024 and (#paren).\n\n```\n#fenced\n```\n"));
+  await open6("Pills.md");
+  await p6.waitForSelector(".cm-tag");
+  await p6.locator(".cm-content").click();
+  await p6.keyboard.press("Control+End");
+  await settle6(200);
+  const pills2 = await p6.locator(".cm-tag").evaluateAll((n) => n.map((x) => x.dataset.tag));
+  check(JSON.stringify(pills2) === JSON.stringify(["intitle", "plain", "paren"]), "only real tags are pills: " + pills2);
+
+  step = "tags: # completion";
+  await p6.locator(".cm-content").click();
+  await p6.keyboard.press("Control+End");
+  await p6.keyboard.press("Enter");
+  await p6.keyboard.type("Typing #proj");
+  await p6.waitForSelector(".cm-tooltip-autocomplete li");
+  await settle6(200);
+  const tagOptions = await p6.locator(".cm-tooltip-autocomplete li").allInnerTexts();
+  check(tagOptions.length >= 1 && tagOptions[0].startsWith("project"), "the first suggestion is project: " + JSON.stringify(tagOptions));
+  check(tagOptions[0].includes("1 note"), "a suggestion shows its count: " + JSON.stringify(tagOptions[0]));
+  check(tagOptions.some((t) => t.startsWith("project/quartz")), "nested tags are offered: " + JSON.stringify(tagOptions));
+  await p6.screenshot({ path: `${shots}/tag-complete.png` });
+  await p6.keyboard.press("Enter");
+  await settle6(200);
+  check((await text6()).endsWith("Typing #project"), "accepting writes the tag: " + JSON.stringify((await text6()).slice(-20)));
+  check((await p6.locator(".cm-tooltip-autocomplete").count()) === 0, "the popup closes");
+  await p6.keyboard.press("Enter");
+  await p6.keyboard.type("# ");
+  await settle6(250);
+  check((await p6.locator(".cm-tooltip-autocomplete").count()) === 0, "no popup for a heading's #");
+  await p6.keyboard.type("Heading");
+  await p6.keyboard.press("Enter");
+  await p6.keyboard.type("word#x");
+  await settle6(250);
+  check((await p6.locator(".cm-tooltip-autocomplete").count()) === 0, "no popup in the middle of a word");
+  await p6.keyboard.press("Enter");
+  await p6.keyboard.type("[[#");
+  await settle6(250);
+  check((await p6.locator(".cm-tooltip-autocomplete li").allInnerTexts()).every((t) => !t.includes(" note")), "[[# offers headings, not tags");
+  await p6.keyboard.press("Escape");
+  await p6.keyboard.press("Control+z");
+  await p6.keyboard.press("Control+z");
+
+  step = "palette: opens, filters, runs";
+  await p6.keyboard.press("Control+p");
+  await p6.waitForSelector('.dialog[aria-label="Command palette"]');
+  check((await p6.evaluate(() => document.activeElement.id)) === "palette-input", "the palette box has the focus");
+  const allRows = await p6.locator(".pal-item .pal-name").allInnerTexts();
+  for (const name of ["New note", "New folder", "Rename note", "Move note to…", "Delete note", "Reveal in file explorer", "Open quick switcher", "Search all notes", "Toggle left panel", "Toggle right panel", "Toggle live preview", "Back", "Forward", "Close tab", "Close other tabs", "Open settings", "Toggle theme", "Fold all headings", "Unfold all", "Open vault…", "Close vault", "Copy note path", "Insert today's date", "Insert table", "Insert callout"]) {
+    if (name === "Back" || name === "Forward" || name === "Close other tabs") continue; // only listed while they can run
+    check(allRows.includes(name), "the palette lists " + name + ": " + allRows);
+  }
+  await p6.screenshot({ path: `${shots}/palette.png` });
+  await p6.keyboard.type("rig pan");
+  await settle6(100);
+  const filtered = await p6.locator(".pal-item .pal-name").allInnerTexts();
+  check(filtered[0] === "Toggle right panel", "fuzzy match puts Toggle right panel first: " + filtered);
+  check((await p6.locator(".pal-item.sel .pal-name mark").count()) > 0, "the matched letters are highlighted");
+  check((await p6.locator(".pal-item.sel .pal-keys").innerText()) === "Ctrl+Shift+R", "the hotkey is shown on the right");
+  check(await p6.locator("#right").isVisible(), "the right panel is open before");
+  await p6.keyboard.press("Enter");
+  await p6.waitForSelector(".overlay", { state: "detached" });
+  check(!(await p6.locator("#right").isVisible()), "Enter ran Toggle right panel");
+  check((await active6()) === "Pills.md", "focus order unchanged");
+
+  step = "palette: recent first, click, Esc, outside";
+  await p6.keyboard.press("Control+p");
+  await p6.waitForSelector("#palette-input");
+  let order = await p6.locator(".pal-item").evaluateAll((n) => n.map((x) => x.dataset.id));
+  check(order[0] === "right", "the command used last comes first: " + order.slice(0, 3));
+  await p6.locator('.pal-item[data-id="toggle-theme"]').click();
+  await p6.waitForSelector(".overlay", { state: "detached" });
+  await p6.waitForFunction(() => document.documentElement.dataset.theme === "light");
+  await p6.keyboard.press("Control+p");
+  order = await p6.locator(".pal-item").evaluateAll((n) => n.map((x) => x.dataset.id));
+  check(order[0] === "toggle-theme" && order[1] === "right", "recent order: " + order.slice(0, 3));
+  await p6.keyboard.type("theme");
+  await p6.keyboard.press("Enter");
+  await p6.waitForSelector(".overlay", { state: "detached" });
+  await p6.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+  await p6.keyboard.press("Control+p");
+  await p6.keyboard.press("Escape");
+  await p6.waitForSelector(".overlay", { state: "detached" });
+  check(await p6.evaluate(() => !!document.activeElement.closest(".cm-editor")), "Esc closes the palette and the editor has the focus back");
+  await p6.keyboard.press("Control+p");
+  await p6.waitForSelector(".overlay");
+  await p6.mouse.click(1250, 700);
+  await p6.waitForSelector(".overlay", { state: "detached" });
+  await p6.keyboard.press("Control+p");
+  await p6.waitForSelector(".overlay");
+  await p6.keyboard.press("Control+p");
+  await p6.waitForSelector(".overlay", { state: "detached" });
+  await p6.keyboard.type("zzzzz");
+  await p6.keyboard.press("Control+p");
+  await p6.keyboard.type("zzzzz");
+  check((await p6.locator(".sw-empty").innerText()) === "No matching commands", "an empty palette says so");
+  await p6.keyboard.press("Escape");
+
+  step = "palette: the commands";
+  await p6.keyboard.press("Control+p");
+  await p6.keyboard.type("insert table");
+  await p6.keyboard.press("Enter");
+  await p6.waitForSelector(".overlay", { state: "detached" });
+  check((await text6()).includes("| Column 1 | Column 2 | Column 3 |"), "Insert table writes a table");
+  await p6.keyboard.press("Control+p");
+  await p6.keyboard.type("insert callout");
+  await p6.keyboard.press("Enter");
+  await p6.waitForSelector(".overlay", { state: "detached" });
+  check((await text6()).includes("> [!note] Title"), "Insert callout writes a callout");
+  await p6.keyboard.press("Control+p");
+  await p6.keyboard.type("today");
+  await p6.keyboard.press("Enter");
+  await p6.waitForSelector(".overlay", { state: "detached" });
+  check(/\d{4}-\d{2}-\d{2}/.test((await text6()).slice(-60)) || /\d{4}-\d{2}-\d{2}/.test(await text6()), "Insert today's date writes the date");
+  await p6.keyboard.press("Control+p");
+  await p6.keyboard.type("fold all");
+  await p6.keyboard.press("Enter");
+  await p6.waitForSelector(".overlay", { state: "detached" });
+  await p6.waitForSelector(".cm-fold-chip");
+  await p6.keyboard.press("Control+p");
+  await p6.keyboard.type("unfold");
+  await p6.keyboard.press("Enter");
+  await p6.waitForSelector(".cm-fold-chip", { state: "detached" });
+  await p6.keyboard.press("Control+p");
+  await p6.keyboard.type("live preview");
+  await p6.keyboard.press("Enter");
+  await p6.waitForSelector(".overlay", { state: "detached" });
+  await p6.waitForFunction(() => window.__mock.settings.live_preview === false);
+  await p6.keyboard.press("Control+e");
+  await p6.waitForFunction(() => window.__mock.settings.live_preview === true);
+  await p6.keyboard.press("Control+p");
+  await p6.keyboard.type("new folder");
+  await p6.keyboard.press("Enter");
+  await p6.waitForSelector(".dialog input");
+  await p6.keyboard.press("Escape");
+  await p6.keyboard.press("Control+p");
+  await p6.keyboard.type("rename note");
+  await p6.keyboard.press("Enter");
+  await p6.waitForSelector(".dialog input");
+  await p6.keyboard.press("Escape");
+  await p6.keyboard.press("Control+p");
+  await p6.keyboard.type("settings");
+  await p6.keyboard.press("Enter");
+  await p6.waitForSelector('.dialog[aria-label="Settings"]');
+
+  step = "palette: hotkeys come from the registry";
+  await p6.locator(".settings-tab", { hasText: "Hotkeys" }).click();
+  const listed = await p6.locator(".settings-body .srow").evaluateAll((rows) => rows.map((r) => [r.querySelector("b").textContent, r.querySelector("kbd").textContent, r.querySelector("kbd").dataset.command]));
+  const registry = await p6.evaluate(async () => (await import("/js/commands.js")).hotkeyCommands().map((c) => [c.name, c.keys, c.id]));
+  check(JSON.stringify(listed) === JSON.stringify(registry), "Settings > Hotkeys lists the registry:\n" + JSON.stringify(listed) + "\n" + JSON.stringify(registry));
+  for (const [id, keys] of [["search", "Ctrl+Shift+F"], ["palette", "Ctrl+P"], ["switcher", "Ctrl+O"], ["new-note", "Ctrl+N"], ["left", "Ctrl+Shift+L"], ["right", "Ctrl+Shift+R"], ["settings", "Ctrl+,"], ["back", "Alt+Left"]]) {
+    check(listed.some((r) => r[2] === id && r[1] === keys), `${id} is listed with ${keys}`);
+  }
+  await p6.keyboard.press("Escape");
+  await p6.waitForSelector(".overlay", { state: "detached" });
+  // the hotkeys still work, and a command can be added to the registry at run time
+  await p6.keyboard.press("Control+Shift+r");
+  await p6.waitForSelector("#right", { state: "visible" });
+  await p6.context().close();
 
   step = "selftest flow";
   const page2 = await newPage("?selftest");

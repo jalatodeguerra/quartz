@@ -7,6 +7,7 @@ import {
 } from "../vendor/codemirror.js";
 import { FENCE_LANGUAGES } from "./md-lang.js";
 import { linkSource, linkContext } from "./linkcomplete.js";
+import { tagSource, tagContext } from "./tagcomplete.js";
 
 // ---- context -------------------------------------------------------------------------------------------------
 
@@ -121,13 +122,14 @@ function fenceSource(context) {
 }
 
 const completion = autocompletion({
-  override: [slashSource, fenceSource, linkSource],
+  override: [slashSource, fenceSource, linkSource, tagSource],
   icons: false,
   defaultKeymap: true,
   maxRenderedOptions: 30,
   tooltipClass: (state) => {
     const link = linkContext(state, state.selection.main.head);
     if (link) return link.kind === "heading" ? "cm-menu-heading" : "cm-menu-link";
+    if (tagContext(state, state.selection.main.head)) return "cm-menu-tag";
     const line = state.doc.lineAt(state.selection.main.head);
     return /^[ \t]*\//.test(line.text) ? "cm-menu-slash" : "cm-menu-fence";
   },

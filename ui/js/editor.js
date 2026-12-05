@@ -7,7 +7,7 @@
 // a sibling "<name> (conflict <date time>).md" note and the editor shows the disk text.
 import {
   EditorState, EditorView, Compartment, Transaction, keymap, history, historyKeymap, defaultKeymap, search, searchKeymap,
-  lineNumbers, syntaxHighlighting, ensureSyntaxTree,
+  lineNumbers, syntaxHighlighting, ensureSyntaxTree, StateField, StateEffect, Decoration, foldable, foldedRanges, foldEffect, unfoldEffect,
 } from "../vendor/codemirror.js";
 import { state, on, emit, fileTitle, dirName, baseName, setTree } from "./state.js";
 import { request, onEvent } from "./backend.js";
@@ -19,7 +19,7 @@ import { markdownSupport } from "./md-lang.js";
 import { livePreview, refreshPreview } from "./preview.js";
 import { folding, initialFolds } from "./fold.js";
 import { helpers } from "./helpers.js";
-import { linkClicks, linkMenuItems } from "./links.js";
+import { linkClicks, tagClicks, linkMenuItems } from "./links.js";
 import { findHeading } from "./headings.js";
 import { codeStyle, previewProse, sourceProse } from "./highlight.js";
 
@@ -68,6 +68,8 @@ function makeEntry(path, text, mtime) {
       helpers,
       folding,
       linkClicks,
+      tagClicks,
+      flashField,
       syntaxHighlighting(codeStyle),
       previewSlot.of(previewExt()),
       theme,
@@ -123,10 +125,27 @@ export function jumpTo(pos) {
   view.focus();
 }
 
-let pendingReveal = null; // { path, heading? | line? | pos? }: where to put the cursor once the note is shown
+/** A range lit up for a moment after a search result was opened (the match the result showed). */
+const flashEffect = StateEffect.define();
+const flashField = StateField.define({
+  create: () => Decoration.none,
+  update(value, tr) {
+    value = value.map(tr.changes);
+    for (const e of tr.effects) {
+      if (e.is(flashEffect)) value = e.value ? Decoration.set([Decoration.mark({ class: "cm-flash" }).range(e.value.from, e.value.to)]) : Decoration.none;
+    }
+    return value;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
+
+let flashTimer = null;
+
+let pendingReveal = null; // { path, heading? | line? | pos?, needle? }: where to put the cursor once the note is shown
 
 /**
- * Opens a place in a note: `{ heading }` (the text after # in a link), `{ line }` (1-based) or `{ pos }`.
+ * Opens a place in a note: `{ heading }` (the text after # in a link), `{ line }` (1-based) or `{ pos }`;
+ * with `line`, `needle` is text on that line to select and light up (a search match).
  * Applied at once when the note is shown, else when it has been loaded into the editor.
  */
 export function revealIn(path, target) {
@@ -144,7 +163,21 @@ function applyReveal() {
   else if (r.line) pos = doc.line(Math.min(Math.max(1, r.line), doc.lines)).from;
   else if (typeof r.pos === "number") pos = Math.min(r.pos, doc.length);
   if (pos === null) return;
-  view.dispatch({ selection: { anchor: pos }, effects: EditorView.scrollIntoView(pos, { y: r.heading || r.line ? "start" : "center", yMargin: 24 }) });
+  let hit = null;
+  if (r.line && r.needle) {
+    const line = doc.lineAt(pos);
+    let i = line.text.indexOf(r.needle);
+    if (i < 0) i = line.text.toLowerCase().indexOf(r.needle.toLowerCase());
+    if (i >= 0) hit = { from: line.from + i, to: line.from + i + r.needle.length };
+  }
+  const effects = [EditorView.scrollIntoView(hit ? hit.from : pos, { y: hit ? "center" : r.heading || r.line ? "start" : "center", yMargin: 24 })];
+  if (hit) effects.push(flashEffect.of(hit));
+  view.dispatch({ selection: hit ? { anchor: hit.from, head: hit.to } : { anchor: pos }, effects });
+  if (hit) {
+    clearTimeout(flashTimer);
+    const shownView = view;
+    flashTimer = setTimeout(() => { try { shownView.dispatch({ effects: flashEffect.of(null) }); } catch (err) { /* the state changed */ } }, 2200);
+  }
   if (!isModalOpen()) view.focus();
 }
 
@@ -544,4 +577,54 @@ export function shownPath() {
 
 export function focusEditor() {
   if (view && shown) view.focus();
+}
+
+/**
+ * Inserts a block of text (a table, a callout) where the cursor is: on the cursor's line when that is
+ * empty, else on a new line below it. The selection afterwards runs from `at` to `end` characters into it.
+ */
+export function insertBlock(text, at = text.length, end = at) {
+  if (!shown || !view) return false;
+  const head = view.state.selection.main.head;
+  const line = view.state.doc.lineAt(head);
+  const empty = line.text.trim() === "";
+  const from = empty ? line.from : line.to;
+  const to = empty ? line.to : line.to;
+  const insert = (empty ? "" : "\n") + text;
+  const base = from + (empty ? 0 : 1);
+  view.dispatch({ changes: { from, to, insert }, selection: { anchor: base + at, head: base + end }, scrollIntoView: true, userEvent: "input.complete" });
+  view.focus();
+  return true;
+}
+
+/** Inserts text at the cursor (replacing the selection). */
+export function insertAtCursor(text) {
+  if (!shown || !view) return false;
+  view.dispatch(view.state.replaceSelection(text), { scrollIntoView: true, userEvent: "input.complete" });
+  view.focus();
+  return true;
+}
+
+/** Folds every heading (and the other foldable blocks that start a section) of the shown note. */
+export function foldAll() {
+  if (!shown || !view) return false;
+  const st = view.state;
+  const effects = [];
+  for (let n = 1; n <= st.doc.lines; n++) {
+    const line = st.doc.line(n);
+    if (!/^#{1,6}[ \t]/.test(line.text)) continue;
+    const range = foldable(st, line.from, line.to);
+    if (range) effects.push(foldEffect.of(range));
+  }
+  if (effects.length) view.dispatch({ effects });
+  return true;
+}
+
+/** Unfolds everything in the shown note. */
+export function unfoldAll() {
+  if (!shown || !view) return false;
+  const effects = [];
+  foldedRanges(view.state).between(0, view.state.doc.length, (from, to) => { effects.push(unfoldEffect.of({ from, to })); });
+  if (effects.length) view.dispatch({ effects });
+  return true;
 }

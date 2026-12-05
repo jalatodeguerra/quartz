@@ -1,6 +1,7 @@
 // The request dispatch, with no window. QUARTZ_CONFIG_DIR points every test at a scratch folder.
 import fs
 import json
+import links
 import os
 import path
 import protocol
@@ -573,4 +574,215 @@ test "the watcher keeps the index current, and links.changed is sent once, later
     assert_eq(app.events, [r#"{"event":"links.changed","data":{}}"#])
     protocol.poll_links(app)
     assert_eq(app.events.len(), 1)
+}
+
+// ---- search and tags ---------------------------------------------------------------------------------
+
+fn found_paths(app: protocol.App, id: int, params: str) -> str {
+    let a = field(call(app, request(id, "search.query", params)), "ok")
+    return field(a, "results")
+        .as_list()
+        .expect("list")
+        .map(
+            fn(r) => field(r, "path").as_str().expect("path"),
+        )
+        .join(",")
+}
+
+fn tag_names(v: json.Value) -> str {
+    return v
+        .as_list()
+        .expect("list")
+        .map(
+            fn(t) => field(t, "tag").as_str().expect("tag") +
+                ":" +
+                field(t, "count").to_json().expect("json"),
+        )
+        .join(",")
+}
+
+test "search.query, tags.list and tags.complete answer from the notes read for the link index" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = links_vault(app, dir)
+    put(root, "Tagged.md", "---\ntags: [alpha]\n---\nSee the plan. #project/x #todo")
+    put(root, "Projects/Todo.md", "plan: #todo\n```\n#nottag\n```")
+    protocol.open_vault(app, root).expect("reopen")
+    assert_eq(found_paths(app, 1, r#"{"q":"back to welcome"}"#), "Ideas.md")
+    assert_eq(found_paths(app, 2, r#"{"q":"plan","limit":1}"#), "Projects/Plan.md")
+    assert_eq(found_paths(app, 3, r##"{"q":"tag:#todo"}"##), "Projects/Todo.md,Tagged.md")
+    assert_eq(found_paths(app, 4, r#"{"q":"path:projects -tag:todo"}"#), "Projects/Plan.md")
+    assert_eq(found_paths(app, 5, r#"{"q":"WELCOME","case":true}"#), "")
+    assert_eq(found_paths(app, 6, r#"{"q":"ide","word":true}"#), "")
+    let l = field(call(app, request(7, "tags.list", "{{}}")), "ok")
+    assert_eq(tag_names(l), "alpha:1,project:1,project/x:1,todo:2")
+    let c = field(call(app, request(8, "tags.complete", r##"{"query":"#pro"}"##)), "ok")
+    assert_eq(tag_names(c), "project:1,project/x:1")
+    // the answer has the documented shape
+    let all = field(call(app, request(10, "search.query", r#"{"q":"plan"}"#)), "ok")
+    assert_eq(field(all, "total").as_int(), some(4))
+    let a = field(call(app, request(9, "search.query", r#"{"q":"back to welcome"}"#)), "ok")
+    assert(field(a, "took_ms").as_float().is_some())
+    assert_eq(field(a, "total").as_int(), some(1))
+    let first = field(a, "results").as_list().expect("list")[0]
+    assert(field(first, "score").as_int().is_some())
+    assert(field(first, "name").as_str().is_some())
+    let m = field(first, "matches").as_list().expect("list")[0]
+    assert_eq(field(m, "line").as_int(), some(3))
+    assert_eq(field(m, "ranges").len(), 3)
+    assert_eq(field(first, "more").as_int(), some(0))
+}
+
+test "search follows saves, new notes, renames, moves and trashing" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let _ = links_vault(app, dir)
+    assert_eq(found_paths(app, 1, r#"{"q":"zebra"}"#), "")
+    let n = call(app, request(2, "note.read", r#"{"path":"Daily/Today.md"}"#))
+    let mtime = field(field(n, "ok"), "mtime").as_float().expect("mtime")
+    let w = call(
+        app,
+        request(
+            3,
+            "note.write",
+            params_of(
+                [
+                    ("path", s("Daily/Today.md")),
+                    ("text", s("a zebra #safari")),
+                    ("base_mtime", json.Value.float(mtime)),
+                ],
+            ),
+        ),
+    )
+    assert(w.get("error").is_none())
+    assert_eq(found_paths(app, 4, r#"{"q":"zebra"}"#), "Daily/Today.md")
+    assert_eq(tag_names(field(call(app, request(5, "tags.list", "{{}}")), "ok")), "safari:1")
+    let c = call(
+        app,
+        request(
+            6,
+            "note.create",
+            params_of([("folder", s("")), ("name", s("Fresh")), ("text", s("zebra stripes"))]),
+        ),
+    )
+    assert(c.get("error").is_none())
+    assert_eq(found_paths(app, 7, r#"{"q":"zebra"}"#), "Daily/Today.md,Fresh.md")
+    let r = call(app, request(8, "entry.rename", r#"{"path":"Fresh.md","new_name":"Striped.md"}"#))
+    assert(r.get("error").is_none())
+    assert_eq(found_paths(app, 9, r#"{"q":"zebra file:striped"}"#), "Striped.md")
+    let mv = call(app, request(10, "entry.move", r#"{"path":"Striped.md","to_folder":"Daily"}"#))
+    assert(mv.get("error").is_none())
+    assert_eq(found_paths(app, 11, r#"{"q":"zebra path:daily/striped"}"#), "Daily/Striped.md")
+    // a link rewrite on rename changes the text of the other notes
+    let rn = call(
+        app,
+        request(
+            12,
+            "entry.rename",
+            r#"{"path":"Ideas.md","new_name":"Thoughts.md","update_links":true}"#,
+        ),
+    )
+    assert(rn.get("error").is_none())
+    assert_eq(found_paths(app, 13, r#"{"q":"[[Thoughts#Part"}"#), "Welcome.md")
+    assert_eq(found_paths(app, 14, r#"{"q":"[[Ideas#Part"}"#), "")
+    let t = call(app, request(15, "entry.trash", r#"{"path":"Daily"}"#))
+    assert(t.get("error").is_none())
+    assert_eq(found_paths(app, 16, r#"{"q":"zebra"}"#), "")
+    assert_eq(tag_names(field(call(app, request(17, "tags.list", "{{}}")), "ok")), "")
+    assert(app.search_due > 0.0)
+}
+
+test "the watcher keeps the search index current, and search.changed is sent once, later" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = links_vault(app, dir)
+    assert_eq(found_paths(app, 1, r#"{"q":"quokka"}"#), "")
+    put(root, "Daily/Today.md", "a quokka #wild")
+    put(root, "New.md", "quokka again")
+    protocol.apply_batch(
+        app,
+        r#"[{"path":"Daily/Today.md","structural":false},{"path":"New.md","structural":true}]"#,
+    )
+    assert_eq(found_paths(app, 2, r#"{"q":"quokka"}"#), "Daily/Today.md,New.md")
+    fs.remove(path.join(root, "New.md")).expect("rm")
+    protocol.apply_batch(app, r#"[{"path":"New.md","structural":true}]"#)
+    assert_eq(found_paths(app, 3, r#"{"q":"quokka"}"#), "Daily/Today.md")
+    app.events = []
+    app.links_due = 0.0
+    protocol.poll_links(app)
+    assert_eq(app.events.len(), 0)
+    app.search_due = time.now() - 1.0
+    protocol.poll_links(app)
+    assert_eq(app.events, [r#"{"event":"search.changed","data":{}}"#])
+    protocol.poll_links(app)
+    assert_eq(app.events.len(), 1)
+}
+
+test "search methods need an open vault and a string query" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    for m in ["search.query", "tags.list", "tags.complete"] {
+        assert(call(app, request(1, m, "{{}}")).get("error").is_some(), m)
+    }
+    let _ = links_vault(app, dir)
+    assert(call(app, request(2, "search.query", r#"{"q":5}"#)).get("error").is_some())
+    assert_eq(found_paths(app, 3, r#"{"q":""}"#), "")
+    assert_eq(found_paths(app, 4, "{{}}"), "")
+}
+
+test "five thousand notes: one read feeds the link index and the search index, queries answer fast" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = path.join(dir, "Big")
+    let n = 5000
+    for i in 0..n {
+        let b = StrBuilder()
+        b.push("---\ntags: [topic{i % 50}, area/part{i % 7}]\n---\n# Note {i}\n\n")
+        b.push(
+            "Some text about topic {i % 50} that goes on for a while, with a few words and the usual filler.\n",
+        )
+        b.push("See [[Note {(i + 1) % n}]] and the Café notes. #common #t{i % 100}\n\n")
+        b.push("## Details\n\n- point one with detail {i % 13}\n- `code #notatag`\n\n")
+        b.push(
+            "Another paragraph mentioning needle{i % 400} and more text so that the note is not tiny. ".repeat(
+                3,
+            ),
+        )
+        put(root, "f{i % 20}/Note {i}.md", b.to_str())
+    }
+    let t0 = time.now()
+    protocol.open_vault(app, root).expect("open")
+    let mut turns = 0
+    while links.remaining(app.index) > 0 {
+        protocol.index_step(app)
+        turns += 1
+    }
+    let t1 = time.now()
+    print(
+        "reading and indexing {n} notes (links, text, tags) in {turns} pump turns: {t1 - t0:.2} s",
+    )
+    assert_eq(app.store.docs.len(), n)
+    let queries = [
+        r#"{"q":"needle42"}"#,
+        r#"{"q":"usual filler"}"#,
+        r#"{"q":"\"café notes\" -needle1"}"#,
+        r#"{"q":"the"}"#,
+        r#"{"q":"tag:#topic7 path:f3"}"#,
+    ]
+    let mut worst = 0.0
+    for i in 0..queries.len() {
+        let q0 = time.now()
+        let text = protocol.handle(app, request(i, "search.query", queries[i]))
+        let ms = (time.now() - q0) * 1000.0
+        if ms > worst {
+            worst = ms
+        }
+        let a = json.parse(text).expect("json")
+        assert(a.get("error").is_none(), text)
+        print("  search.query {queries[i]}: {ms:.1} ms ({text.len()} bytes)")
+    }
+    assert(worst < 1500.0)
+    let tl0 = time.now()
+    let t = call(app, request(9, "tags.list", "{{}}"))
+    print("  tags.list: {(time.now() - tl0) * 1000.0:.1} ms ({field(t, "ok").len()} tags)")
 }

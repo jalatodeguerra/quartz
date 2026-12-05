@@ -1,0 +1,710 @@
+// Full-text search and the tag index, kept in memory next to the link index (links.colibri). The
+// text of every note is held twice: as written (for the lines shown and for "match case") and
+// folded (lower case, accents removed: `é` -> `e`), which is what queries are normally matched
+// against. Nothing here touches the disk or a clock but `run`'s timing, so the tests drive it with
+// plain text. The protocol (protocol.colibri) feeds it from the same reads as the link index.
+//
+// Query syntax:
+//   word another           every word must be in the note (its text or its name)
+//   "exact phrase"         the phrase, as is
+//   -word  -"a phrase"     the note must not contain it
+//   path:Projects          the path of the note contains it ("path:\"My Folder\"" for spaces)
+//   file:name              the file name contains it
+//   tag:#project           the note has the tag (or a tag below it: `#project/sub`)
+//   -path:x -file:x -tag:#x   the same, negated
+//
+// Notes are ranked by their name first (every word that is in the name is worth 1000) and then by how
+// often the words occur. The lines shown are the lines with a word on them (at most MAX_LINES per
+// note, the rest are counted in `more`); `ranges` are character offsets (Unicode scalar values) into
+// the `text` of the line.
+import json
+import regex
+import tags
+import time
+
+/// Notes longer than this are searched by name only.
+const MAX_TEXT = 4000000
+
+/// Lines shown per note.
+pub const MAX_LINES = 5
+
+/// Notes in an answer, at most.
+pub const MAX_RESULTS = 200
+
+/// A longer line is cut around the first match.
+const MAX_LINE = 220
+
+/// How many tags `complete` offers.
+const MAX_TAGS = 30
+
+/// Accented letters and what they fold to (lower case only: text is lower-cased first).
+const FOLD = [
+    ("à", "a"),
+    ("á", "a"),
+    ("â", "a"),
+    ("ã", "a"),
+    ("ä", "a"),
+    ("å", "a"),
+    ("ā", "a"),
+    ("ă", "a"),
+    ("ą", "a"),
+    ("ç", "c"),
+    ("ć", "c"),
+    ("č", "c"),
+    ("ď", "d"),
+    ("đ", "d"),
+    ("è", "e"),
+    ("é", "e"),
+    ("ê", "e"),
+    ("ë", "e"),
+    ("ē", "e"),
+    ("ė", "e"),
+    ("ę", "e"),
+    ("ě", "e"),
+    ("ì", "i"),
+    ("í", "i"),
+    ("î", "i"),
+    ("ï", "i"),
+    ("ī", "i"),
+    ("į", "i"),
+    ("ı", "i"),
+    ("ł", "l"),
+    ("ñ", "n"),
+    ("ń", "n"),
+    ("ň", "n"),
+    ("ò", "o"),
+    ("ó", "o"),
+    ("ô", "o"),
+    ("õ", "o"),
+    ("ö", "o"),
+    ("ø", "o"),
+    ("ō", "o"),
+    ("ő", "o"),
+    ("ř", "r"),
+    ("ś", "s"),
+    ("š", "s"),
+    ("ş", "s"),
+    ("ß", "ss"),
+    ("ť", "t"),
+    ("ù", "u"),
+    ("ú", "u"),
+    ("û", "u"),
+    ("ü", "u"),
+    ("ū", "u"),
+    ("ů", "u"),
+    ("ű", "u"),
+    ("ý", "y"),
+    ("ÿ", "y"),
+    ("ž", "z"),
+    ("ź", "z"),
+    ("ż", "z"),
+    ("æ", "ae"),
+    ("œ", "oe"),
+]
+
+/// One note.
+pub class Doc {
+    path: str
+    /// The file name without `.md`, folded.
+    name: str
+    lname: str
+    /// The path without `.md`, folded.
+    lpath: str
+    text: str
+    folded: str
+    /// The tags as written, and every tag they stand for (`a/b` is `a/b` and `a`), lower case.
+    tags: List[str]
+    keys: List[str]
+}
+
+pub class Store {
+    docs: Map[str, Doc]
+    /// lower case tag -> how many notes have it (a nested tag counts for its parents)
+    counts: Map[str, int]
+    /// lower case tag -> how it was first written
+    names: Map[str, str]
+    nonascii: regex.Regex
+    /// Counts every change.
+    revision: int
+}
+
+pub fn new_store() -> Store {
+    return Store {
+        docs: Map[str, Doc](),
+        counts: Map[str, int](),
+        names: Map[str, str](),
+        nonascii: regex.compile("[^\\x00-\\x7f]").expect("a valid pattern"),
+        revision: 0,
+    }
+}
+
+// ---- reading a note ----------------------------------------------------------------------------------
+
+fn is_md(p: str) -> bool => p.to_lower().ends_with(".md")
+
+fn file_of(p: str) -> str {
+    return match p.rfind("/") {
+        some(i) => p[i + 1..p.len()]
+        none    => p
+    }
+}
+
+fn no_md(p: str) -> str {
+    if is_md(p) {
+        return p[0..p.len() - 3]
+    }
+    return p
+}
+
+/// Lower case, accents removed.
+pub fn fold(st: Store, s: str) -> str {
+    let mut t = s.to_lower()
+    if st.nonascii.is_match(t) {
+        for (from, to) in FOLD {
+            t = t.replace(from, to)
+        }
+    }
+    return t
+}
+
+fn count_tags(st: Store, d: Doc, delta: int) {
+    for i in 0..d.keys.len() {
+        let k = d.keys[i]
+        let n = (st.counts.get(k) or 0) + delta
+        if n <= 0 {
+            let _ = st.counts.remove(k)
+            let _ = st.names.remove(k)
+        } else {
+            st.counts[k] = n
+        }
+    }
+}
+
+fn make_doc(st: Store, p: str, text: str) -> Doc {
+    let body = if text.len() > MAX_TEXT { "" } else { text }
+    let name = no_md(file_of(p))
+    let written = tags.parse(body)
+    let keys: List[str] = []
+    let shown: List[str] = []
+    for t in written {
+        for prefix in tags.expand(t) {
+            let k = prefix.to_lower()
+            if !keys.contains(k) {
+                keys.push(k)
+                shown.push(prefix)
+            }
+        }
+    }
+    let d = Doc {
+        path: p,
+        name: name,
+        lname: fold(st, name),
+        lpath: fold(st, no_md(p)),
+        text: body,
+        folded: fold(st, body),
+        tags: written,
+        keys: keys,
+    }
+    for i in 0..keys.len() {
+        if !st.names.contains_key(keys[i]) {
+            st.names[keys[i]] = shown[i]
+        }
+    }
+    return d
+}
+
+// ---- changing the store ------------------------------------------------------------------------------
+
+/// Adds a note or replaces what the store knows of it. Only `.md` paths are notes.
+pub fn put(st: Store, p: str, text: str) {
+    if !is_md(p) {
+        return
+    }
+    if let some(old) = st.docs.get(p) {
+        count_tags(st, old, -1)
+    }
+    let d = make_doc(st, p, text)
+    st.docs[p] = d
+    count_tags(st, d, 1)
+    st.revision += 1
+}
+
+pub fn remove(st: Store, p: str) {
+    if let some(old) = st.docs.remove(p) {
+        count_tags(st, old, -1)
+        st.revision += 1
+    }
+}
+
+/// Forgets a note, or every note below a folder.
+pub fn remove_under(st: Store, p: str) {
+    let gone: List[str] = []
+    for (q, _) in st.docs {
+        if q == p || q.starts_with(p + "/") {
+            gone.push(q)
+        }
+    }
+    for q in gone {
+        remove(st, q)
+    }
+}
+
+/// Forgets the notes that `keep` does not know (the folder changed behind our back).
+pub fn retain(st: Store, keep: fn(str) -> bool) -> bool {
+    let gone: List[str] = []
+    for (q, _) in st.docs {
+        if !keep(q) {
+            gone.push(q)
+        }
+    }
+    for q in gone {
+        remove(st, q)
+    }
+    return !gone.is_empty()
+}
+
+pub fn has(st: Store, p: str) -> bool => st.docs.contains_key(p)
+
+/// Notes moved: `moves` are (old path, new path). Their text stays.
+pub fn move_docs(st: Store, moves: List[(str, str)]) {
+    let moved: List[Doc] = []
+    for (from, to) in moves {
+        let d = st.docs.remove(from) or {
+            continue
+        }
+        d.path = to
+        d.name = no_md(file_of(to))
+        d.lname = fold(st, d.name)
+        d.lpath = fold(st, no_md(to))
+        moved.push(d)
+    }
+    for d in moved {
+        st.docs[d.path] = d
+    }
+    if !moved.is_empty() {
+        st.revision += 1
+    }
+}
+
+// ---- the query ---------------------------------------------------------------------------------------
+
+/// One part of a query: `kind` is "word" (a word or a phrase), "path", "file" or "tag".
+pub struct Term {
+    kind: str
+    text: str
+    neg: bool
+}
+
+fn is_quote(c: char) -> bool => c == '"'
+
+/// Reads a query. Words are split at white space; a quote opens a phrase up to the next quote (or the
+/// end); `-` in front of a word, a phrase or a filter negates it; `path:`, `file:` and `tag:` make filters.
+pub fn parse_query(q: str) -> List[Term] {
+    let out: List[Term] = []
+    let cs = q.chars().to_list()
+    let n = cs.len()
+    let mut i = 0
+    while i < n {
+        if cs[i].is_whitespace() {
+            i += 1
+            continue
+        }
+        let mut neg = false
+        if cs[i] == '-' && i + 1 < n && !cs[i + 1].is_whitespace() {
+            neg = true
+            i += 1
+        }
+        let starts_quoted = is_quote(cs[i])
+        let b = StrBuilder()
+        let mut inside = false
+        while i < n {
+            let c = cs[i]
+            if is_quote(c) {
+                inside = !inside
+            } else if c.is_whitespace() && !inside {
+                break
+            } else {
+                b.push_char(c)
+            }
+            i += 1
+        }
+        let token = b.to_str()
+        if token == "" {
+            continue
+        }
+        let mut kind = "word"
+        let mut text = token
+        if !starts_quoted {
+            if let some((key, value)) = token.split_once(":") {
+                let k = key.to_lower()
+                if (k == "path" || k == "file" || k == "tag") && value != "" {
+                    kind = k
+                    text = value
+                    if k == "tag" && text.starts_with("#") {
+                        text = text[1..text.len()]
+                    }
+                }
+            }
+        }
+        if text != "" {
+            out.push(Term { kind: kind, text: text, neg: neg })
+        }
+    }
+    return out
+}
+
+/// What a word or phrase is matched with: its text, and (for "whole word") a pattern.
+class Pat {
+    text: str
+    re: regex.Regex?
+    neg: bool
+}
+
+fn escape(t: str) -> str {
+    let b = StrBuilder()
+    for c in t.chars() {
+        if "\\.+*?()|[]{{}}^$#&-~".contains(c.to_upper()) {
+            b.push("\\")
+        }
+        b.push_char(c)
+    }
+    return b.to_str()
+}
+
+fn is_word_char(c: char) -> bool => c.is_alphanumeric() || c == '_'
+
+/// The regular expression of a word: the text itself, with a word boundary at each end that is a letter.
+fn pattern_of(t: str, word: bool) -> str {
+    let esc = escape(t)
+    if !word {
+        return esc
+    }
+    let cs = t.chars().to_list()
+    let lead = if is_word_char(cs[0]) { "\\b" } else { "" }
+    let tail = if is_word_char(cs[cs.len() - 1]) { "\\b" } else { "" }
+    return lead + esc + tail
+}
+
+fn make_pat(text: str, word: bool, neg: bool) -> Pat {
+    if !word {
+        return Pat { text: text, re: none, neg: neg }
+    }
+    let re = regex.compile(pattern_of(text, true)) or {
+        return Pat { text: text, re: none, neg: neg }
+    }
+    return Pat { text: text, re: some(re), neg: neg }
+}
+
+fn pat_has(p: Pat, s: str) -> bool {
+    if let some(re) = p.re {
+        return re.is_match(s)
+    }
+    return s.contains(p.text)
+}
+
+/// How often the pattern occurs in `s` (only called when it does).
+fn pat_count(p: Pat, s: str) -> int {
+    if let some(re) = p.re {
+        return re.find_all(s).len()
+    }
+    return (s.len() - s.replace(p.text, "").len()) / p.text.len()
+}
+
+/// A note that matched, before its lines are looked up.
+class Hit {
+    doc: Doc
+    score: int
+    count: int
+    lines: List[json.Value]
+    total_lines: int
+}
+
+fn obj(entries: List[(str, json.Value)]) -> json.Value {
+    let m = Map[str, json.Value]()
+    for (k, v) in entries {
+        m[k] = v
+    }
+    return json.Value.map(m)
+}
+
+fn char_at(cs: List[char], from: int, to: int) -> str {
+    let b = StrBuilder()
+    for i in from..to {
+        b.push_char(cs[i])
+    }
+    return b.to_str()
+}
+
+/// One matching line as the page shows it: the text (without its indentation, cut around the first
+/// match when long) and the character ranges of the matches in it.
+fn line_value(orig: str, spans: List[regex.Match], hay: str, number: int) -> json.Value {
+    let line = orig.trim_end()
+    let lead_bytes = line.len() - line.trim_start().len()
+    let lead = line[0..lead_bytes].chars().count()
+    let shown = line[lead_bytes..line.len()]
+    let cs = shown.chars().to_list()
+    let ranges: List[(int, int)] = []
+    for m in spans {
+        let a = hay[0..m.start].chars().count() - lead
+        let b = a + hay[m.start..m.end].chars().count()
+        if b > 0 && a >= 0 {
+            ranges.push((a, b))
+        }
+    }
+    let mut text = shown
+    if cs.len() > MAX_LINE && !ranges.is_empty() {
+        let first = ranges[0].0
+        let from = (first - 60).max(0)
+        let to = (from + MAX_LINE - 20).min(cs.len())
+        let cut = (if from > 0 { "…" } else { "" }) +
+            char_at(cs, from, to) +
+            (if to < cs.len() { "…" } else { "" })
+        let shift = from - (if from > 0 { 1 } else { 0 })
+        let kept: List[(int, int)] = []
+        for (a, b) in ranges {
+            if a >= from && b <= to {
+                kept.push((a - shift, b - shift))
+            }
+        }
+        text = cut
+        ranges.clear()
+        for r in kept {
+            ranges.push(r)
+        }
+    } else if cs.len() > MAX_LINE {
+        text = char_at(cs, 0, MAX_LINE - 20) + "…"
+    }
+    return obj(
+        [
+            ("line", json.Value.int(number)),
+            ("text", json.Value.str(text)),
+            (
+                "ranges",
+                json.Value.list(
+                    ranges.map(
+                        fn(r) => json.Value.list([json.Value.int(r.0), json.Value.int(r.1)]),
+                    ),
+                ),
+            ),
+        ],
+    )
+}
+
+/// Looks at the lines of a note: fills `lines` (at most MAX_LINES) and counts the matching ones.
+/// `all` is the pattern of every word at once. In "whole word" mode `count` is set too.
+fn scan(st: Store, h: Hit, all: regex.Regex, case: bool, word: bool) {
+    let orig = h.doc.text.split("\n")
+    let hay = if case { orig } else { h.doc.folded.split("\n") }
+    let aligned = hay.len() == orig.len()
+    let mut total = 0
+    let mut occurrences = 0
+    for i in 0..orig.len() {
+        let seen = if aligned { hay[i] } else { fold(st, orig[i]) }
+        if !all.is_match(seen) {
+            continue
+        }
+        total += 1
+        if total <= MAX_LINES || word {
+            let spans = all.find_all(seen)
+            occurrences += spans.len()
+            if total <= MAX_LINES {
+                h.lines.push(line_value(orig[i], spans, seen, i + 1))
+            }
+        }
+    }
+    h.total_lines = total
+    if word {
+        h.count = occurrences
+    }
+}
+
+fn sort_key(h: Hit) -> (int, str) => (0 - h.score, h.doc.lpath)
+
+/// `search.query`: the notes that match `q`, best first, at most `limit` (and MAX_RESULTS).
+pub fn run(st: Store, q: str, case: bool, word: bool, limit: int) -> json.Value {
+    let start = time.now()
+    let cap = if limit <= 0 || limit > MAX_RESULTS { MAX_RESULTS } else { limit }
+    let words: List[Pat] = []
+    let filters: List[Term] = []
+    for t in parse_query(q) {
+        if t.kind == "word" {
+            let text = if case { t.text } else { fold(st, t.text) }
+            words.push(make_pat(text, word, t.neg))
+        } else {
+            // Paths, names and tags are always matched without regard to case and accents.
+            let v = if t.kind == "tag" { t.text.to_lower() } else { fold(st, t.text) }
+            filters.push(Term { kind: t.kind, text: v, neg: t.neg })
+        }
+    }
+    let positive = words.filter(fn(w) => !w.neg)
+    let hits: List[Hit] = []
+    if !positive.is_empty() || !filters.filter(fn(f) => !f.neg).is_empty() {
+        for (_, d) in st.docs {
+            let mut keep = true
+            for f in filters {
+                let found = if f.kind == "path" {
+                    d.lpath.contains(f.text)
+                } else if f.kind == "file" {
+                    d.lname.contains(f.text)
+                } else {
+                    d.keys.contains(f.text)
+                }
+                if found == f.neg {
+                    keep = false
+                    break
+                }
+            }
+            if !keep {
+                continue
+            }
+            let hay = if case { d.text } else { d.folded }
+            let nm = if case { d.name } else { d.lname }
+            let mut score = 0
+            let mut count = 0
+            for w in words {
+                let in_name = pat_has(w, nm)
+                let in_body = pat_has(w, hay)
+                if w.neg {
+                    if in_name || in_body {
+                        keep = false
+                        break
+                    }
+                    continue
+                }
+                if !in_name && !in_body {
+                    keep = false
+                    break
+                }
+                if in_name {
+                    score += 1000
+                }
+                if in_body {
+                    count += pat_count(w, hay)
+                }
+            }
+            if !keep {
+                continue
+            }
+            hits.push(
+                Hit {
+                    doc: d,
+                    score: score + count.min(999),
+                    count: count,
+                    lines: [],
+                    total_lines: 0,
+                },
+            )
+        }
+    }
+    hits.sort_by_key(sort_key)
+    let total = hits.len()
+    let shown = hits[0..hits.len().min(cap)]
+    if !positive.is_empty() {
+        let parts = positive.map(fn(w) => pattern_of(w.text, word))
+        parts.sort_by_key(fn(s) => 0 - s.len())
+        let all = regex.compile(parts.join("|")) or {
+            return answer(shown, total, start)
+        }
+        for h in shown {
+            scan(st, h, all, case, word)
+        }
+    }
+    return answer(shown, total, start)
+}
+
+fn answer(shown: List[Hit], total: int, start: float) -> json.Value {
+    let results = shown.map(
+        fn(h) => obj(
+            [
+                ("path", json.Value.str(h.doc.path)),
+                ("name", json.Value.str(h.doc.name)),
+                ("score", json.Value.int(h.score)),
+                ("matches", json.Value.list(h.lines)),
+                ("more", json.Value.int((h.total_lines - h.lines.len()).max(0))),
+            ],
+        ),
+    )
+    let ms = ((time.now() - start) * 10000.0).round() / 10.0
+    return obj(
+        [
+            ("results", json.Value.list(results)),
+            ("total", json.Value.int(total)),
+            ("took_ms", json.Value.float(ms)),
+        ],
+    )
+}
+
+// ---- tags --------------------------------------------------------------------------------------------
+
+pub struct TagCount {
+    key: str
+    tag: str
+    count: int
+}
+
+fn tag_counts(st: Store) -> List[TagCount] {
+    let out: List[TagCount] = []
+    for (k, n) in st.counts {
+        out.push(TagCount { key: k, tag: st.names.get(k) or k, count: n })
+    }
+    return out
+}
+
+fn tags_value(list: List[TagCount]) -> json.Value {
+    return json.Value.list(
+        list.map(
+            fn(t) => obj([("tag", json.Value.str(t.tag)), ("count", json.Value.int(t.count))]),
+        ),
+    )
+}
+
+/// `tags.list`: every tag with the number of notes that have it (or a tag below it), by name.
+pub fn tag_list(st: Store) -> json.Value {
+    let all = tag_counts(st)
+    all.sort_by_key(fn(t) => t.key)
+    return tags_value(all)
+}
+
+/// A rank for a tag against the lower case query: 0 the tag itself, 1 starts with it, 2 a part after
+/// a `/` starts with it, 3 contains it, 4 has its letters in order, -1 none.
+fn tag_rank(key: str, q: str) -> int {
+    if key == q {
+        return 0
+    }
+    if key.starts_with(q) {
+        return 1
+    }
+    if key.contains("/" + q) {
+        return 2
+    }
+    if key.contains(q) {
+        return 3
+    }
+    let mut from = 0
+    for c in q.chars() {
+        let rest = key[from..key.len()]
+        let i = rest.find(c.to_lower()) or {
+            return -1
+        }
+        from += i + c.to_lower().len()
+    }
+    return 4
+}
+
+/// `tags.complete`: the tags that fit what was typed after `#`, best first (at most MAX_TAGS).
+pub fn tag_complete(st: Store, query: str) -> json.Value {
+    let mut q = query.trim().to_lower()
+    if q.starts_with("#") {
+        q = q[1..q.len()]
+    }
+    let ranked: List[(int, TagCount)] = []
+    for t in tag_counts(st) {
+        let r = if q == "" { 1 } else { tag_rank(t.key, q) }
+        if r >= 0 {
+            ranked.push((r, t))
+        }
+    }
+    ranked.sort_by_key(fn(x) => (x.0, 0 - x.1.count, x.1.key))
+    let top = ranked[0..ranked.len().min(MAX_TAGS)]
+    return tags_value(top.map(fn(x) => x.1))
+}

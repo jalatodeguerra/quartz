@@ -1,0 +1,410 @@
+// Search: reading a query, matching, ranking, the lines and ranges shown, tags, incremental changes.
+import json
+import search
+import time
+
+fn field(v: json.Value, key: str) -> json.Value => v.get(key) or json.Value.null()
+
+fn store_of(notes: List[(str, str)]) -> search.Store {
+    let st = search.new_store()
+    for (p, text) in notes {
+        search.put(st, p, text)
+    }
+    return st
+}
+
+/// The paths of the results of a query, in order, joined with ",".
+fn paths(st: search.Store, q: str) -> str {
+    return answer_paths(search.run(st, q, false, false, 0))
+}
+
+fn answer_paths(a: json.Value) -> str {
+    let list = field(a, "results").as_list().expect("a list")
+    return list.map(fn(r) => field(r, "path").as_str().expect("path")).join(",")
+}
+
+fn terms(q: str) -> str {
+    return search
+        .parse_query(q)
+        .map(fn(t) => (if t.neg { "-" } else { "" }) + t.kind + "=" + t.text)
+        .join(" | ")
+}
+
+fn sample() -> search.Store {
+    return store_of(
+        [
+            (
+                "Welcome.md",
+                "Welcome to Quartz\nA fast notes app.\nQuartz keeps notes as plain files.",
+            ),
+            (
+                "Projects/Plan.md",
+                "# Plan\nWrite the plan for the Quartz release.\n#project/alpha #todo",
+            ),
+            (
+                "Projects/Ideas.md",
+                "Ideas for later\nNothing about the release here, only café plans.",
+            ),
+            (
+                "Daily/2025-01-01.md",
+                "---\ntags: [daily, journal]\n---\nWent for a walk. Quartz was fine.",
+            ),
+            ("Notes/Cafe.md", "A cafe on the corner.\nCAFÉ is how it is spelled in French."),
+        ],
+    )
+}
+
+// ---- the query ---------------------------------------------------------------------------------------
+
+test "a query is read into words, phrases, exclusions and filters" {
+    assert_eq(terms("one two"), "word=one | word=two")
+    assert_eq(terms("  spaced   out  "), "word=spaced | word=out")
+    assert_eq(terms("\"exact phrase\" more"), "word=exact phrase | word=more")
+    assert_eq(terms("-no -\"not this\" yes"), "-word=no | -word=not this | word=yes")
+    assert_eq(
+        terms("path:Projects file:Plan tag:#project"),
+        "path=Projects | file=Plan | tag=project",
+    )
+    assert_eq(terms("path:\"My Folder\" x"), "path=My Folder | word=x")
+    assert_eq(terms("-tag:#old -path:Archive"), "-tag=old | -path=Archive")
+    assert_eq(terms("tag:project"), "tag=project")
+}
+
+test "odd queries do not fail" {
+    assert_eq(terms(""), "")
+    assert_eq(terms("-"), "word=-")
+    assert_eq(terms("- x"), "word=- | word=x")
+    assert_eq(terms("a-b"), "word=a-b")
+    assert_eq(terms("\"open phrase"), "word=open phrase")
+    assert_eq(terms("\"\""), "")
+    assert_eq(terms("path: x"), "word=path: | word=x")
+    assert_eq(terms("\"path:x\""), "word=path:x")
+    assert_eq(terms("http://x.org"), "word=http://x.org")
+}
+
+// ---- matching ----------------------------------------------------------------------------------------
+
+test "every word must be in the note, whatever the case" {
+    let st = sample()
+    assert_eq(paths(st, "release"), "Projects/Ideas.md,Projects/Plan.md")
+    assert_eq(paths(st, "QUARTZ release"), "Projects/Plan.md")
+    assert_eq(paths(st, "walk quartz"), "Daily/2025-01-01.md")
+    assert_eq(paths(st, "nothing like this"), "")
+    assert_eq(paths(st, ""), "")
+    assert_eq(paths(st, "   "), "")
+}
+
+test "accents do not matter, unless the case is matched" {
+    let st = sample()
+    assert_eq(paths(st, "cafe"), "Notes/Cafe.md,Projects/Ideas.md")
+    assert_eq(paths(st, "café"), "Notes/Cafe.md,Projects/Ideas.md")
+    assert_eq(paths(st, "CAFÉ"), "Notes/Cafe.md,Projects/Ideas.md")
+    assert_eq(answer_paths(search.run(st, "CAFÉ", true, false, 0)), "Notes/Cafe.md")
+    assert_eq(answer_paths(search.run(st, "café", true, false, 0)), "Projects/Ideas.md")
+}
+
+test "a phrase is matched as it is" {
+    let st = sample()
+    assert_eq(paths(st, "\"the quartz release\""), "Projects/Plan.md")
+    assert_eq(paths(st, "\"quartz the\""), "")
+    assert_eq(paths(st, "\"A FAST notes\""), "Welcome.md")
+}
+
+test "excluded words remove notes" {
+    let st = sample()
+    assert_eq(paths(st, "quartz -release"), "Welcome.md,Daily/2025-01-01.md")
+    assert_eq(paths(st, "quartz -\"plain files\""), "Daily/2025-01-01.md,Projects/Plan.md")
+    assert_eq(paths(st, "-quartz"), "")
+}
+
+test "path, file and tag filters" {
+    let st = sample()
+    assert_eq(paths(st, "path:projects"), "Projects/Ideas.md,Projects/Plan.md")
+    assert_eq(paths(st, "path:projects release"), "Projects/Ideas.md,Projects/Plan.md")
+    assert_eq(paths(st, "file:plan"), "Projects/Plan.md")
+    assert_eq(paths(st, "file:plan plan"), "Projects/Plan.md")
+    assert_eq(paths(st, "quartz -path:projects"), "Welcome.md,Daily/2025-01-01.md")
+    assert_eq(paths(st, "tag:#project"), "Projects/Plan.md")
+    assert_eq(paths(st, "tag:project/alpha"), "Projects/Plan.md")
+    assert_eq(paths(st, "tag:#project/beta"), "")
+    assert_eq(paths(st, "tag:#journal quartz"), "Daily/2025-01-01.md")
+    assert_eq(paths(st, "quartz -tag:#todo -tag:daily"), "Welcome.md")
+    assert_eq(paths(st, "path:cafe"), "Notes/Cafe.md")
+}
+
+test "whole word matching" {
+    let st = store_of(
+        [
+            ("A.md", "the cat sat"),
+            ("B.md", "concatenate"),
+            ("C.md", "cat's pyjamas"),
+            ("D.md", "c++ rocks"),
+        ],
+    )
+    assert_eq(paths(st, "cat"), "A.md,B.md,C.md")
+    assert_eq(answer_paths(search.run(st, "cat", false, true, 0)), "A.md,C.md")
+    assert_eq(answer_paths(search.run(st, "c++", false, true, 0)), "D.md")
+    assert_eq(answer_paths(search.run(st, "cat -pyjamas", false, true, 0)), "A.md")
+}
+
+// ---- ranking and what is shown -----------------------------------------------------------------------
+
+test "a match in the name beats a match in the text, then count decides" {
+    let st = store_of(
+        [
+            ("Few.md", "alpha once"),
+            ("Many.md", "alpha alpha alpha alpha"),
+            ("alpha.md", "something else, alpha"),
+            ("Other.md", "no match here"),
+            ("Alpha beta.md", "alpha beta alpha beta"),
+        ],
+    )
+    assert_eq(paths(st, "alpha"), "Alpha beta.md,alpha.md,Many.md,Few.md")
+    assert_eq(paths(st, "alpha beta"), "Alpha beta.md")
+}
+
+test "a note that only matches by name has no lines" {
+    let st = store_of([("Gardening.md", "Nothing about it inside")])
+    let a = search.run(st, "gardening", false, false, 0)
+    assert_eq(field(a, "total").as_int(), some(1))
+    let r = field(a, "results").as_list().expect("list")[0]
+    assert_eq(field(r, "matches").as_list().expect("list").len(), 0)
+}
+
+test "lines carry their number, text and character ranges" {
+    let st = store_of([("A.md", "first\n  Café au lait and a café\nthird line\nlast LAIT")])
+    let a = search.run(st, "cafe lait", false, false, 0)
+    let r = field(a, "results").as_list().expect("list")[0]
+    let m = field(r, "matches").as_list().expect("list")
+    assert_eq(m.len(), 2)
+    assert_eq(field(m[0], "line").as_int(), some(2))
+    assert_eq(field(m[0], "text").as_str(), some("Café au lait and a café"))
+    assert_eq(field(m[0], "ranges").to_json().expect("json"), "[[0,4],[8,12],[19,23]]")
+    assert_eq(field(m[1], "line").as_int(), some(4))
+    assert_eq(field(m[1], "text").as_str(), some("last LAIT"))
+    assert_eq(field(m[1], "ranges").to_json().expect("json"), "[[5,9]]")
+}
+
+test "ranges count characters, not bytes" {
+    let st = store_of([("A.md", "ñandú 日本語 target here")])
+    let a = search.run(st, "target", false, false, 0)
+    let r = field(a, "results").as_list().expect("list")[0]
+    let m = field(r, "matches").as_list().expect("list")[0]
+    assert_eq(field(m, "ranges").to_json().expect("json"), "[[10,16]]")
+}
+
+test "five lines are shown, the rest are counted" {
+    let b = StrBuilder()
+    for i in 0..9 {
+        b.push("line {i} has the word\n")
+    }
+    let st = store_of([("A.md", b.to_str())])
+    let a = search.run(st, "word", false, false, 0)
+    let r = field(a, "results").as_list().expect("list")[0]
+    assert_eq(field(r, "matches").as_list().expect("list").len(), 5)
+    assert_eq(field(r, "more").as_int(), some(4))
+    assert_eq(field(field(r, "matches").as_list().expect("list")[4], "line").as_int(), some(5))
+}
+
+test "a long line is cut around the first match" {
+    let long = "x ".repeat(300) + "needle" + " y".repeat(300)
+    let st = store_of([("A.md", long)])
+    let a = search.run(st, "needle", false, false, 0)
+    let r = field(a, "results").as_list().expect("list")[0]
+    let m = field(r, "matches").as_list().expect("list")[0]
+    let text = field(m, "text").as_str().expect("text")
+    assert(text.chars().count() <= 230)
+    assert(text.starts_with("…") && text.ends_with("…"))
+    let range = field(m, "ranges").as_list().expect("ranges")[0].as_list().expect("pair")
+    let from = range[0].as_int().expect("int")
+    let to = range[1].as_int().expect("int")
+    let cs = text.chars().to_list()
+    let b = StrBuilder()
+    for i in from..to {
+        b.push_char(cs[i])
+    }
+    assert_eq(b.to_str(), "needle")
+}
+
+test "the limit and the total" {
+    let notes: List[(str, str)] = []
+    for i in 0..30 {
+        notes.push(("N{i}.md", "common word"))
+    }
+    let st = store_of(notes)
+    let a = search.run(st, "common", false, false, 10)
+    assert_eq(field(a, "results").as_list().expect("list").len(), 10)
+    assert_eq(field(a, "total").as_int(), some(30))
+    let b = search.run(st, "common", false, false, 0)
+    assert_eq(field(b, "results").as_list().expect("list").len(), 30)
+    assert(field(b, "took_ms").as_float().is_some())
+}
+
+test "regular expression characters in a query are plain text" {
+    let st = store_of([("A.md", "a (b) [c] a.b a+b $x ^y \\ z"), ("B.md", "ab")])
+    assert_eq(paths(st, "\"(b)\""), "A.md")
+    assert_eq(paths(st, "a.b"), "A.md")
+    assert_eq(paths(st, "\"a+b\""), "A.md")
+    assert_eq(paths(st, "[c]"), "A.md")
+    assert_eq(paths(st, "$x"), "A.md")
+    assert_eq(paths(st, "\"^y \\\""), "A.md")
+}
+
+// ---- keeping up --------------------------------------------------------------------------------------
+
+test "changed, moved and removed notes are followed" {
+    let st = sample()
+    assert_eq(paths(st, "walk"), "Daily/2025-01-01.md")
+    search.put(st, "Daily/2025-01-01.md", "Now a run, not the w-word.")
+    assert_eq(paths(st, "walk"), "")
+    assert_eq(paths(st, "run"), "Daily/2025-01-01.md")
+    assert_eq(paths(st, "tag:daily"), "")
+    search.move_docs(st, [("Welcome.md", "Start/Hello.md")])
+    assert_eq(paths(st, "fast"), "Start/Hello.md")
+    assert_eq(paths(st, "file:hello"), "Start/Hello.md")
+    assert(!search.has(st, "Welcome.md"))
+    search.remove_under(st, "Projects")
+    assert_eq(paths(st, "release"), "")
+    assert_eq(paths(st, "tag:project"), "")
+    search.remove(st, "Notes/Cafe.md")
+    assert_eq(paths(st, "cafe"), "")
+    search.put(st, "pic.png", "alpha")
+    assert_eq(paths(st, "alpha"), "")
+    let kept = search.retain(st, fn(p: str) => p == "Start/Hello.md")
+    assert(kept)
+    assert_eq(paths(st, "run"), "")
+    assert_eq(paths(st, "fast"), "Start/Hello.md")
+}
+
+// ---- tags --------------------------------------------------------------------------------------------
+
+fn tag_pairs(v: json.Value) -> str {
+    return v
+        .as_list()
+        .expect("list")
+        .map(
+            fn(t) => field(t, "tag").as_str().expect("tag") +
+                ":" +
+                field(t, "count").to_json().expect("json"),
+        )
+        .join(",")
+}
+
+test "tags are counted, nested ones count for their parents" {
+    let st = store_of(
+        [
+            ("A.md", "#project/alpha #todo"),
+            ("B.md", "#project/beta and #Project"),
+            ("C.md", "---\ntags: [todo, project/alpha/deep]\n---\ntext"),
+            ("D.md", "no tags # here"),
+        ],
+    )
+    assert_eq(
+        tag_pairs(search.tag_list(st)),
+        "project:3,project/alpha:2,project/alpha/deep:1,project/beta:1,todo:2",
+    )
+}
+
+test "tag counts follow changes" {
+    let st = store_of([("A.md", "#one #two"), ("B.md", "#one")])
+    assert_eq(tag_pairs(search.tag_list(st)), "one:2,two:1")
+    search.put(st, "A.md", "#two")
+    assert_eq(tag_pairs(search.tag_list(st)), "one:1,two:1")
+    search.remove(st, "B.md")
+    assert_eq(tag_pairs(search.tag_list(st)), "two:1")
+    search.put(st, "A.md", "nothing")
+    assert_eq(tag_pairs(search.tag_list(st)), "")
+}
+
+test "tag completion ranks the tag itself, prefixes, parts, then the rest" {
+    let st = store_of(
+        [
+            ("A.md", "#proj #project #project/alpha #project/alpha"),
+            ("B.md", "#project #my/proj #apropos #pxrxoxj #other"),
+            ("C.md", "#project/alpha #zebra"),
+        ],
+    )
+    let names = fn(q: str) => search
+        .tag_complete(st, q)
+        .as_list()
+        .expect("list")
+        .map(
+            fn(t) => field(t, "tag").as_str().expect("tag"),
+        )
+        .join(",")
+    assert_eq(names("proj"), "proj,project,project/alpha,my/proj,pxrxoxj")
+    assert_eq(names("#PROJ"), "proj,project,project/alpha,my/proj,pxrxoxj")
+    assert_eq(names("alpha"), "project/alpha")
+    assert_eq(names("zzz"), "")
+    // Nothing typed yet: the most used first.
+    assert_eq(names(""), "project,project/alpha,apropos,my,my/proj,other,proj,pxrxoxj,zebra")
+}
+
+// ---- the folder on disk and speed --------------------------------------------------------------------
+
+test "five thousand notes: index, then queries in a fraction of a second" {
+    let n = 5000
+    let st = search.new_store()
+    let notes: List[(str, str)] = []
+    for i in 0..n {
+        let b = StrBuilder()
+        b.push("---\ntags: [topic{i % 50}, area/part{i % 7}]\n---\n# Note {i}\n\n")
+        b.push(
+            "Some text about topic {i % 50} that goes on for a while, with a few words and the usual filler.\n",
+        )
+        b.push(
+            "See also the Café notes and some more words about everything in the world. #common #t{i % 100}\n\n",
+        )
+        b.push("## Details\n\n- point one with detail {i % 13}\n- point two\n- `code #notatag`\n\n")
+        b.push("```\ncode block #notatag\n```\n\n")
+        b.push(
+            "Another paragraph mentioning needle{i % 400} and more text so that the note is not tiny. ".repeat(
+                3,
+            ),
+        )
+        b.push("\n")
+        notes.push(("f{i % 20}/Note {i}.md", b.to_str()))
+    }
+    let t0 = time.now()
+    for (p, text) in notes {
+        search.put(st, p, text)
+    }
+    let t1 = time.now()
+    print("indexing {n} notes (text, folding and tags): {t1 - t0:.2} s")
+    let queries = [
+        "needle42",
+        "usual filler",
+        "topic 7 detail",
+        "\"café notes\" -needle1",
+        "common",
+        "path:f3 tag:#topic7 needle",
+        "the",
+        "zzzznotfound",
+        "note 1234",
+    ]
+    let mut worst = 0.0
+    for q in queries {
+        let q0 = time.now()
+        let a = search.run(st, q, false, false, 0)
+        let q1 = time.now()
+        let ms = (q1 - q0) * 1000.0
+        if ms > worst {
+            worst = ms
+        }
+        let total = field(a, "total").as_int().expect("total")
+        print("  query {q}: {ms:.1} ms, {total} notes")
+    }
+    let c0 = time.now()
+    let tl = search.tag_list(st)
+    let tc = search.tag_complete(st, "to")
+    let c1 = time.now()
+    print(
+        "  tags.list + tags.complete: {(c1 - c0) * 1000.0:.1} ms ({tl.as_list().expect("l").len()} tags)",
+    )
+    assert_eq(tag_pairs(search.tag_complete(st, "area/part3")), "area/part3:{(n + 3) / 7}")
+    assert(tc.as_list().expect("list").len() > 0)
+    assert(worst < 1500.0)
+    assert((t1 - t0) < 60.0)
+    let whole = field(search.run(st, "needle42", false, false, 0), "total").as_int().expect("total")
+    assert_eq(whole, 13)
+}

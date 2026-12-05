@@ -53,6 +53,11 @@ function closeAllExcept(keep, focus) {
   }
 }
 
+/** Closes every tab but `path`. */
+export function closeOthers(path) {
+  closeAllExcept([path], path);
+}
+
 function openTabMenu(e, path) {
   const i = state.tabs.indexOf(path);
   menuAt(e, [

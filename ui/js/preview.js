@@ -14,6 +14,7 @@ import {
   Decoration, ViewPlugin, StateField, StateEffect, EditorView, syntaxTree, foldedRanges,
 } from "../vendor/codemirror.js";
 import { parseWikiTarget, findNote, resolveImage, IMAGE_EXT } from "./notes.js";
+import { scanTags, frontMatterEnd, inNonText } from "./tags.js";
 import {
   BulletWidget, RuleWidget, CheckboxWidget, CalloutIconWidget, FenceLabelWidget, ImageWidget, TableWidget, calloutKind,
 } from "./preview-widgets.js";
@@ -117,6 +118,17 @@ function buildInline(view) {
         return undefined;
       },
     });
+
+    // #tags (not in code, links or the front matter): a pill in live preview, plain colour in source mode.
+    const fm = frontMatterEnd(doc);
+    for (let n = Math.max(firstLine, fm + 1); n <= lastLine; n++) {
+      const line = doc.line(n);
+      if (!line.text.includes("#")) continue;
+      for (const t of scanTags(line.text)) {
+        if (inNonText(state, line.from + t.from)) continue;
+        add(Decoration.mark({ class: "cm-tag", attributes: { "data-tag": t.tag, title: "Search for #" + t.tag } }), line.from + t.from, line.from + t.to);
+      }
+    }
   }
   return Decoration.set(out, true);
 }

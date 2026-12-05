@@ -1,10 +1,11 @@
-// Left panel: file tree (folders expand/collapse) and the search placeholder.
+// Left panel: file tree (folders expand/collapse) and the search pane (search.js).
 import { state, on, emit, dirName } from "./state.js";
 import { el, toast, revealEntry } from "./dom.js";
 import { icon, fileIcon } from "./icons.js";
 import { openFile } from "./tabs.js";
 import { toggleLeft } from "./panels.js";
 import { menuAt } from "./menu.js";
+import { initSearch } from "./search.js";
 import { createNote, createFolder, renameEntry, moveEntry, trashEntry, canMoveTo, doMove, defaultFolder } from "./fileops.js";
 
 let treeBox, titleEl, filesPane, searchPane, vaultName, headActions;
@@ -20,7 +21,8 @@ export function initTree() {
   titleEl = el("span.section-title", {}, "Files");
   treeBox = el("div.tree", { role: "tree", "aria-label": "Files" });
   filesPane = el("div.panel-body", {}, treeBox);
-  searchPane = el("div.panel-body", { hidden: true }, el("div.panel-empty", {}, "Search across all notes arrives in a later milestone."));
+  searchPane = el("div.panel-body", { hidden: true });
+  initSearch(searchPane);
   vaultName = el("span.name");
   left.replaceChildren(
     el("div.panel-head", {}, titleEl,

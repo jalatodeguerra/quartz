@@ -8,3 +8,5 @@ A scratch list. Move things out once they have a home.
 - [ ] Export a note as HTML
 
 Related: [[Projects/Quartz/Roadmap]]
+
+#idea #project/quartz/ideas
