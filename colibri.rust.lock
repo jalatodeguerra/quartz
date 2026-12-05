@@ -2154,6 +2154,8 @@ name = "quartz-shell"
 version = "0.1.0"
 dependencies = [
  "colibri-runtime",
+ "colibri-std",
+ "colibri-syntax",
  "notify",
  "rfd",
  "tao",

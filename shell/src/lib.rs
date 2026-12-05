@@ -8,6 +8,8 @@
 //! - Colibri to page: `send(json)` posts a user event to the event loop (an `EventLoopProxy`, which
 //!   may be used from any thread); the UI thread then runs `window.quartz.receive("<json>")`.
 
+mod runner;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -25,6 +27,8 @@ use tao::platform::run_return::EventLoopExtRunReturn;
 use tao::window::WindowBuilder;
 use wry::http::{header::CONTENT_TYPE, Request, Response};
 use wry::WebViewBuilder;
+
+pub use runner::Runner;
 
 #[cfg(target_os = "windows")]
 use tao::platform::windows::EventLoopBuilderExtWindows;
@@ -551,6 +555,7 @@ fn batch_json(pending: &BTreeMap<String, Seen>) -> String {
 fn shell(m: &mut colibri::Module<'_>) -> Result<(), colibri::Error> {
     m.add_class::<Window>()?;
     m.add_class::<Watcher>()?;
+    m.add_class::<Runner>()?;
     m.add_fn(pick_folder::export)?;
     Ok(())
 }
