@@ -112,9 +112,10 @@ test "note.create numbers the names" {
         fileops.create_note(v, "Projects", some("Plan.md"), "p").expect("taken").path,
         "Projects/Plan 1.md",
     )
+    // Not PLAN.MD: on Windows and macOS that is the same file as Plan.md, so it would be numbered.
     assert_eq(
-        fileops.create_note(v, "Projects", some("PLAN.MD"), "").expect("md normalised").path,
-        "Projects/PLAN.md",
+        fileops.create_note(v, "Projects", some("Ideas.MD"), "").expect("md normalised").path,
+        "Projects/Ideas.md",
     )
     assert_eq(read(root, "Projects/Plan.md"), "p")
     assert(a.mtime > 0.0)
