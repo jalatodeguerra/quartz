@@ -1,5 +1,7 @@
 // Playwright smoke test for the Quartz UI against the in-memory mock backend.
-//   node tools/ui-smoke.mjs        (screenshots go to /tmp/quartz-shots-m3/)
+//   node tools/ui-smoke.mjs        (screenshots go to /tmp/quartz-shots-m4/)
+// Covers the app shell, editing and files (milestone 3) and live preview, the editing helpers, folding
+// and the outline (milestone 4). Any console error fails the run.
 import { createRequire } from "node:module";
 import { createServer } from "node:http";
 import { readFile, mkdir } from "node:fs/promises";
@@ -10,8 +12,8 @@ const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
 
 const ui = resolve(dirname(fileURLToPath(import.meta.url)), "../ui");
-const shots = "/tmp/quartz-shots-m3";
-const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".txt": "text/plain" };
+const shots = "/tmp/quartz-shots-m4";
+const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".txt": "text/plain", ".png": "image/png" };
 
 const server = createServer(async (req, res) => {
   try {
@@ -51,6 +53,8 @@ async function newPage(query = "") {
 }
 
 const tabCount = (page) => page.locator(".tab").count();
+/** The params of every call of a method the page made to the mock backend. */
+const mockCalls = (page, method) => page.evaluate((m) => window.__mock.calls.filter((c) => c.method === m).map((c) => c.params), method);
 
 try {
   const page = await newPage();
@@ -438,6 +442,450 @@ try {
   await p3.waitForSelector('.tab[data-path="Daily/2026-12-04.md"].deleted', { timeout: 2000 });
   check((await status()) === "Deleted on disk" || (await status()) === "Saving…" || (await status()).startsWith("Save failed"), "dirty deleted note stays open with a deleted state: " + (await status()));
   await p3.context().close();
+
+  // ---- Milestone 4: live preview, editing helpers, folding, outline ---------------------------------
+  const p4 = await newPage("?vault=1");
+  await p4.waitForSelector("#shell:not([hidden])");
+  // Runs fn(view, cm, arg) in the page, with the editor's view and the CodeMirror module.
+  const inView = (fn, arg) => p4.evaluate(async ({ src, arg }) => {
+    const cm = await import("/vendor/codemirror.js");
+    const view = cm.EditorView.findFromDOM(document.querySelector(".cm-editor"));
+    return (0, eval)("(" + src + ")")(view, cm, arg);
+  }, { src: fn.toString(), arg });
+  const docText = () => inView((v) => v.state.doc.toString());
+  const cursorAt = (needle, offset = 0) => inView((v, cm, a) => {
+    const pos = v.state.doc.toString().indexOf(a.needle) + a.offset;
+    if (pos < a.offset) throw new Error("not in the note: " + a.needle);
+    v.dispatch({ selection: { anchor: pos }, effects: cm.EditorView.scrollIntoView(pos, { y: "center" }) });
+  }, { needle, offset });
+  const cursorAtEnd = () => inView((v) => v.dispatch({ selection: { anchor: v.state.doc.length } }));
+  const lineText = (sel) => p4.locator(sel).first().innerText();
+  const settle = (ms = 150) => p4.waitForTimeout(ms);
+  const open = async (path) => {
+    await p4.locator(`#left .tnode[data-path="${path}"]`).click();
+    await p4.waitForSelector(`.tab.active[data-path="${path}"]`);
+    await p4.waitForFunction(() => document.querySelector(".cm-content"));
+    await settle(300);
+  };
+
+  step = "live preview: markup hides off the cursor and shows on it";
+  await open("Formatting.md");
+  await cursorAtEnd();
+  await settle();
+  check((await lineText(".cm-h1")) === "Formatting", "heading hides its # off the cursor: " + (await lineText(".cm-h1")));
+  const fs1 = await p4.locator(".cm-h1").evaluate((e) => parseFloat(getComputedStyle(e).fontSize));
+  const fsBody = await p4.locator(".cm-content").evaluate((e) => parseFloat(getComputedStyle(e).fontSize));
+  check(Math.abs(fs1 / fsBody - 1.75) < 0.05, `h1 is 1.75x the body size (${fs1} / ${fsBody})`);
+  const para = p4.locator(".cm-line", { hasText: "Live preview renders" });
+  let ptext = await para.innerText();
+  check(!ptext.includes("**") && !ptext.includes("~~") && !ptext.includes("](https") && !ptext.includes("[["), "paragraph markup hidden: " + ptext);
+  check(ptext.startsWith("Live preview renders italics, bold, strikethrough, inline code"), "paragraph reads as rendered text: " + ptext);
+  await cursorAt("**bold**", 4);
+  await settle();
+  check((await p4.locator(".cm-line", { hasText: "Live preview renders" }).innerText()).includes("**bold**"), "bold markers show with the cursor inside");
+  check(!(await p4.locator(".cm-line", { hasText: "Live preview renders" }).innerText()).includes("](https"), "the link stays rendered while the cursor is in the bold");
+  await cursorAt("Colibri project", 3);
+  await settle();
+  ptext = await p4.locator(".cm-line", { hasText: "Live preview renders" }).innerText();
+  check(ptext.includes("[the Colibri project](https://github.com/jalatodeguerra/Colibri)"), "link markup shows with the cursor in the link: " + ptext);
+  await cursorAt("# Formatting", 4);
+  await settle();
+  check((await lineText(".cm-h1")) === "# Formatting", "heading shows its # on the cursor line");
+  await cursorAtEnd();
+  await settle();
+  check((await p4.locator(".cm-bullet").count()) >= 4, "bullets are dots");
+
+  step = "live preview: task checkboxes toggle the text";
+  check((await p4.locator(".cm-task-box").count()) === 3, "three checkboxes: " + (await p4.locator(".cm-task-box").count()));
+  check((await p4.locator(".cm-task-box.done").count()) === 1, "one is checked");
+  await p4.locator(".cm-task-box:not(.done)").first().click();
+  await settle();
+  check((await docText()).includes("- [x] Write the first note"), "clicking the box wrote [x]");
+  check((await p4.locator(".cm-task-box.done").count()) === 2, "box shows as done");
+  await p4.locator(".cm-task-box.done").first().click();
+  await settle();
+  check((await docText()).includes("- [ ] Write the first note"), "clicking again wrote [ ]");
+  check((await p4.locator('.tab.active.dirty, .tab[data-path="Formatting.md"].dirty').count()) === 1, "toggling marks the note dirty");
+
+  step = "live preview: callouts";
+  // The page only draws what is on screen: scroll to each callout in turn.
+  let icons = 0;
+  for (const type of ["note", "tip", "info", "warning", "danger", "success", "question"]) {
+    await cursorAt(`> [!${type}]`);
+    await cursorAtEnd();
+    await settle();
+    check((await p4.locator(`.cm-callout-${type}`).count()) >= 1, `callout of type ${type} is drawn`);
+    icons += await p4.locator(`.cm-callout-${type} .cm-callout-icon svg`).count();
+  }
+  check(icons >= 7, "callouts have icons");
+  await cursorAt("> [!note] A callout");
+  await cursorAtEnd();
+  await settle();
+  check((await p4.locator(".cm-callout-titleline", { hasText: "A callout" }).count()) === 1, "title line shows the title");
+  check(!(await p4.locator(".cm-callout-titleline", { hasText: "A callout" }).innerText()).includes("[!"), "the [!note] markup is hidden");
+  check((await p4.locator(".cm-callout-fallback", { hasText: "Info" }).count()) === 1, "a callout without a title shows its type");
+  check((await p4.locator(".cm-callout-note").first().evaluate((e) => getComputedStyle(e).backgroundColor)) !== "rgba(0, 0, 0, 0)", "callout has a background");
+  // [!question]- starts folded: its body is not on the page; the arrow opens it.
+  await cursorAt("[!question]- Is this");
+  await cursorAtEnd();
+  await settle();
+  check(!(await p4.locator(".cm-content").innerText()).includes("starts folded"), "a callout written [!question]- starts folded");
+  check((await p4.locator(".fold.on").count()) >= 1, "its arrow shows the folded state");
+  await p4.locator(".cm-callout-question").first().hover();
+  await p4.locator(".cm-callout-question .fold").first().click();
+  await settle();
+  check((await p4.locator(".cm-content").innerText()).includes("starts folded"), "the arrow unfolds the callout");
+
+  step = "live preview: code blocks";
+  await cursorAt("fn word_count");
+  await cursorAtEnd();
+  await settle(400);
+  check((await p4.locator(".cm-fence-label", { hasText: "colibri" }).count()) === 1, "language label shown");
+  const codeLine = p4.locator(".cm-line.cm-codeblock", { hasText: "word_count" }).first();
+  check((await codeLine.evaluate((e) => getComputedStyle(e).backgroundColor)) !== "rgba(0, 0, 0, 0)", "code block has a background");
+  await p4.waitForFunction(() => [...document.querySelectorAll(".cm-line.cm-codeblock")].some((l) => l.textContent.includes("word_count") && l.querySelectorAll("span[class]").length >= 3), null, { timeout: 4000 });
+  const colours = await p4.evaluate(() => {
+    const line = [...document.querySelectorAll(".cm-line.cm-codeblock")].find((l) => l.textContent.includes("word_count"));
+    return [...line.querySelectorAll("span[class]")].map((s) => getComputedStyle(s).color);
+  });
+  check(new Set(colours).size >= 2, "colibri tokens have different colours: " + JSON.stringify(colours));
+  check(await p4.locator(".cm-line.cm-codeblock span[class]", { hasText: "fn" }).first().evaluate((e) => getComputedStyle(e).color) === "rgb(196, 167, 231)", "keywords use the keyword colour");
+  const interp = await p4.evaluate(() => [...document.querySelectorAll(".cm-line.cm-codeblock")].find((l) => l.textContent.includes("literal braces")).innerHTML);
+  check(interp.split("<span").length > 8, "a string with {} holes is split into tokens");
+  await cursorAt("```js", 3);
+  await settle();
+  check((await p4.locator(".cm-line", { hasText: "```js" }).count()) === 1, "the fence shows raw on the cursor line");
+  await cursorAt("const greet");
+  await settle(500);
+  check((await p4.locator(".cm-line.cm-codeblock", { hasText: "const greet" }).locator("span[class]").count()) >= 3, "js block is highlighted (loaded lazily)");
+
+  step = "live preview: tables";
+  await cursorAt("| Feature");
+  await cursorAtEnd();
+  await settle();
+  check((await p4.locator("table.cm-table").count()) === 1, "table drawn as a grid");
+  check((await p4.locator("table.cm-table tr").count()) === 4, "grid has header + 3 rows");
+  check((await p4.locator("table.cm-table th").first().innerText()) === "Feature", "header cell text");
+  check((await p4.locator("table.cm-table strong", { hasText: "Live preview" }).count()) === 1, "inline bold renders in a cell");
+  check((await p4.locator("table.cm-table th").nth(1).evaluate((e) => e.style.textAlign)) === "center", "column alignment from the delimiter row");
+  check(!(await p4.locator(".cm-content").innerText()).includes("| --- |"), "no raw table text while the cursor is outside");
+  await p4.locator("table.cm-table td", { hasText: "Quick switcher" }).click();
+  await settle();
+  check((await p4.locator("table.cm-table").count()) === 0, "table is raw once the cursor is inside");
+  check((await p4.locator(".cm-table-raw").count()) === 5, "raw table lines are shown (5)");
+  await cursorAtEnd();
+  await settle();
+  check((await p4.locator("table.cm-table").count()) === 1, "table is drawn again when the cursor leaves");
+
+  step = "live preview: images";
+  await cursorAt("## Folding");
+  await settle();
+  await p4.waitForFunction(() => [...document.querySelectorAll(".cm-image img")].length === 2 && [...document.querySelectorAll(".cm-image img")].every((i) => i.complete && i.naturalWidth > 0), null, { timeout: 4000 });
+  check((await p4.locator(".cm-image img").count()) === 2, "two images drawn");
+  check((await p4.locator(".cm-image img").first().evaluate((i) => i.naturalWidth)) > 0, "image loaded (naturalWidth)");
+  check(!(await p4.locator(".cm-content").innerText()).includes("Attachments/quartz.png"), "the image markup is replaced by the picture");
+  await p4.locator(".cm-image img").first().click();
+  await settle();
+  check((await p4.locator(".cm-line", { hasText: "![Quartz facets](Attachments/quartz.png)" }).count()) === 1, "clicking an image shows its source line");
+  check((await p4.locator(".cm-image img").count()) === 2, "the picture stays under the source line");
+  await cursorAtEnd();
+
+  step = "live preview: links, Ctrl+click";
+  await cursorAtEnd();
+  await cursorAt("Live preview renders");
+  await cursorAtEnd();
+  await settle();
+  await inView((v) => v.dispatch({ selection: { anchor: v.state.doc.length } }));
+  await p4.evaluate(() => document.querySelector(".cm-scroller").scrollTop = 0);
+  await settle();
+  const web = p4.locator(".cm-link[data-url*='github.com']").first();
+  await web.click({ modifiers: ["Control"] });
+  await settle();
+  check((await mockCalls(p4, "app.open_url")).some((c) => c.url === "https://github.com/jalatodeguerra/Colibri"), "Ctrl+click on a web link calls app.open_url");
+  check((await p4.locator(".cm-h1").innerText()) === "Formatting", "Ctrl+click does not move the cursor into the heading");
+  await p4.locator(".cm-link[data-url*='github.com']").first().click();
+  check((await mockCalls(p4, "app.open_url")).length === 1, "a plain click does not open the link");
+  await cursorAtEnd();
+  await p4.evaluate(() => document.querySelector(".cm-scroller").scrollTop = 0);
+  await settle();
+  check((await p4.locator(".cm-wikilink-missing").count()) === 1, "a link to a missing note is styled as missing");
+  const nTabs = await tabCount(p4);
+  await p4.locator(".cm-wikilink-missing").click({ modifiers: ["Control"] });
+  await settle();
+  check((await tabCount(p4)) === nTabs, "Ctrl+click on a missing note's link does nothing");
+  await p4.locator(".cm-wikilink:not(.cm-wikilink-missing)", { hasText: "Welcome" }).first().click({ modifiers: ["Control"] });
+  await p4.waitForSelector('.tab.active[data-path="Welcome.md"]');
+  check((await tabCount(p4)) === nTabs + 1, "Ctrl+click on [[Welcome]] opens that note");
+  await open("Formatting.md");
+
+  step = "folding";
+  await cursorAtEnd();
+  await p4.evaluate(() => document.querySelector(".cm-scroller").scrollTop = 0);
+  await settle();
+  const listsHeading = p4.locator(".cm-line.cm-h2", { hasText: "Lists and tasks" });
+  await listsHeading.hover();
+  await settle(250); // the arrow fades in
+  check((await listsHeading.locator(".fold").evaluate((e) => getComputedStyle(e).opacity)) === "1", "fold arrow is visible on hover");
+  check((await p4.locator(".cm-line.cm-h2", { hasText: "Quotes and callouts" }).locator(".fold").evaluate((e) => getComputedStyle(e).opacity)) === "0", "fold arrow is hidden when not hovering");
+  await listsHeading.locator(".fold").click();
+  await settle();
+  check(!(await p4.locator(".cm-content").innerText()).includes("Numbered lists"), "folding a heading hides its section");
+  check((await p4.locator(".cm-line.cm-h2", { hasText: "Quotes and callouts" }).count()) === 1, "the next heading stays");
+  check((await p4.locator(".cm-fold-chip").count()) >= 1, "a placeholder marks the fold");
+  await p4.locator(".cm-line.cm-h2", { hasText: "Lists and tasks" }).locator(".fold").click();
+  await settle();
+  check((await p4.locator(".cm-content").innerText()).includes("Numbered lists"), "unfolding shows the section again");
+  // A list item with children and a code block fold too.
+  await p4.locator(".cm-line", { hasText: "A bullet list" }).hover();
+  await p4.locator(".cm-line", { hasText: "A bullet list" }).locator(".fold").click();
+  await settle();
+  check(!(await p4.locator(".cm-content").innerText()).includes("with a nested item"), "a list item folds its nested items");
+  await p4.locator(".cm-line", { hasText: "A bullet list" }).locator(".fold").click();
+  await settle();
+  await cursorAt("```colibri");
+  await settle();
+  await p4.locator(".cm-line", { hasText: "```colibri" }).locator(".fold").click({ force: true });
+  await settle();
+  check(!(await p4.locator(".cm-content").innerText()).includes("word_count"), "a code block folds");
+  await p4.locator(".cm-line", { hasText: "```colibri" }).locator(".fold").click({ force: true });
+  await cursorAtEnd();
+
+  step = "outline";
+  const items = p4.locator(".outline-item");
+  await p4.waitForFunction(() => document.querySelectorAll(".outline-item").length === 8);
+  check(JSON.stringify(await items.allInnerTexts()) === JSON.stringify(["Formatting", "Lists and tasks", "Quotes and callouts", "Code", "Table", "Images", "Folding", "A subsection"]), "outline lists the headings: " + JSON.stringify(await items.allInnerTexts()));
+  const pads = await items.evaluateAll((els) => els.map((e) => parseFloat(e.style.paddingLeft)));
+  check(pads[0] < pads[1] && pads[6] < pads[7], "outline items are indented by level: " + pads);
+  await cursorAt("## Images", 3);
+  await settle();
+  check((await p4.locator('.outline-item[aria-current]').innerText()) === "Images", "the heading holding the cursor is highlighted");
+  await items.nth(3).click(); // "Code"
+  await settle(300);
+  check((await p4.locator('.outline-item[aria-current]').innerText()) === "Code", "clicking an item moves the cursor there");
+  check(await p4.locator(".cm-line.cm-h2", { hasText: /^(## )?Code$/ }).isVisible(), "and scrolls the heading into view");
+  const top = await p4.locator(".cm-line.cm-h2", { hasText: /^(## )?Code$/ }).evaluate((e) => e.getBoundingClientRect().top - document.querySelector(".cm-scroller").getBoundingClientRect().top);
+  check(top < 200, "the heading is near the top of the editor: " + top);
+  await p4.screenshot({ path: `${shots}/outline.png` });
+
+  step = "screenshots";
+  await open("Formatting.md");
+  await cursorAtEnd();
+  await p4.evaluate(() => document.querySelector(".cm-scroller").scrollTop = 0);
+  await settle(300);
+  await p4.screenshot({ path: `${shots}/preview-dark.png` });
+  await p4.evaluate(() => document.querySelector(".cm-scroller").scrollTop = 700);
+  await settle(300);
+  await p4.screenshot({ path: `${shots}/preview-dark-2.png` });
+  await p4.evaluate(() => document.querySelector(".cm-scroller").scrollTop = 1650);
+  await settle(500);
+  await p4.screenshot({ path: `${shots}/preview-dark-3.png` });
+  await p4.locator("#open-settings").click();
+  await p4.locator(".seg button", { hasText: "Light" }).click();
+  await p4.keyboard.press("Escape");
+  await p4.evaluate(() => document.querySelector(".cm-scroller").scrollTop = 0);
+  await settle(400);
+  await p4.screenshot({ path: `${shots}/preview-light.png` });
+  await p4.evaluate(() => document.querySelector(".cm-scroller").scrollTop = 700);
+  await settle(300);
+  await p4.screenshot({ path: `${shots}/preview-light-2.png` });
+  await p4.locator("#open-settings").click();
+  await p4.locator(".seg button", { hasText: "Dark" }).click();
+  await p4.keyboard.press("Escape");
+
+  step = "live preview off shows the raw markup";
+  await p4.evaluate(() => document.querySelector(".cm-scroller").scrollTop = 0);
+  await p4.locator("#open-settings").click();
+  await p4.locator(".settings-tab", { hasText: "Editor" }).click();
+  check((await p4.locator('.switch[aria-label="Live preview"]').getAttribute("aria-checked")) === "true", "Live preview is on by default");
+  await p4.locator('.switch[aria-label="Live preview"]').click();
+  await p4.waitForFunction(() => document.querySelector(".cm-editor.cm-source"));
+  await p4.keyboard.press("Escape");
+  await settle(300);
+  check((await lineText(".cm-line")) === "# Formatting", "source mode shows the # : " + (await lineText(".cm-line")));
+  check((await p4.locator(".cm-content").innerText()).includes("**bold**"), "source mode shows **bold**");
+  check((await p4.locator("table.cm-table, .cm-callout, .cm-task-box, .cm-image").count()) === 0, "no rendered widgets in source mode");
+  check((await p4.locator("#statusbar").innerText()).includes("Source mode"), "status bar says Source mode");
+  check((await mockCalls(p4, "settings.set")).some((c) => c.key === "live_preview" && c.value === false), "settings.set live_preview false was sent");
+  check((await p4.locator(".cm-line .cm-link, .cm-line span[class]").count()) > 3, "syntax is still coloured");
+  await p4.screenshot({ path: `${shots}/source-mode.png` });
+  await p4.locator("#open-settings").click();
+  await p4.locator(".settings-tab", { hasText: "Editor" }).click();
+  await p4.locator('.switch[aria-label="Live preview"]').click();
+  await p4.waitForFunction(() => document.querySelector(".cm-editor.cm-live"));
+  await p4.keyboard.press("Escape");
+  await settle(300);
+
+  step = "editing helpers: slash menu";
+  await p4.evaluate(() => window.__mock.outside.write("Scratch.md", "# Scratch\n\n"));
+  await p4.locator('#left .tnode[data-path="Scratch.md"]').waitFor({ timeout: 3000 });
+  await open("Scratch.md");
+  await p4.locator(".cm-content").click();
+  await p4.keyboard.press("Control+End");
+  await p4.keyboard.type("/");
+  await p4.waitForSelector(".cm-tooltip-autocomplete li");
+  const slashLabels = await p4.locator(".cm-tooltip-autocomplete li .cm-completionLabel").allInnerTexts();
+  check(JSON.stringify(slashLabels) === JSON.stringify(["Heading 1", "Heading 2", "Heading 3", "Task", "Bullet list", "Numbered list", "Table", "Code block", "Quote", "Callout", "Divider", "Today's date"]), "slash menu entries: " + JSON.stringify(slashLabels));
+  await p4.screenshot({ path: `${shots}/slash-menu.png` });
+  await p4.keyboard.type("tab");
+  await p4.waitForFunction(() => document.querySelectorAll(".cm-tooltip-autocomplete li").length === 1);
+  await settle(120); // CodeMirror ignores Enter for 75 ms after the list changes
+  await p4.keyboard.press("Enter");
+  await settle();
+  let doc = await docText();
+  check(doc.includes("| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n|  |  |  |\n|  |  |  |"), "slash Table inserts a 3x2 template: " + JSON.stringify(doc));
+  check(!doc.includes("/"), "the slash text is replaced");
+  check(await inView((v) => v.state.sliceDoc(v.state.selection.main.from, v.state.selection.main.to)) === "Column 1", "the first header cell is selected");
+  await p4.keyboard.press("Control+End");
+  await p4.keyboard.press("Enter");
+  await p4.keyboard.press("Enter");
+  await p4.keyboard.type("/call");
+  await p4.waitForFunction(() => document.querySelectorAll(".cm-tooltip-autocomplete li").length === 1);
+  await settle(120); // CodeMirror ignores Enter for 75 ms after the list changes
+  await p4.keyboard.press("Enter");
+  await settle();
+  doc = await docText();
+  check(doc.endsWith("> [!note] Title\n> "), "slash Callout inserts a callout: " + JSON.stringify(doc.slice(-30)));
+  check(await inView((v) => v.state.sliceDoc(v.state.selection.main.from, v.state.selection.main.to)) === "Title", "the callout title is selected");
+  await p4.keyboard.press("Control+End");
+  await p4.keyboard.press("Enter");
+  await p4.keyboard.press("Enter");
+  await p4.keyboard.press("Enter");
+  await p4.keyboard.type("/date");
+  await p4.waitForFunction(() => document.querySelectorAll(".cm-tooltip-autocomplete li").length === 1);
+  await settle(120);
+  await p4.keyboard.press("Enter");
+  const d = new Date();
+  const ymd = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  check((await docText()).trimEnd().endsWith(ymd), "slash Today's date inserts " + ymd);
+  await p4.keyboard.type(" see a/b");
+  check(!(await p4.locator(".cm-tooltip-autocomplete").count()), "a slash inside a line does not open the menu");
+
+  step = "editing helpers: code fence languages";
+  await p4.keyboard.press("Control+End");
+  await p4.keyboard.press("Enter");
+  await p4.keyboard.press("Enter");
+  await p4.keyboard.type("```");
+  await p4.waitForSelector(".cm-tooltip-autocomplete li");
+  const langs = await p4.locator(".cm-tooltip-autocomplete li .cm-completionLabel").allInnerTexts();
+  check(langs[0] === "colibri" && langs.includes("js") && langs.includes("python"), "language list starts with colibri: " + JSON.stringify(langs.slice(0, 5)));
+  doc = await docText();
+  check(doc.endsWith("```\n\n```"), "typing ``` also writes the closing fence: " + JSON.stringify(doc.slice(-20)));
+  await settle(120);
+  await p4.keyboard.press("Enter");
+  await settle();
+  doc = await docText();
+  check(doc.endsWith("```colibri\n\n```"), "accepting inserts the language: " + JSON.stringify(doc.slice(-24)));
+  await p4.keyboard.type("let x = 1");
+  check((await docText()).endsWith("```colibri\nlet x = 1\n```"), "the cursor is inside the block");
+  await p4.keyboard.press("Control+End");
+
+  step = "editing helpers: pairs, tasks, lists";
+  await p4.keyboard.press("Enter");
+  await p4.keyboard.press("Enter");
+  await p4.keyboard.type("[[");
+  check((await docText()).endsWith("\n[[]]"), "[[ closes with ]]: " + JSON.stringify((await docText()).slice(-8)));
+  await p4.keyboard.type("Note]]");
+  check((await docText()).endsWith("\n[[Note]]"), "typing ]] overtypes the closing brackets: " + JSON.stringify((await docText()).slice(-10)));
+  await p4.keyboard.press("Enter");
+  await p4.keyboard.type("a (b [c");
+  check((await docText()).endsWith("\na (b [c])"), "( and [ close themselves: " + JSON.stringify((await docText()).slice(-12)));
+  await p4.keyboard.type("]");
+  await p4.keyboard.type(")");
+  check((await docText()).endsWith("\na (b [c])"), "pairs are overtyped: " + JSON.stringify((await docText()).slice(-12)));
+  await p4.keyboard.press("Enter");
+  await p4.keyboard.type("**bold");
+  check((await docText()).endsWith("\n**bold**"), "** closes with **: " + JSON.stringify((await docText()).slice(-10)));
+  await p4.keyboard.type("**");
+  check((await docText()).endsWith("\n**bold**") && !(await docText()).endsWith("****"), "typing ** overtypes: " + JSON.stringify((await docText()).slice(-12)));
+  await p4.keyboard.type(" and `code");
+  check((await docText()).endsWith("**bold** and `code`"), "backtick closes: " + JSON.stringify((await docText()).slice(-20)));
+  await p4.keyboard.type("`");
+  check((await docText()).endsWith("**bold** and `code`") && !(await docText()).endsWith("``"), "backtick is overtyped");
+  await p4.keyboard.press("Enter");
+  await p4.keyboard.press("Enter");
+  await p4.keyboard.type("- [");
+  check((await docText()).endsWith("\n- [ ] "), "- [ completes to - [ ] : " + JSON.stringify((await docText()).slice(-8)));
+  await p4.keyboard.type("first");
+  await p4.keyboard.press("Enter");
+  check((await docText()).endsWith("- [ ] first\n- [ ] "), "Enter continues a task: " + JSON.stringify((await docText()).slice(-20)));
+  await p4.keyboard.press("Enter");
+  check((await docText()).endsWith("- [ ] first\n"), "Enter on an empty task exits the list: " + JSON.stringify((await docText()).slice(-20)));
+  await p4.keyboard.type("\nSome text.\n\n- one");
+  await p4.keyboard.press("Enter");
+  check((await docText()).endsWith("- one\n- "), "Enter continues a bullet list");
+  await p4.keyboard.type("two");
+  await p4.keyboard.press("Tab");
+  check((await docText()).endsWith("- one\n  - two"), "Tab indents a list item: " + JSON.stringify((await docText()).slice(-16)));
+  await p4.keyboard.press("Enter");
+  check((await docText()).endsWith("  - two\n  - "), "Enter keeps the nesting");
+  await p4.keyboard.press("Shift+Tab");
+  check((await docText()).endsWith("  - two\n- "), "Shift+Tab outdents: " + JSON.stringify((await docText()).slice(-16)));
+  await p4.keyboard.press("Enter");
+  await p4.keyboard.press("Enter");
+  await p4.keyboard.type("1. x");
+  await p4.keyboard.press("Enter");
+  check((await docText()).endsWith("1. x\n2. "), "Enter continues a numbered list");
+  await p4.keyboard.press("Enter");
+  await p4.keyboard.press("Enter");
+  await p4.keyboard.type("> quoted");
+  await p4.keyboard.press("Enter");
+  check((await docText()).endsWith("> quoted\n> "), "Enter continues a quote");
+  await p4.keyboard.press("Enter");
+  check(!(await docText()).endsWith("> quoted\n> "), "Enter on an empty quote line leaves the quote");
+
+  step = "outline updates while typing";
+  await open("Scratch.md");
+  await p4.locator(".cm-content").click();
+  await p4.keyboard.press("Control+End");
+  await p4.keyboard.press("Enter");
+  await p4.keyboard.press("Enter");
+  await p4.keyboard.type("## Brand new");
+  check((await p4.locator(".outline-item", { hasText: "Brand new" }).count()) === 0, "the outline waits for a pause in typing");
+  await p4.waitForSelector(".outline-item >> text=Brand new", { timeout: 2000 });
+  check((await p4.locator('.outline-item[aria-current]').innerText()) === "Brand new", "the new heading holds the cursor");
+  await open("Welcome.md");
+  check((await p4.locator(".outline-item").first().innerText()) === "Welcome to Quartz", "the outline follows the active note");
+  await p4.locator('.tab[data-path="Scratch.md"] .tab-close').click();
+  await p4.locator('.tab[data-path="Welcome.md"] .tab-close').click();
+  await p4.locator('.tab[data-path="Formatting.md"] .tab-close').click();
+  await p4.waitForFunction(() => document.querySelector("#right .outline .panel-empty"));
+  check((await p4.locator("#right .outline").innerText()).includes("No note open"), "the outline is empty without a note");
+
+  step = "performance: a 5000-line note";
+  const big = [];
+  for (let i = 0; i < 5000; i++) {
+    const k = i % 25;
+    if (k === 0) big.push(`## Section ${i / 25}`, "");
+    else if (k === 5) big.push("- [ ] a task with **bold** and a [link](https://example.com)");
+    else if (k === 9) big.push("> [!tip] A tip", "> body of the tip");
+    else if (k === 14) big.push("| a | b |", "| --- | --- |", "| 1 | 2 |");
+    else if (k === 18) big.push("```js", "const x = 1; // code", "```");
+    else big.push(`Line ${i}: some plain text with *emphasis*, \`code\` and [[Welcome]] to make the parser work.`);
+  }
+  const bigText = big.join("\n");
+  check(bigText.split("\n").length >= 5000, "generated at least 5000 lines");
+  await p4.evaluate((t) => window.__mock.outside.write("Big.md", t), bigText);
+  await p4.locator('#left .tnode[data-path="Big.md"]').waitFor({ timeout: 3000 });
+  await p4.locator('#left .tnode[data-path="Big.md"]').click();
+  await p4.waitForSelector('.tab.active[data-path="Big.md"]');
+  await p4.waitForFunction(() => document.querySelector(".cm-content")?.innerText.includes("Section 0"), null, { timeout: 8000 });
+  await settle(1500); // let the parser finish in the background
+  await inView((v, cm) => { const pos = v.state.doc.line(2503).from + 20; v.dispatch({ selection: { anchor: pos }, effects: cm.EditorView.scrollIntoView(pos, { y: "center" }) }); v.focus(); });
+  await settle(800);
+  await p4.evaluate(() => {
+    window.__keyMs = [];
+    document.addEventListener("keydown", () => { window.__t0 = performance.now(); }, true);
+  });
+  for (const ch of "abcdefghij") {
+    await p4.keyboard.press(ch);
+    const ms = await p4.evaluate(() => new Promise((r) => requestAnimationFrame(() => r(performance.now() - window.__t0))));
+    await p4.evaluate((m) => window.__keyMs.push(m), ms);
+  }
+  const keyMs = await p4.evaluate(() => window.__keyMs);
+  check(keyMs.length === 10 && keyMs.every((m) => m < 50), "each keystroke in a 5000-line note takes under 50 ms: " + keyMs.map((m) => m.toFixed(1)).join(", "));
+  console.log("keystroke ms (5000 lines):", keyMs.map((m) => m.toFixed(1)).join(" "));
+  check((await docText()).includes("abcdefghij"), "the typed text arrived");
+  await p4.context().close();
 
   step = "selftest flow";
   const page2 = await newPage("?selftest");

@@ -7,7 +7,7 @@
 // a sibling "<name> (conflict <date time>).md" note and the editor shows the disk text.
 import {
   EditorState, EditorView, Compartment, Transaction, keymap, history, historyKeymap, defaultKeymap, search, searchKeymap,
-  lineNumbers, markdown, syntaxHighlighting, HighlightStyle, tags as t,
+  lineNumbers, syntaxHighlighting, ensureSyntaxTree,
 } from "../vendor/codemirror.js";
 import { state, on, emit, fileTitle, dirName, baseName, setTree } from "./state.js";
 import { request, onEvent } from "./backend.js";
@@ -15,38 +15,37 @@ import { el, toast } from "./dom.js";
 import { icon, fileIcon, fileKind, isPreviewable } from "./icons.js";
 import { isModalOpen } from "./modal.js";
 import { menuAt } from "./menu.js";
+import { markdownSupport } from "./md-lang.js";
+import { livePreview, refreshPreview } from "./preview.js";
+import { folding, initialFolds } from "./fold.js";
+import { helpers } from "./helpers.js";
+import { linkClicks } from "./links.js";
+import { codeStyle, previewProse, sourceProse } from "./highlight.js";
 
 const SAVE_DELAY_MS = 800;
 
-// Colours come from CSS variables so the theme switches without rebuilding the editor.
+// Colours come from CSS variables so the theme switches without rebuilding the editor. The look of
+// the markdown itself (headings, callouts, code blocks, ...) is in css/editor.css.
 const theme = EditorView.theme({
   "&": { height: "100%", color: "var(--text)", backgroundColor: "var(--bg)", fontSize: "var(--editor-fs)" },
   "&.cm-focused": { outline: "none" },
   ".cm-scroller": { fontFamily: "Inter, system-ui, sans-serif", lineHeight: "1.7", overflow: "auto" },
   ".cm-content": { padding: "20px 48px 80px", caretColor: "var(--acc)", boxSizing: "border-box" },
-  ".cm-line": { padding: "0" },
+  ".cm-line": { padding: "0", position: "relative" },
   ".cm-gutters": { backgroundColor: "transparent", color: "var(--faint)", border: "none" },
   ".cm-lineNumbers .cm-gutterElement": { padding: "0 6px 0 16px", minWidth: "36px", fontSize: "12px" },
   ".cm-content ::selection, .cm-line::selection": { backgroundColor: "var(--acc-soft)" },
 });
 
-const highlight = HighlightStyle.define([
-  { tag: t.heading1, fontWeight: "700", fontSize: "1.5em", lineHeight: "1.3" },
-  { tag: t.heading2, fontWeight: "600", fontSize: "1.25em" },
-  { tag: [t.heading3, t.heading4, t.heading5, t.heading6], fontWeight: "600" },
-  { tag: t.strong, fontWeight: "700" },
-  { tag: t.emphasis, fontStyle: "italic" },
-  { tag: t.strikethrough, textDecoration: "line-through" },
-  { tag: [t.link, t.url], color: "var(--acc)" },
-  { tag: t.quote, color: "var(--soft)", fontStyle: "italic" },
-  { tag: t.monospace, fontFamily: "var(--mono)", fontSize: "0.9em", color: "var(--soft)" },
-  { tag: [t.processingInstruction, t.contentSeparator, t.meta], color: "var(--faint)" },
-  { tag: t.comment, color: "var(--muted)" },
-]);
+/** Live preview (markup hides off the cursor) or plain source mode, by the setting. */
+const previewExt = () => (state.settings.live_preview !== false
+  ? [livePreview, syntaxHighlighting(previewProse), EditorView.editorAttributes.of({ class: "cm-live" })]
+  : [syntaxHighlighting(sourceProse), EditorView.editorAttributes.of({ class: "cm-source" })]);
 
 let view = null;
 let host, empty, msg, crumbs, bar;
 const lineNumbersSlot = new Compartment();
+const previewSlot = new Compartment();
 const docs = new Map(); // path -> entry
 const closing = new Map(); // path -> promise of the save of a tab that was just closed
 let shown = null; // entry currently in the view
@@ -64,21 +63,63 @@ function makeEntry(path, text, mtime) {
       keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap]),
       search({ top: true }),
       EditorView.lineWrapping,
-      markdown(),
-      syntaxHighlighting(highlight),
+      markdownSupport(),
+      helpers,
+      folding,
+      linkClicks,
+      syntaxHighlighting(codeStyle),
+      previewSlot.of(previewExt()),
       theme,
       lineNumbersSlot.of(lineNumberExt()),
       EditorView.updateListener.of((u) => onUpdate(entry, u)),
       EditorView.domEventHandlers({ contextmenu: (e) => { openEditorMenu(e); return true; } }),
     ],
   });
+  // Callouts written "> [!note]-" start folded (the fold state itself is not saved).
+  const folds = initialFolds(ensured(entry.st));
+  if (folds.length) entry.st = entry.st.update({ effects: folds }).state;
   return entry;
+}
+
+/** The state, after the parser had a moment to read all of the note (the folds need the whole tree). */
+function ensured(st) {
+  ensureSyntaxTree(st, st.doc.length, 100);
+  return st;
 }
 
 function onUpdate(entry, u) {
   entry.st = u.state;
   if (u.docChanged && !applyingExternal) onEdit(entry);
-  if (entry === shown && (u.docChanged || u.selectionSet)) renderStats();
+  if (entry === shown && (u.docChanged || u.selectionSet)) {
+    renderStats();
+    notifyEditor(u.docChanged ? "doc" : "selection");
+  }
+}
+
+// ---- what the outline needs ------------------------------------------------------------------------------
+
+const editorListeners = new Set();
+
+/** fn(kind) runs when the shown note changes ("shown"), its text ("doc") or the cursor ("selection"). */
+export function onEditorChange(fn) {
+  editorListeners.add(fn);
+  return () => editorListeners.delete(fn);
+}
+
+function notifyEditor(kind) {
+  for (const fn of [...editorListeners]) fn(kind);
+}
+
+/** The state of the shown note (null when none is open) for the outline. */
+export function shownState() {
+  return shown && view ? view.state : null;
+}
+
+/** Puts the cursor at `pos` in the shown note and scrolls it to the top of the editor. */
+export function jumpTo(pos) {
+  if (!shown || !view) return;
+  view.dispatch({ selection: { anchor: pos }, effects: EditorView.scrollIntoView(pos, { y: "start", yMargin: 16 }) });
+  view.focus();
 }
 
 function onEdit(entry) {
@@ -267,10 +308,11 @@ export function initEditor(openSwitcher) {
     el("button.row.btn", { onclick: () => openSwitcher() }, "Open a note (Ctrl+O)"),
   );
   on("active", show);
+  on("active", refreshView);
   on("tabs", prune);
   on("settings", applySettings);
   on("dirty", renderStatus);
-  on("tree", renderStatus);
+  on("tree", () => { renderStatus(); refreshView(); });
   on("vault", () => { docs.clear(); closing.clear(); shown = null; });
   onEvent("note.changed", (data) => { onNoteChanged(data); });
   window.addEventListener("beforeunload", () => { flushAll(); });
@@ -282,8 +324,21 @@ function applySettings() {
   document.getElementById("main").classList.toggle("readable", !!state.settings.readable_line_length);
   if (!view) return;
   // Reconfigure every cached state too, so switching tabs keeps the current setting.
-  for (const entry of docs.values()) if (entry !== shown) entry.st = entry.st.update({ effects: lineNumbersSlot.reconfigure(lineNumberExt()) }).state;
-  view.dispatch({ effects: lineNumbersSlot.reconfigure(lineNumberExt()) });
+  const effects = () => [lineNumbersSlot.reconfigure(lineNumberExt()), previewSlot.reconfigure(previewExt())];
+  for (const entry of docs.values()) if (entry !== shown) entry.st = entry.st.update({ effects: effects() }).state;
+  // Only when something changed: reconfiguring rebuilds the decorations of a big note.
+  const mode = state.settings.live_preview !== false;
+  if (applied.lineNumbers !== !!state.settings.show_line_numbers || applied.live !== mode) {
+    applied = { lineNumbers: !!state.settings.show_line_numbers, live: mode };
+    view.dispatch({ effects: effects() });
+  }
+  renderStatus();
+}
+let applied = {};
+
+/** Decorations that depend on the vault tree (wikilinks, pictures) look again. */
+function refreshView() {
+  if (view && shown) view.dispatch({ effects: refreshPreview.of(null) });
 }
 
 /** A tab was closed: save what is unsaved, then forget the note. */
@@ -334,6 +389,7 @@ async function show() {
     if (shown.dirty) save(shown);
   }
   shown = null;
+  notifyEditor("shown");
   if (!path) return setMode("empty");
   renderCrumbs(path);
   const node = state.files.get(path);
@@ -358,9 +414,11 @@ async function show() {
   setMode("doc");
   view.setState(entry.st);
   shown = entry;
+  refreshView();
   view.scrollDOM.scrollTop = entry.scroll || 0;
   renderStatus();
   renderStats();
+  notifyEditor("shown");
   if (!isModalOpen()) view.focus();
 }
 
@@ -376,9 +434,10 @@ function renderStatus() {
   else if (label.startsWith("Save failed") || label.startsWith("Conflict")) kind = "error";
   else if (label === "Saving…") kind = "busy";
   if (!bits.save) {
-    bits = { save: el("span.sb-save", {}, el("span.dot"), el("span.sb-label")), words: el("span.sb-words"), pos: el("span.sb-pos"), enc: el("span", {}, "UTF-8") };
-    bar.replaceChildren(bits.save, bits.words, bits.pos, bits.enc);
+    bits = { save: el("span.sb-save", {}, el("span.dot"), el("span.sb-label")), mode: el("span.sb-mode"), words: el("span.sb-words"), pos: el("span.sb-pos"), enc: el("span", {}, "UTF-8") };
+    bar.replaceChildren(bits.save, bits.mode, bits.words, bits.pos, bits.enc);
   }
+  bits.mode.textContent = state.settings.live_preview !== false ? "Live preview" : "Source mode";
   bits.save.className = "sb-save " + kind;
   bits.save.title = label === "Reloaded from disk" ? "Changed on disk and reloaded" : label;
   bits.save.querySelector(".sb-label").textContent = label;

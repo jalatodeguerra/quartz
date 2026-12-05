@@ -7,6 +7,8 @@ Milestone 3 makes it an editor: a window with a file tree, tabs and settings ove
 notes), notes you can edit and save, and files you can create, rename, move and delete. Colibri is the
 backend; the page in `ui/` is the front end.
 
+Milestone 4 adds live preview and editing helpers (below).
+
 ## How it fits together
 
 - `shell/` is a Rust binding crate (tao window + wry WebView, the native folder dialog from `rfd`, and
@@ -37,6 +39,29 @@ below do).
 | `--vault=PATH` | open this vault at start |
 | `--ui=DIR` | use another UI folder (default `./ui`) |
 | `--selftest` | run the self-test (below) |
+
+## Live preview and editing helpers
+
+- **Live preview** (Settings > Editor, on by default) draws markdown in place and shows the raw text only
+  where the cursor is: headings, bold/italic/strikethrough/inline code, links, `[[wikilinks]]`, bullets,
+  task checkboxes (click to tick), quotes, callouts (`> [!note] Title`, `> [!tip]-` starts folded), rules,
+  code blocks with a language label and syntax colours, tables (a grid until the cursor is inside) and images
+  (`![alt](path)`, `![[picture.png]]`, vault-relative or note-relative). Off gives plain text with coloured
+  syntax. `Ctrl+click` opens a web link in the system browser, or the note a wikilink names.
+- **Code languages**: Colibri is built in (`ui/js/colibri-lang.js`, after the VS Code grammar of the Colibri
+  project); JavaScript/TypeScript, Python, Rust, JSON, HTML/XML, CSS, SQL, YAML, C/C++, Go, Java, shell,
+  PowerShell, TOML, diff and Dockerfile load on demand from `ui/vendor/chunks/`.
+- **Typing**: `/` on an empty line opens an insert menu (headings, task, lists, table, code block, quote,
+  callout, divider, today's date); ` ``` ` offers a list of languages (Colibri first); `[[`, `(`, `[`, `**` and
+  backticks close themselves and are typed over; `- [` becomes `- [ ] `; Enter continues lists, tasks and
+  quotes and leaves them on an empty item; Tab / Shift+Tab nest and un-nest list items.
+- **Folding**: the arrow in the margin (on hover) folds headings (to the next heading of the same or a higher
+  level), list items with children, code blocks, quotes and callouts. Fold state is not saved.
+- **Outline** (right panel): the headings of the open note, updated a moment after you stop typing; click to
+  jump, the heading holding the cursor is highlighted.
+- Pictures reach the page through the window's `quartz` protocol: `quartz://localhost/vault/<path>` (on
+  Windows `http://quartz.localhost/vault/<path>`) is served from the open vault (`Window.set_vault_root`,
+  set by Colibri on `vault.open` / `vault.close`; dot folders and anything outside the vault are refused).
 
 ## Editing, saving and outside changes
 
@@ -104,6 +129,9 @@ Headless on Linux: `xvfb-run -a tools/run.sh --selftest`.
 ```
 colibri test .                    # paths, tree, settings, file operations, own-write logic, the watcher
 colibri bindings --check          # shell.cbi is up to date
+node tools/ui-smoke.mjs           # the page against the mock backend in headless Chromium (needs `playwright`)
 ```
+
+The page's CodeMirror bundle (`ui/vendor/`) is built from `tools/ui-vendor/`: `cd tools/ui-vendor && npm install && npm run build`.
 
 After changing the Rust API, run `colibri bindings` and commit `shell.cbi` and `colibri.rust.lock`.

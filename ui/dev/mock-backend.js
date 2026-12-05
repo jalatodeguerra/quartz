@@ -11,6 +11,8 @@ const SAMPLE = {
   "Welcome.md": "# Welcome to Quartz\n\nQuartz is a small, fast notes app. Your notes are plain **markdown** files in a folder.\n\n- Press `Ctrl+O` to jump to any note\n- Browse the file tree on the left\n- See [[Getting started]] for the basics\n\n> Notes are editable: changes save by themselves.\n",
   "Getting started.md": "# Getting started\n\n1. Open a folder as a vault\n2. Pick a note from the tree\n3. Open several notes in tabs\n\n```js\nconsole.log(\"hello\");\n```\n",
   "Inbox.md": "# Inbox\n\n- [ ] Read the roadmap\n- [x] Open the sample vault\n- [ ] Try the quick switcher\n",
+  "Formatting.md": "# Formatting\n\nLive preview renders *italics*, **bold**, ~~strikethrough~~, `inline code` and links as you write. Put the cursor on a line to see (and edit) its markdown. Link to a note like [[Welcome]], or to one that does not exist yet like [[Quick capture]]. Ctrl+click opens a link: a web address such as [the Colibri project](https://github.com/jalatodeguerra/Colibri) opens in your browser.\n\n## Lists and tasks\n\n- A bullet list\n  - with a nested item\n  - and another one\n- Press Tab to nest an item, Shift+Tab to go back out\n\n1. Numbered lists\n2. keep their numbers\n\n- [ ] Write the first note\n- [x] Open the sample vault\n- [ ] Try the `/` menu on an empty line\n\n## Quotes and callouts\n\n> A note is just text with a name.\n\n> [!note] A callout\n> Callouts are quotes that start with `[!type]`. This one is a note.\n\n> [!tip] Tip\n> Type `/` on an empty line to insert a table, a callout, a code block and more.\n\n> [!info]\n> A callout without a title shows its type.\n\n> [!warning] Careful\n> Folding a heading hides everything under it, up to the next heading of the same level.\n\n> [!danger] Danger zone\n> Deleting a note moves it to the vault's `.trash` folder.\n\n> [!success] Done\n> All of the types have their own colour and icon.\n\n> [!question]- Is this callout folded?\n> Yes: `[!question]-` starts folded. Click the arrow in the margin to open it.\n\n## Code\n\n```colibri\n/// Counts the words of a note.\nfn word_count(text: str) -> int {\n    let mut n = 0\n    for w in text.split(\" \") {\n        if w != \"\" and not w.starts_with(\"#\") {\n            n += 1\n        }\n    }\n    return n\n}\n\nfn main() {\n    let name = \"Quartz\"\n    print(\"Hello, {name}! {{literal braces}} and {word_count(\"a b c\") + 1}\")\n}\n```\n\n```js\nconst greet = (name) => `Hello, ${name}!`;\nconsole.log(greet(\"Quartz\"), 42, true);\n```\n\n```python\ndef greet(name: str) -> str:\n    return f\"Hello, {name}!\"  # a comment\n```\n\n## Table\n\n| Feature | Shortcut | Status |\n| --- | :---: | ---: |\n| Quick switcher | `Ctrl+O` | done |\n| **Live preview** | n/a | *new* |\n| Fold headings | `Ctrl+Shift+[` | done |\n\n## Images\n\nAn image from the vault, by path:\n\n![Quartz facets](Attachments/quartz.png)\n\nAnd by name with the wikilink form:\n\n![[quartz.png]]\n\n---\n\n## Folding\n\nFold this section with the arrow that appears next to the heading when you hover it.\n\n### A subsection\n\nEverything under a heading folds with it.\n\n- Lists with nested items fold too\n  - like this one\n",
+  "Attachments/quartz.png": null,
   "logo.png": null,
   "Daily/2026-12-03.md": "# 2026-12-03\n\nWorked on the app shell.\n",
   "Daily/2026-12-04.md": "# 2026-12-04\n\nTabs, tree and the quick switcher.\n",
@@ -20,6 +22,16 @@ const SAMPLE = {
 };
 
 const VERSION = "0.2.0";
+const IMAGE_FILE = /\.(png|jpe?g|gif|webp|avif|bmp|svg)$/i;
+
+/**
+ * Where the page loads a vault file from. The real app serves the open vault under /vault/ (see
+ * Window.set_vault_root); a plain static server cannot, so every image of the mock vault is the same
+ * little picture next to this file.
+ */
+export function vaultUrl(rel) {
+  return new URL(IMAGE_FILE.test(rel) ? "dev/sample-image.png" : "dev/missing", document.baseURI).href;
+}
 const MTIME0 = 1796400000.5;
 const TEXT_EXT = /\.(md|txt)$/i;
 const BAD_NAME = /[\/\\:*?"<>|]/;
@@ -30,7 +42,7 @@ export function createMockBackend(deliver) {
   const params = new URLSearchParams(location.search);
   const selftest = params.has("selftest");
   const log = [];
-  const settings = { theme: "dark", font_size: 16, open_last_vault: true, readable_line_length: true, show_line_numbers: false };
+  const settings = { theme: "dark", font_size: 16, open_last_vault: true, readable_line_length: true, show_line_numbers: false, live_preview: true };
   const SETTING_KEYS = Object.keys(settings);
   let recent = [
     { path: "/home/user/Notes", name: "Notes", opened_at: 1796400000, exists: true },
@@ -258,6 +270,10 @@ export function createMockBackend(deliver) {
       needVault();
       checkRel(path);
       if (!exists(path)) throw new Error("Not found: " + path);
+      return null;
+    },
+    "app.open_url"({ url }) {
+      if (typeof url !== "string" || !/^(https?:\/\/|mailto:)[^\s]+$/i.test(url)) throw new Error("only http, https and mailto links can be opened");
       return null;
     },
     "selftest.touch"({ path, text }) {

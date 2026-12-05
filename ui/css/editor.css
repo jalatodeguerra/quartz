@@ -1,0 +1,122 @@
+/* The look of the note: live preview (markdown rendered in place), source mode, code colours, the
+   "/" menu and the outline. Follows the editor area of the design mockup. Selectors start with
+   `.cm-editor .cm-line` so they win over CodeMirror's own theme rules. */
+
+:root {
+  /* Code colours (mockup: kw, fn, ty, str, num, lit, com) */
+  --syn-kw: #C4A7E7; --syn-fn: #7DCFFF; --syn-ty: #F6C177; --syn-str: #9ECE6A; --syn-num: #FF9E64; --syn-lit: #F7768E; --syn-com: #8B919B;
+  /* Callout colours as "r g b" so they can take an alpha: rgb(var(--co) / 0.1) */
+  --co-note: 96 165 250; --co-tip: 45 212 191; --co-info: 56 189 248; --co-warning: 251 191 36;
+  --co-danger: 248 113 113; --co-success: 74 222 128; --co-question: 251 146 60; --co-quote: 155 161 168;
+  --cur: #26282D;
+}
+:root[data-theme="light"] {
+  --syn-kw: #7C3AED; --syn-fn: #0369A1; --syn-ty: #A16207; --syn-str: #15803D; --syn-num: #C2410C; --syn-lit: #BE185D; --syn-com: #5B636E;
+  --co-note: 37 99 235; --co-tip: 15 118 110; --co-info: 2 132 199; --co-warning: 180 83 9;
+  --co-danger: 185 28 28; --co-success: 22 163 74; --co-question: 194 65 12; --co-quote: 91 99 110;
+  --cur: #F3F5F7;
+}
+
+/* ---- headings ---- */
+.cm-editor .cm-line.cm-h1 { font-size: 1.75em; font-weight: 700; letter-spacing: -0.01em; line-height: 1.3; padding: 6px 0 4px; }
+.cm-editor .cm-line.cm-h2 { font-size: 1.2em; font-weight: 600; line-height: 1.4; padding-top: 10px; }
+.cm-editor .cm-line.cm-h3 { font-size: 1.08em; font-weight: 600; line-height: 1.5; padding-top: 6px; }
+.cm-editor .cm-line.cm-h4, .cm-editor .cm-line.cm-h5, .cm-editor .cm-line.cm-h6 { font-weight: 600; padding-top: 4px; }
+.cm-editor .cm-line.cm-h6 { color: var(--muted); }
+.cm-editor .cm-line.cm-setext-underline { color: var(--faint); font-size: 0.8em; line-height: 1; }
+
+/* ---- inline ---- */
+.cm-editor .cm-inline-code { font-family: var(--mono); font-size: 0.86em; background: var(--code); padding: 1px 5px; border-radius: 4px; color: var(--text); }
+.cm-editor .cm-link, .cm-editor .cm-wikilink, .cm-table .cm-link, .cm-table .cm-wikilink {
+  color: var(--acc); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--acc) 40%, transparent); text-underline-offset: 3px;
+}
+.cm-editor .cm-wikilink-missing { opacity: 0.75; text-decoration-style: dashed; }
+.cm-editor .cm-olist-mark { color: var(--muted); }
+.cm-editor .cm-bullet { display: inline-block; width: 1.1em; text-align: center; color: var(--muted); }
+.cm-editor .cm-rule { height: 1px; margin: 0.85em 0; background: var(--border); }
+
+/* ---- tasks ---- */
+.cm-editor .cm-task-box {
+  display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; margin-right: 8px; vertical-align: -2px;
+  border: 1.5px solid var(--faint); border-radius: 3px; cursor: pointer; color: var(--on-acc);
+}
+.cm-editor .cm-task-box:hover { border-color: var(--acc); }
+.cm-editor .cm-task-box.done { background: var(--acc); border-color: var(--acc); }
+.cm-editor .cm-line.cm-task-done { color: var(--muted); }
+
+/* ---- quotes and callouts ---- */
+.cm-editor .cm-line.cm-quote { border-left: 3px solid var(--border); padding-left: 14px; color: var(--soft); font-style: italic; }
+.cm-editor .cm-line.cm-callout { --co: var(--co-note); background: rgb(var(--co) / 0.1); padding: 0 14px; font-style: normal; color: var(--text); }
+.cm-editor .cm-line.cm-callout-tip { --co: var(--co-tip); }
+.cm-editor .cm-line.cm-callout-info { --co: var(--co-info); }
+.cm-editor .cm-line.cm-callout-warning { --co: var(--co-warning); }
+.cm-editor .cm-line.cm-callout-danger { --co: var(--co-danger); }
+.cm-editor .cm-line.cm-callout-success { --co: var(--co-success); }
+.cm-editor .cm-line.cm-callout-question { --co: var(--co-question); }
+.cm-editor .cm-line.cm-callout-quote { --co: var(--co-quote); }
+.cm-editor .cm-line.cm-callout-first { padding-top: 8px; border-radius: 8px 8px 0 0; margin-top: 4px; }
+.cm-editor .cm-line.cm-callout-last { padding-bottom: 8px; border-radius: 0 0 8px 8px; margin-bottom: 4px; }
+.cm-editor .cm-line.cm-callout-first.cm-callout-last { border-radius: 8px; }
+.cm-editor .cm-line.cm-callout-titleline { font-weight: 600; color: rgb(var(--co)); }
+.cm-editor .cm-callout-head { display: inline-flex; align-items: center; gap: 8px; vertical-align: middle; }
+.cm-editor .cm-callout-head.solo { margin-right: 8px; }
+.cm-editor .cm-callout-icon { display: inline-flex; }
+.cm-editor .cm-callout-title { color: rgb(var(--co)); }
+/* Folded callouts: the title line is the whole callout. */
+.cm-editor .cm-line.cm-callout-first .cm-fold-chip { background: rgb(var(--co) / 0.18); }
+
+/* ---- code blocks ---- */
+.cm-editor .cm-line.cm-codeblock { font-family: var(--mono); font-size: 0.87em; line-height: 1.65; background: var(--code); padding: 0 14px; font-style: normal; font-variant-ligatures: none; }
+.cm-editor .cm-line.cm-code-first { border-radius: 6px 6px 0 0; margin-top: 6px; padding-top: 4px; }
+.cm-editor .cm-line.cm-code-last { border-radius: 0 0 6px 6px; margin-bottom: 6px; }
+.cm-editor .cm-line.cm-code-first.cm-code-last { border-radius: 6px; }
+.cm-editor .cm-line.cm-fence-labelled { text-align: right; padding-bottom: 0; }
+.cm-editor .cm-line.cm-fence-bare { height: 8px; min-height: 8px; overflow: hidden; line-height: 8px; padding-top: 0; padding-bottom: 0; }
+.cm-editor .cm-fence-label { font-family: Inter, system-ui, sans-serif; font-size: 11px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); }
+
+/* ---- tables ---- */
+.cm-editor .cm-line.cm-table-raw { font-family: var(--mono); font-size: 0.9em; background: var(--code); padding: 0 8px; }
+.cm-editor .cm-table { border-collapse: collapse; margin: 6px 0; font-size: 0.94em; line-height: 1.5; max-width: 100%; cursor: text; }
+.cm-editor .cm-table th, .cm-editor .cm-table td { border: 1px solid var(--border); padding: 5px 10px; text-align: left; }
+.cm-editor .cm-table th { font-weight: 600; background: var(--hover); }
+.cm-editor .cm-table code { font-family: var(--mono); font-size: 0.9em; background: var(--code); padding: 1px 4px; border-radius: 3px; }
+.cm-editor .cm-table .cm-wikilink { cursor: default; }
+
+/* ---- images ---- */
+.cm-editor .cm-image { margin: 6px 0; }
+.cm-editor .cm-image img { max-width: 100%; border-radius: 8px; display: block; }
+.cm-editor .cm-image.missing { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; height: 120px; border-radius: 8px; background: var(--hover); color: var(--muted); font-size: 12px; }
+
+/* ---- folding ---- */
+.cm-editor .fold {
+  position: absolute; left: -34px; top: 50%; margin-top: -11px; width: 22px; height: 22px; padding: 0; display: flex; align-items: center; justify-content: center;
+  border-radius: 4px; color: var(--faint); opacity: 0; transition: opacity 0.1s; font-size: 1rem; line-height: 1; font-style: normal; font-weight: 400;
+}
+.cm-editor .cm-line:hover .fold, .cm-editor .fold:focus-visible, .cm-editor .fold.on { opacity: 1; }
+.cm-editor .fold:hover { background: var(--hover); color: var(--text); }
+.cm-editor .fold svg { transition: transform 0.1s; }
+.cm-editor .fold.on svg { transform: rotate(-90deg); }
+.cm-editor .cm-fold-chip { display: inline-block; margin: 0 4px; padding: 0 7px; border-radius: 4px; background: var(--hover); color: var(--muted); cursor: pointer; font-family: Inter, system-ui, sans-serif; font-style: normal; font-size: 0.9em; line-height: 1.3; }
+.cm-editor .cm-fold-chip:hover { color: var(--text); }
+
+/* ---- source mode ---- */
+.cm-editor.cm-source .cm-content { font-family: var(--mono); font-size: 0.92em; font-variant-ligatures: none; }
+
+/* ---- the "/" menu and the language list (CodeMirror's autocomplete tooltip, restyled like the mockup) ---- */
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete { background: var(--input); border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow); padding: 4px; min-width: 300px; font-size: 14px; color: var(--text); }
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete::before { display: block; padding: 6px 10px 4px; font-size: 11px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); }
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-slash::before { content: "Insert"; }
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-fence::before { content: "Language"; }
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul { font-family: Inter, system-ui, sans-serif; max-height: 420px; }
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul > li { display: flex; align-items: center; gap: 10px; padding: 5px 10px; border-radius: 5px; line-height: 1.4; color: var(--text); }
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected] { background: var(--acc-soft); color: var(--text); }
+.cm-editor .cm-tooltip-autocomplete .cm-completionLabel { font-weight: 500; }
+.cm-editor .cm-tooltip-autocomplete .cm-completionDetail { margin-left: auto; padding-left: 16px; font-style: normal; font-size: 12px; color: var(--muted); }
+.cm-editor .cm-tooltip-autocomplete .cm-completionMatchedText { text-decoration: none; }
+.cm-menu-glyph { flex: 0 0 24px; height: 22px; display: inline-flex; align-items: center; justify-content: center; border-radius: 4px; background: var(--hover); color: var(--soft); font: 12px var(--mono); }
+
+/* ---- outline (right panel) ---- */
+.outline { display: flex; flex-direction: column; padding: 0 6px 8px; }
+.outline-item { display: block; width: 100%; height: 26px; padding-right: 8px; border-radius: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; color: var(--soft); }
+.outline-item[data-level="1"] { font-weight: 600; color: var(--text); }
+.outline-item[aria-current] { background: var(--acc-soft); color: var(--acc); font-weight: 600; }

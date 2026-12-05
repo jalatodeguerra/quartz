@@ -11,6 +11,9 @@
 // only ever imported on that path, so the real app never loads it.
 
 let transport = null;
+// Maps a vault-relative path to a URL the page can load (images in notes). The real app serves the
+// vault through its `quartz` protocol under /vault/; the mock backend replaces this.
+let vaultUrlFn = (rel) => new URL("vault/" + rel.split("/").map(encodeURIComponent).join("/"), document.baseURI).href;
 let nextId = 0;
 const pending = new Map();
 const listeners = new Map();
@@ -35,7 +38,17 @@ export async function init() {
   } else {
     const mock = await import("../dev/mock-backend.js");
     transport = mock.createMockBackend(receive);
+    if (mock.vaultUrl) vaultUrlFn = mock.vaultUrl;
   }
+}
+
+/**
+ * URL of a file of the open vault, for <img src>. Built relative to the page's own address (not
+ * `location.origin`, which some webviews report as "null" for custom schemes), so it is
+ * quartz://localhost/vault/... on Linux and macOS and http://quartz.localhost/vault/... on Windows.
+ */
+export function vaultUrl(rel) {
+  return vaultUrlFn(rel);
 }
 
 /** request("vault.open", { path }) -> Promise of the result; rejects with Error(message) on failure. */
