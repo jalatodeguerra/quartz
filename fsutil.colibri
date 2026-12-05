@@ -1,0 +1,21 @@
+// Small file helpers shared by the config and the vault code.
+import fs
+import path
+
+/// Writes `text` to `file` so that a crash or a full disk never leaves half a file behind: the text
+/// goes to a temporary file in the same folder (the same file system), which then replaces `file`
+/// by a rename. The folder of `file` is created when it is missing.
+pub fn write_atomic(file: str, text: str) -> Result[()] {
+    if let some(dir) = path.parent(file) {
+        if dir != "" {
+            fs.create_dir(dir)?
+        }
+    }
+    let tmp = file + ".tmp"
+    fs.write(tmp, text)?
+    fs.rename(tmp, file) or |e| {
+        let _ = fs.remove(tmp)
+        return err(e)
+    }
+    return ok(())
+}

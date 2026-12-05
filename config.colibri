@@ -1,0 +1,214 @@
+// The app's own files: where they live, the global settings and the list of recent vaults.
+//
+// `<config dir>/config.json` is `{"settings": Settings, "recent": [{"path", "name", "opened_at"}]}`.
+// Reading it never fails: a missing or damaged file means the defaults and an empty list.
+import fsutil
+import fs
+import json
+import os
+import path
+
+/// How many vaults the recent list keeps.
+const MAX_RECENT = 10
+const MIN_FONT_SIZE = 8
+const MAX_FONT_SIZE = 40
+
+/// The global settings. The field names are the keys the page uses.
+struct Settings {
+    theme: str = "dark"
+    font_size: int = 16
+    open_last_vault: bool = true
+    readable_line_length: bool = true
+    show_line_numbers: bool = false
+}
+
+/// One entry of the recent list, as stored.
+struct Recent {
+    path: str
+    name: str
+    opened_at: float
+}
+
+/// A recent vault as the page sees it: `exists` is looked up when asked.
+struct RecentView {
+    path: str
+    name: str
+    opened_at: float
+    exists: bool
+}
+
+/// The folder for the app's own files: `QUARTZ_CONFIG_DIR` when set (the tests and the self-test
+/// use it), else `%APPDATA%\Quartz` on Windows, else `$XDG_CONFIG_HOME/quartz` or `~/.config/quartz`.
+pub fn config_dir() -> str {
+    if let some(dir) = os.env("QUARTZ_CONFIG_DIR") {
+        if dir != "" {
+            return dir
+        }
+    }
+    if os.platform() == "windows" {
+        if let some(appdata) = os.env("APPDATA") {
+            if appdata != "" {
+                return path.join(path.from_native(appdata), "Quartz")
+            }
+        }
+        if let some(home) = os.env("USERPROFILE") {
+            return path.join(path.from_native(home), "AppData/Roaming/Quartz")
+        }
+    }
+    if let some(xdg) = os.env("XDG_CONFIG_HOME") {
+        if xdg != "" {
+            return path.join(xdg, "quartz")
+        }
+    }
+    if let some(home) = os.env("HOME") {
+        if home != "" {
+            return path.join(home, ".config/quartz")
+        }
+    }
+    return path.join(os.temp_dir(), "quartz-config")
+}
+
+fn config_file() -> str => path.join(config_dir(), "config.json")
+
+/// What `apply` accepts for each key, for the error message.
+const KEYS = ["theme", "font_size", "open_last_vault", "readable_line_length", "show_line_numbers"]
+
+/// `settings` with `key` set to `value`. Unknown keys, values of the wrong type and values out of
+/// range are errors: nothing is changed (the settings are a value, a copy is returned).
+pub fn apply(settings: Settings, key: str, value: json.Value) -> Result[Settings] {
+    let mut s = settings
+    if key == "theme" {
+        let theme = value.as_str() or { return err(error("`theme` must be \"dark\" or \"light\"")) }
+        if theme != "dark" && theme != "light" {
+            return err(error("`theme` must be \"dark\" or \"light\", not \"{theme}\""))
+        }
+        s.theme = theme
+    } else if key == "font_size" {
+        let n = value.as_int() or { return err(error("`font_size` must be a whole number")) }
+        if n < MIN_FONT_SIZE || n > MAX_FONT_SIZE {
+            return err(error("`font_size` must be between {MIN_FONT_SIZE} and {MAX_FONT_SIZE}"))
+        }
+        s.font_size = n
+    } else if key == "open_last_vault" {
+        s.open_last_vault = value.as_bool() or {
+            return err(error("`open_last_vault` must be true or false"))
+        }
+    } else if key == "readable_line_length" {
+        s.readable_line_length = value.as_bool() or {
+            return err(error("`readable_line_length` must be true or false"))
+        }
+    } else if key == "show_line_numbers" {
+        s.show_line_numbers = value.as_bool() or {
+            return err(error("`show_line_numbers` must be true or false"))
+        }
+    } else {
+        return err(error("unknown setting `{key}` (known: {KEYS.join(", ")})"))
+    }
+    return ok(s)
+}
+
+/// The settings document: `{"settings": {...}}` as a `Value`, read leniently. A key that is not
+/// valid is skipped, so one bad entry does not reset the others.
+fn settings_from(doc: json.Value) -> Settings {
+    let mut s = Settings {}
+    let section = doc.get("settings") or { return s }
+    for key in section.keys() {
+        let value = section.get(key) or { continue }
+        s = apply(s, key, value) or s
+    }
+    return s
+}
+
+/// Everything in `config.json`.
+pub class Config {
+    settings: Settings
+    recent: List[Recent]
+}
+
+/// Reads `config.json`; defaults when it is missing or not valid.
+pub fn load() -> Config {
+    let text = fs.read(config_file()) or { return Config { settings: Settings {}, recent: [] } }
+    let doc = json.parse(text) or { return Config { settings: Settings {}, recent: [] } }
+    let mut recent: List[Recent] = []
+    if let some(list) = doc.get("recent") {
+        let items = list.to_json() or "[]"
+        recent = json.decode[List[Recent]](items) or []
+    }
+    return Config { settings: settings_from(doc), recent: normalize(recent) }
+}
+
+struct Stored {
+    settings: Settings
+    recent: List[Recent]
+}
+
+/// Writes `config.json` (atomically).
+pub fn save(config: Config) -> Result[()] {
+    let text = json.pretty(Stored { settings: config.settings, recent: config.recent })?
+    return fsutil.write_atomic(config_file(), text + "\n")
+}
+
+/// The form of a vault path that is compared: `/` separators, no trailing slash, and lower case
+/// on Windows, whose file names do not care about case.
+pub fn path_key(p: str) -> str {
+    let mut k = path.from_native(p)
+    while k.len() > 1 && k.ends_with("/") {
+        k = k[0..k.len() - 1]
+    }
+    if os.platform() == "windows" {
+        k = k.to_lower()
+    }
+    return k
+}
+
+/// The list without repeated paths (the first, newest, entry wins) and at most MAX_RECENT long.
+fn normalize(recent: List[Recent]) -> List[Recent] {
+    let seen = Set[str]()
+    let out: List[Recent] = []
+    for r in recent {
+        let k = path_key(r.path)
+        if seen.contains(k) || out.len() >= MAX_RECENT {
+            continue
+        }
+        seen.add(k)
+        out.push(r)
+    }
+    return out
+}
+
+/// The name shown for a vault: the last part of its path.
+pub fn vault_name(p: str) -> str {
+    let clean = path.from_native(p)
+    let mut trimmed = clean
+    while trimmed.len() > 1 && trimmed.ends_with("/") {
+        trimmed = trimmed[0..trimmed.len() - 1]
+    }
+    return path.file_name(trimmed) or trimmed
+}
+
+/// `recent` with `vault_path` moved (or put) first, opened at `now`. Newest first, no repeats, at
+/// most MAX_RECENT.
+pub fn recent_add(recent: List[Recent], vault_path: str, now: float) -> List[Recent] {
+    let entry = Recent { path: vault_path, name: vault_name(vault_path), opened_at: now }
+    let all = [entry]
+    all.extend(recent)
+    return normalize(all)
+}
+
+/// `recent` without `vault_path`.
+pub fn recent_remove(recent: List[Recent], vault_path: str) -> List[Recent] {
+    let k = path_key(vault_path)
+    return recent.filter(fn(r) => path_key(r.path) != k)
+}
+
+/// The recent list for the page, with `exists` looked up now.
+pub fn recent_views(recent: List[Recent]) -> List[RecentView] {
+    return recent.map(
+        fn(r) => RecentView {
+            path: r.path,
+            name: r.name,
+            opened_at: r.opened_at,
+            exists: fs.is_dir(path.from_native(r.path)),
+        },
+    )
+}

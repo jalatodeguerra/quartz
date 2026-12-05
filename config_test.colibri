@@ -1,0 +1,135 @@
+// Settings, the recent list and the config file. QUARTZ_CONFIG_DIR keeps these tests away from the
+// real config.
+import config
+import fs
+import json
+import os
+import path
+
+fn val(text: str) -> json.Value => json.parse(text).expect("json")
+
+fn entry(p: str, at: float) -> config.Recent {
+    return config.Recent { path: p, name: config.vault_name(p), opened_at: at }
+}
+
+test "the defaults" {
+    let s = config.Settings {}
+    assert_eq(s.theme, "dark")
+    assert_eq(s.font_size, 16)
+    assert(s.open_last_vault)
+    assert(s.readable_line_length)
+    assert(!s.show_line_numbers)
+    assert_eq(
+        json.encode(s).expect("json"),
+        r#"{"theme":"dark","font_size":16,"open_last_vault":true,"readable_line_length":true,"show_line_numbers":false}"#,
+    )
+}
+
+test "valid settings are applied, and the original is untouched" {
+    let s = config.Settings {}
+    let t = config.apply(s, "theme", val("\"light\"")).expect("theme")
+    assert_eq(t.theme, "light")
+    assert_eq(s.theme, "dark")
+    assert_eq(config.apply(s, "font_size", val("20")).expect("size").font_size, 20)
+    assert(!config.apply(s, "open_last_vault", val("false")).expect("b").open_last_vault)
+    assert(!config.apply(s, "readable_line_length", val("false")).expect("b").readable_line_length)
+    assert(config.apply(s, "show_line_numbers", val("true")).expect("b").show_line_numbers)
+}
+
+test "invalid settings are refused" {
+    let s = config.Settings {}
+    assert(config.apply(s, "theme", val("\"blue\"")).is_err())
+    assert(config.apply(s, "theme", val("1")).is_err())
+    assert(config.apply(s, "font_size", val("\"big\"")).is_err())
+    assert(config.apply(s, "font_size", val("16.5")).is_err())
+    assert(config.apply(s, "font_size", val("2")).is_err())
+    assert(config.apply(s, "font_size", val("500")).is_err())
+    assert(config.apply(s, "show_line_numbers", val("\"yes\"")).is_err())
+    assert(config.apply(s, "open_last_vault", val("null")).is_err())
+    assert(config.apply(s, "nope", val("1")).is_err())
+    assert(config.apply(s, "", val("1")).is_err())
+}
+
+test "the recent list is newest first, without repeats, at most 10" {
+    let mut r: List[config.Recent] = []
+    r = config.recent_add(r, "/v/a", 1.0)
+    r = config.recent_add(r, "/v/b", 2.0)
+    r = config.recent_add(r, "/v/c", 3.0)
+    assert_eq(r.map(fn(x) => x.name), ["c", "b", "a"])
+    r = config.recent_add(r, "/v/a", 4.0)
+    assert_eq(r.map(fn(x) => x.name), ["a", "c", "b"])
+    assert_eq(r[0].opened_at, 4.0)
+    r = config.recent_add(r, "/v/a/", 5.0)
+    assert_eq(r.len(), 3)
+    for i in 0..15 {
+        r = config.recent_add(r, "/v/n{i}", 10.0 + float(i))
+    }
+    assert_eq(r.len(), 10)
+    assert_eq(r[0].name, "n14")
+    assert_eq(r[9].name, "n5")
+}
+
+test "recent entries are removed by path" {
+    let r = [entry("/v/a", 3.0), entry("/v/b", 2.0), entry("/v/c", 1.0)]
+    assert_eq(config.recent_remove(r, "/v/b").map(fn(x) => x.name), ["a", "c"])
+    assert_eq(config.recent_remove(r, "/v/zzz").len(), 3)
+}
+
+test "vault names" {
+    assert_eq(config.vault_name("/home/me/Notes"), "Notes")
+    assert_eq(config.vault_name("/home/me/Notes/"), "Notes")
+    if os.platform() == "windows" {
+        assert_eq(config.vault_name("C:\\Users\\me\\My Vault"), "My Vault")
+    }
+}
+
+test "recent views say whether the folder exists" {
+    let dir = fs.make_temp_dir("quartz-test-").expect("temp")
+    defer fs.remove_tree(dir).expect("cleanup")
+    let views = config.recent_views([entry(dir, 1.0), entry(path.join(dir, "gone"), 2.0)])
+    assert(views[0].exists)
+    assert(!views[1].exists)
+}
+
+test "the config dir comes from QUARTZ_CONFIG_DIR" {
+    os.set_env("QUARTZ_CONFIG_DIR", "/tmp/somewhere/quartz-cfg")
+    assert_eq(config.config_dir(), "/tmp/somewhere/quartz-cfg")
+}
+
+test "the config round trips through the file, and a damaged file gives defaults" {
+    let dir = fs.make_temp_dir("quartz-test-").expect("temp")
+    defer fs.remove_tree(dir).expect("cleanup")
+    let cfg = path.join(dir, "inner/cfg")
+    os.set_env("QUARTZ_CONFIG_DIR", cfg)
+    let fresh = config.load()
+    assert_eq(fresh.settings.theme, "dark")
+    assert(fresh.recent.is_empty())
+
+    let mut s = config.Settings {}
+    s.theme = "light"
+    s.font_size = 22
+    config
+        .save(config.Config { settings: s, recent: [entry("/v/a", 1.5), entry("/v/b", 2.5)] })
+        .expect("save")
+    assert(!fs.exists(path.join(cfg, "config.json.tmp")), "no temp file is left")
+    let back = config.load()
+    assert_eq(back.settings, s)
+    assert_eq(back.recent.map(fn(x) => x.path), ["/v/a", "/v/b"])
+    assert_eq(back.recent[1].opened_at, 2.5)
+
+    // A bad value keeps the others; unknown keys are ignored.
+    fs
+        .write(
+            path.join(cfg, "config.json"),
+            r#"{"settings":{"theme":"pink","font_size":18,"extra":1},"recent":[]}"#,
+        )
+        .expect("write")
+    let mixed = config.load()
+    assert_eq(mixed.settings.theme, "dark")
+    assert_eq(mixed.settings.font_size, 18)
+
+    fs.write(path.join(cfg, "config.json"), "{{ broken").expect("write")
+    assert_eq(config.load().settings, config.Settings {})
+    fs.write(path.join(cfg, "config.json"), r#"{"recent":[{"path":1}]}"#).expect("write")
+    assert(config.load().recent.is_empty())
+}

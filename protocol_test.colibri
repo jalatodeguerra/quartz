@@ -1,0 +1,226 @@
+// The request dispatch, with no window. QUARTZ_CONFIG_DIR points every test at a scratch folder.
+import fs
+import json
+import os
+import path
+import protocol
+
+/// A fresh app on a scratch config folder, and the folder (to remove).
+fn fresh(selftest: bool) -> (protocol.App, str) {
+    let dir = fs.make_temp_dir("quartz-test-").expect("temp")
+    os.set_env("QUARTZ_CONFIG_DIR", path.join(dir, "cfg"))
+    return (protocol.new_app(selftest), dir)
+}
+
+fn call(app: protocol.App, text: str) -> json.Value {
+    return json.parse(protocol.handle(app, text)).expect("the answer is JSON")
+}
+
+fn field(v: json.Value, key: str) -> json.Value => v.get(key) or json.Value.null()
+
+fn request(id: int, method: str, params: str) -> str {
+    return "{{\"id\":{id},\"method\":\"{method}\",\"params\":" + params + "}}"
+}
+
+fn make_vault(dir: str) -> str {
+    let root = path.join(dir, "My Vault")
+    fs.create_dir(path.join(root, "Projects")).expect("dirs")
+    fs.write(path.join(root, "Welcome.md"), "Welcome to Quartz").expect("note")
+    fs.write(path.join(root, "Projects/a.md"), "a").expect("note")
+    fs.write(path.join(root, ".hidden"), "").expect("hidden")
+    return root
+}
+
+test "an unknown method is an error answer that echoes the id" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let a = call(app, request(7, "no.such", "{{}}"))
+    assert_eq(field(a, "id").as_int(), some(7))
+    assert(field(a, "error").as_str().expect("an error text").contains("no.such"))
+    assert(a.get("ok").is_none())
+}
+
+test "bad requests never crash" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    for text in [
+        "",
+        "not json",
+        "[]",
+        "42",
+        "null",
+        "{{}}",
+        r#"{"id":1}"#,
+        r#"{"id":1,"method":5}"#,
+    ] {
+        let a = call(app, text)
+        assert(a.get("error").is_some(), "no error for: {text}")
+        assert(a.get("ok").is_none())
+    }
+    let a = call(app, r#"{"id":3,"method":"vault.open","params":[1]}"#)
+    assert_eq(field(a, "id").as_int(), some(3))
+    assert(a.get("error").is_some())
+    // A string id is echoed as it came.
+    let s = call(app, r#"{"id":"abc","method":"nope","params":{}}"#)
+    assert_eq(field(s, "id").as_str(), some("abc"))
+}
+
+test "missing and wrong parameters are errors" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    assert(call(app, request(1, "vault.open", "{{}}")).get("error").is_some())
+    assert(call(app, request(2, "vault.open", r#"{"path":5}"#)).get("error").is_some())
+    assert(call(app, request(3, "vault.open", r#"{"path":"relative/dir"}"#)).get("error").is_some())
+    assert(
+        call(app, request(4, "vault.open", r#"{"path":"/no/such/folder/anywhere"}"#))
+            .get("error")
+            .is_some(),
+    )
+    assert(call(app, request(5, "settings.set", r#"{"key":"theme"}"#)).get("error").is_some())
+    assert(call(app, request(6, "settings.set", r#"{"value":"light"}"#)).get("error").is_some())
+    assert(call(app, request(7, "recent.remove", "{{}}")).get("error").is_some())
+    assert(
+        call(app, request(8, "selftest.done", r#"{"ok":true}"#)).get("error").is_some(),
+        "not in self-test mode",
+    )
+}
+
+test "vault methods need an open vault" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    for m in ["vault.tree", "note.read", "workspace.save"] {
+        let a = call(app, request(1, m, r#"{"path":"a.md"}"#))
+        assert(field(a, "error").as_str().expect("an error").contains("no vault"), m)
+    }
+}
+
+test "app.ready on a clean config" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let r = field(call(app, request(0, "app.ready", "{{}}")), "ok")
+    assert_eq(field(r, "version").as_str(), some("0.2.0"))
+    assert_eq(field(field(r, "settings"), "theme").as_str(), some("dark"))
+    assert_eq(field(r, "recent").len(), 0)
+    assert(field(r, "vault").is_null())
+    assert(field(r, "selftest").is_null())
+}
+
+test "opening a vault returns the tree and remembers it" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = make_vault(dir)
+    let a = call(app, request(1, "vault.open", path_params(root)))
+    let v = field(a, "ok")
+    assert_eq(field(v, "name").as_str(), some("My Vault"))
+    assert_eq(field(v, "path").as_str(), some(root))
+    assert(field(v, "workspace").is_null())
+    let tree = field(v, "tree").as_list().expect("tree")
+    assert_eq(tree.map(fn(n) => (field(n, "name").as_str() or "")), ["Projects", "Welcome.md"])
+    assert(fs.is_dir(path.join(root, ".colibri")))
+
+    let t = call(app, request(2, "vault.tree", "{{}}"))
+    assert_eq(field(field(t, "ok"), "tree").len(), 2)
+
+    let n = field(call(app, request(3, "note.read", r#"{"path":"Welcome.md"}"#)), "ok")
+    assert_eq(field(n, "text").as_str(), some("Welcome to Quartz"))
+    assert_eq(field(n, "path").as_str(), some("Welcome.md"))
+    assert(field(n, "mtime").as_float().expect("mtime") > 0.0)
+    assert(call(app, request(4, "note.read", r#"{"path":"../x"}"#)).get("error").is_some())
+    assert(call(app, request(5, "note.read", r#"{"path":"Projects"}"#)).get("error").is_some())
+
+    // It is in the recent list, saved to disk, and a new app picks it up.
+    let ready = field(call(app, request(6, "app.ready", "{{}}")), "ok")
+    assert_eq(field(field(ready, "vault"), "name").as_str(), some("My Vault"))
+    let recent = field(ready, "recent").as_list().expect("recent")
+    assert_eq(recent.len(), 1)
+    assert_eq(field(recent[0], "exists").as_bool(), some(true))
+    let again = protocol.new_app(false)
+    protocol.boot(again, none)
+    assert_eq(again.current.expect("last vault reopened").path, root)
+
+    // Closing goes back to no vault.
+    assert(field(call(app, request(7, "vault.close", "{{}}")), "ok").is_null())
+    assert(call(app, request(8, "vault.tree", "{{}}")).get("error").is_some())
+}
+
+test "open_last_vault off keeps the welcome screen" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = make_vault(dir)
+    protocol.open_vault(app, root).expect("open")
+    let s = call(app, request(1, "settings.set", r#"{"key":"open_last_vault","value":false}"#))
+    assert_eq(field(field(s, "ok"), "open_last_vault").as_bool(), some(false))
+    let again = protocol.new_app(false)
+    protocol.boot(again, none)
+    assert(again.current.is_none())
+}
+
+test "settings.set returns the full settings and persists them" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let a = call(app, request(1, "settings.set", r#"{"key":"theme","value":"light"}"#))
+    let s = field(a, "ok")
+    assert_eq(field(s, "theme").as_str(), some("light"))
+    assert_eq(field(s, "font_size").as_int(), some(16))
+    assert_eq(protocol.new_app(false).settings.theme, "light")
+    let bad = call(app, request(2, "settings.set", r#"{"key":"theme","value":"blue"}"#))
+    assert(bad.get("error").is_some())
+    assert_eq(app.settings.theme, "light")
+    assert(
+        call(app, request(3, "settings.set", r#"{"key":"bogus","value":1}"#))
+            .get("error")
+            .is_some(),
+    )
+}
+
+test "recent.remove" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = make_vault(dir)
+    protocol.open_vault(app, root).expect("open")
+    let a = call(app, request(1, "recent.remove", path_params(root)))
+    assert_eq(field(field(a, "ok"), "recent").len(), 0)
+    assert_eq(protocol.new_app(false).recent.len(), 0)
+}
+
+test "workspace.save is stored in the vault and comes back on open" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = make_vault(dir)
+    protocol.open_vault(app, root).expect("open")
+    let ws = r#"{"tabs":["Welcome.md"],"active":"Welcome.md","left_width":240,"right_width":300,"left_open":true,"right_open":false,"expanded":["Projects"]}"#
+    assert(field(call(app, request(1, "workspace.save", ws)), "ok").is_null())
+    assert(fs.is_file(path.join(root, ".colibri/workspace.json")))
+    let v = field(call(app, request(2, "vault.open", path_params(root))), "ok")
+    assert_eq(field(field(v, "workspace"), "left_width").as_int(), some(240))
+    assert_eq(field(field(v, "workspace"), "active").as_str(), some("Welcome.md"))
+    let bad = r#"{"tabs":["../evil.md"],"active":null,"left_width":240,"right_width":300,"left_open":true,"right_open":false,"expanded":[]}"#
+    assert(call(app, request(3, "workspace.save", bad)).get("error").is_some())
+}
+
+test "the self-test gets a note to open and reports through selftest.done" {
+    let (app, dir) = fresh(true)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let r = field(call(app, request(0, "app.ready", "{{}}")), "ok")
+    assert_eq(field(field(r, "selftest"), "note").as_str(), some("Welcome.md"))
+    assert(!app.done)
+    assert(call(app, request(1, "selftest.done", "{{}}")).get("error").is_some())
+    assert(
+        field(
+            call(app, request(2, "selftest.done", r#"{"ok":false,"detail":"boom"}"#)),
+            "ok",
+        ).is_null(),
+    )
+    assert(app.done)
+    assert(!app.done_ok)
+    assert_eq(app.done_detail, "boom")
+}
+
+test "events are queued as event envelopes" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    protocol.push_event(app, "file.changed", r#"{"path":"a.md"}"#)
+    assert_eq(app.events, [r#"{"event":"file.changed","data":{"path":"a.md"}}"#])
+}
+
+fn path_params(p: str) -> str => "{{\"path\":" + json.encode(p).expect("json") + "}}"

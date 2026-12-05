@@ -1,0 +1,213 @@
+// A vault is a folder of notes. This module checks the paths the page sends, lists the folder as a
+// tree, reads notes, and keeps the vault's own files in `<vault>/.colibri/`.
+//
+// Paths inside a vault are written `Projects/Quartz/ideas.md`: relative, `/` separators. The path
+// of the vault itself is absolute and only appears in `open`.
+import config
+import fs
+import fsutil
+import json
+import path
+
+/// How deep the tree goes before it stops listing (a guard against a loop of links).
+const MAX_DEPTH = 40
+
+/// An open vault.
+pub class Vault {
+    /// The folder as the page gave it (shown back to the page unchanged).
+    path: str
+    name: str
+}
+
+/// One entry of the tree. `children` is empty for files.
+pub struct Node {
+    name: str
+    path: str
+    kind: str
+    ext: str
+    children: List[Node]
+}
+
+/// The text of a note, for `note.read`.
+pub struct Note {
+    path: str
+    text: str
+    mtime: float
+}
+
+/// The state of the page's workspace, kept per vault in `.colibri/workspace.json`.
+pub struct Workspace {
+    tabs: List[str] = []
+    active: str? = none
+    left_width: int = 260
+    right_width: int = 280
+    left_open: bool = true
+    right_open: bool = false
+    expanded: List[str] = []
+}
+
+/// Checks a path that comes from the page and gives it back unchanged. It must be relative to the
+/// vault, written with `/`, and made of real names: no empty parts (so no leading, trailing or
+/// doubled slash), no `.` or `..`, no backslash, no NUL, no drive letter (`:`).
+pub fn validate_rel(p: str) -> Result[str] {
+    if p == "" {
+        return err(error("the path is empty"))
+    }
+    if p.contains("\0") {
+        return err(error("the path has a NUL character"))
+    }
+    if p.contains("\\") {
+        return err(error("the path must use `/`, not `\\`: `{p}`"))
+    }
+    if p.contains(":") {
+        return err(error("the path must not contain `:`: `{p}`"))
+    }
+    if p.starts_with("/") {
+        return err(error("the path must be relative to the vault: `{p}`"))
+    }
+    for part in p.split("/") {
+        if part == "" {
+            return err(error("the path has an empty part: `{p}`"))
+        }
+        if part == "." || part == ".." {
+            return err(error("the path must not contain `{part}`: `{p}`"))
+        }
+    }
+    return ok(p)
+}
+
+fn join_rel(dir: str, name: str) -> str {
+    if dir == "" {
+        return name
+    }
+    return dir + "/" + name
+}
+
+/// The entries of the folder `abs` (whose vault-relative path is `rel`, `""` for the vault itself):
+/// folders first, then files, each group by name without regard to case. Names that start with `.`
+/// are left out, and so is what cannot be read or is a link to a folder (it could lead back up).
+pub fn list_dir(abs: str, rel: str, depth: int) -> Result[List[Node]] {
+    let names = fs.list(abs)?
+    let out: List[Node] = []
+    for name in names {
+        if name.starts_with(".") {
+            continue
+        }
+        let full = path.join(abs, name)
+        let info = fs.stat(full) or { continue }
+        let mut kind = info.kind
+        if kind == "symlink" {
+            let target = fs.stat_follow(full) or { continue }
+            if target.kind == "file" {
+                kind = "file"
+            } else {
+                continue
+            }
+        }
+        let child = join_rel(rel, name)
+        if kind == "dir" {
+            let mut children: List[Node] = []
+            if depth < MAX_DEPTH {
+                // An unreadable folder is shown empty rather than failing the whole tree.
+                children = list_dir(full, child, depth + 1) or []
+            }
+            out.push(Node { name: name, path: child, kind: "folder", ext: "", children: children })
+        } else if kind == "file" {
+            let ext = (path.ext(name) or "").to_lower()
+            out.push(Node { name: name, path: child, kind: "file", ext: ext, children: [] })
+        }
+    }
+    out.sort_by_key(fn(n) => (n.kind == "file", n.name.to_lower(), n.name))
+    return ok(out)
+}
+
+/// The tree of a vault folder.
+pub fn tree(root: str) -> Result[List[Node]] => list_dir(path.from_native(root), "", 0)
+
+/// A node as the page wants it: `children` only for folders.
+pub fn node_value(n: Node) -> json.Value {
+    let m = Map[str, json.Value]()
+    m["name"] = json.Value.str(n.name)
+    m["path"] = json.Value.str(n.path)
+    m["kind"] = json.Value.str(n.kind)
+    m["ext"] = json.Value.str(n.ext)
+    if n.kind == "folder" {
+        m["children"] = nodes_value(n.children)
+    }
+    return json.Value.map(m)
+}
+
+pub fn nodes_value(nodes: List[Node]) -> json.Value {
+    return json.Value.list(nodes.map(fn(n) => node_value(n)))
+}
+
+fn state_dir(v: Vault) -> str => path.join(path.from_native(v.path), ".colibri")
+
+fn workspace_file(v: Vault) -> str => path.join(state_dir(v), "workspace.json")
+
+/// Opens a vault: the folder must exist, and its `.colibri/` folder is created when missing.
+pub fn open(vault_path: str) -> Result[Vault] {
+    let root = path.from_native(vault_path)
+    if !fs.is_dir(root) {
+        return err(error("`{vault_path}` is not a folder"))
+    }
+    fs
+        .create_dir(path.join(root, ".colibri"))
+        .context("cannot create `.colibri` in `{vault_path}`")?
+    return ok(Vault { path: vault_path, name: config.vault_name(vault_path) })
+}
+
+/// Reads a note. Only files, and only text: a file that is not UTF-8 is an error.
+pub fn read_note(v: Vault, rel: str) -> Result[Note] {
+    validate_rel(rel)?
+    let full = path.join(path.from_native(v.path), rel)
+    let info = fs.stat_follow(full).context("cannot read `{rel}`")?
+    if info.kind != "file" {
+        return err(error("`{rel}` is not a file"))
+    }
+    let text = fs.read(full) or |e| {
+        if e.is[fs.Error]() && e.as[fs.Error]() == some(fs.Error.InvalidData) {
+            return err(error("`{rel}` is not a text file"))
+        }
+        return err(e.context("cannot read `{rel}`"))
+    }
+    return ok(Note { path: rel, text: text, mtime: info.modified })
+}
+
+/// Checks a workspace that came from the page: every path in it must be valid.
+pub fn check_workspace(ws: Workspace) -> Result[Workspace] {
+    for t in ws.tabs {
+        validate_rel(t)?
+    }
+    for e in ws.expanded {
+        validate_rel(e)?
+    }
+    if let some(a) = ws.active {
+        validate_rel(a)?
+    }
+    return ok(ws)
+}
+
+/// Reads a workspace out of a JSON document and checks it.
+pub fn parse_workspace(doc: json.Value) -> Result[Workspace] {
+    let ws = json.decode[Workspace](doc.to_json()?).context("not a workspace")?
+    return check_workspace(ws)
+}
+
+pub fn save_workspace(v: Vault, ws: Workspace) -> Result[()] {
+    return fsutil.write_atomic(workspace_file(v), json.pretty(ws)? + "\n")
+}
+
+/// The saved workspace, or none when there is none or it cannot be read.
+pub fn load_workspace(v: Vault) -> Workspace? {
+    let text = fs.read(workspace_file(v)) or {
+        return none
+    }
+    let doc = json.parse(text) or {
+        return none
+    }
+    let ws = parse_workspace(doc) or {
+        return none
+    }
+    return some(ws)
+}
