@@ -3,11 +3,46 @@
 A lightweight, Obsidian-like markdown editor for Windows, written mostly in
 [Colibri](https://github.com/jalatodeguerra/Colibri) with a small Rust shell that owns the window.
 
-Milestone 3 makes it an editor: a window with a file tree, tabs and settings over a vault (a folder of
-notes), notes you can edit and save, and files you can create, rename, move and delete. Colibri is the
-backend; the page in `ui/` is the front end.
+Colibri is the backend; the page in `ui/` is the front end.
 
-Milestone 4 adds live preview and editing helpers, and milestone 5 links between notes (both below).
+## What Quartz does (v1)
+
+- **Vaults**: open any folder of notes as a vault; recent vaults on the start screen; the last one reopens on start.
+- **Files**: a file tree with drag and drop, tabs, new notes and folders, rename, move, delete (to the vault's
+  `.trash`), reveal in the file manager. Outside changes show up within a moment (the vault is watched).
+- **Editing**: notes are edited with CodeMirror and saved by themselves (atomically, never over a newer file on
+  disk: a conflict keeps your text as a copy). Markdown with a **live preview**: headings, emphasis, links, task
+  boxes, callouts, tables, pictures and highlighted code blocks drawn in place; `/` menu, auto-closing pairs, list
+  helpers, folding, an outline.
+- **Links**: `[[wikilinks]]` with completion, backlinks and outgoing links, links rewritten on rename or move,
+  back and forward.
+- **Search**: full-text search of the whole vault (`Ctrl+Shift+F`) with phrases, exclusions and `path:`, `file:`,
+  `tag:` filters; results by note with the matching lines.
+- **Tags**: `#tag`, `#nested/tags` and front matter `tags:`; pills in the note, `#` completion, a tag tree with counts.
+- **Command palette** (`Ctrl+P`): every action by name, recently used first; the hotkeys are listed in Settings.
+- Dark and light themes; settings for font size, line length, line numbers, live preview and more. Your notes stay
+  plain `.md` files; nothing leaves your computer.
+
+### Hotkeys
+
+| key | action |
+|---|---|
+| `Ctrl+P` | command palette |
+| `Ctrl+O` | quick switcher (open a note by name) |
+| `Ctrl+Shift+F` | search all notes |
+| `Ctrl+N` | new note |
+| `F2` | rename the note |
+| `Ctrl+S` | save now |
+| `Ctrl+W` | close tab |
+| `Ctrl+E` | toggle live preview |
+| `Ctrl+Shift+L` / `Ctrl+Shift+R` | toggle the left / right panel |
+| `Alt+Left` / `Alt+Right` | back / forward (the mouse buttons work too) |
+| `Ctrl+F` | find in the note |
+| `Ctrl+,` | settings |
+| `Esc` | close a dialog; in the search box, back to the note |
+
+Everything else (new folder, move, delete, reveal, fold all, insert table, toggle theme, open or close a vault ...)
+is in the palette, and Settings > Hotkeys lists every command that has a key.
 
 ## How it fits together
 
@@ -24,7 +59,8 @@ Milestone 4 adds live preview and editing helpers, and milestone 5 links between
   `<vault>/.colibri/workspace.json`; `config.colibri` holds the settings, the recent vaults and the
   config folder; `fileops.colibri` saves notes and creates, renames, moves and trashes entries;
   `changes.colibri` decides which watcher reports are news; `links.colibri` is the link index (who links
-  to whom, completion, rewriting links on rename); `fsutil.colibri` writes files atomically
+  to whom, completion, rewriting links on rename); `search.colibri` holds the text and tags of the notes for
+  full-text search (`tags.colibri` reads the tags); `fsutil.colibri` writes files atomically
   (`<name>.quartz-tmp`, then rename).
 - `ui/` is the page, served to the WebView from disk through a `quartz` protocol.
 - `sample-vault/` is a small vault for trying the app and for the self-test.
@@ -94,6 +130,26 @@ below do).
   path, markdown links get the new relative path (URL-encoded); the relative links of a moved note are fixed too.
   Unsaved notes are saved first, the rewritten files are written atomically, and open notes reload.
 
+## Search, tags and the palette
+
+- **Search** (`Ctrl+Shift+F`, or the search button in the title bar) shows the search pane in the left panel. The
+  index lives in memory in `search.colibri` and is fed by the same reads as the link index (built in the
+  background when the vault opens; saves, new notes, renames, moves, trashing and outside changes keep it current).
+  Query syntax: `word another` (every word must be in the note's text or name, without regard to case or accents),
+  `"exact phrase"`, `-exclude`, `path:Projects`, `file:name`, `tag:#project` (also `-path:`, `-file:`, `-tag:`).
+  `Aa` matches the case, `ab` whole words. Notes whose name matches come first, then the ones with most matches;
+  each shows up to 5 matching lines (`N more` for the rest), at most 200 notes. A click opens the note at the line
+  and lights up the match; `Enter` in the box opens the first result, the arrow keys walk the results, `Esc` goes
+  back to the note. 5,000 notes are indexed in about 1 s of background work; a query takes 5 to 100 ms
+  (`colibri test . --filter "five thousand" --nocapture` prints the timings).
+- **Tags**: `#tag` and `#parent/child` in a note (letters, digits, `_`, `-`, `/`, at least one non-digit; not in
+  code, links or headings; `#123` is not a tag) and `tags: [a, b]` or a `tags:` list in the front matter. A nested
+  tag counts for its parents. They are pills in live preview (a click searches `tag:#x`), `#` offers the tags of the
+  vault with their counts, and the *Tags* section of the search pane is the tag tree (a click searches).
+- **Command palette** (`Ctrl+P`): every action is registered in `ui/js/commands.js` (id, name, hotkey, `run`);
+  the palette, Settings > Hotkeys and the keyboard handler all read that registry. Fuzzy match on the name, the
+  commands used last first, `Enter` runs, `Esc` or a click outside closes.
+
 ## Editing, saving and outside changes
 
 - A note is saved atomically, and only when the file on disk still has the modification time the page
@@ -145,7 +201,7 @@ On Linux or macOS: `tools/setup.sh`, then `tools/run.sh`.
 
 Copies `sample-vault/` (or the `--vault=` folder) to a temporary folder, opens that copy with a
 throw-away config folder, lets the page drive the app (tree, tabs, panels, settings, quick switcher,
-editing, links and back/forward, file operations, an outside change through the self-test-only `selftest.touch`), and prints
+editing, links and back/forward, search, tags and the command palette, file operations, an outside change through the self-test-only `selftest.touch`), and prints
 `QUARTZ OK` and exits 0. The copy is deleted at the end; the original is never touched. Anything else
 prints `QUARTZ FAILED: reason` and exits 1 (also when the page does not report within 30 s):
 
@@ -158,9 +214,9 @@ Headless on Linux: `xvfb-run -a tools/run.sh --selftest`.
 ## Tests
 
 ```
-colibri test .                    # paths, tree, settings, file operations, own-write logic, the watcher, the link index
+colibri test .                    # paths, tree, settings, file operations, own-write logic, the watcher, the link index, search and tags
 colibri bindings --check          # shell.cbi is up to date
-node tools/ui-smoke.mjs           # the page against the mock backend in headless Chromium (needs `playwright`)
+node tools/ui-smoke.mjs           # the page against the mock backend in headless Chromium (needs `playwright`); screenshots in /tmp/quartz-shots-m6
 ```
 
 The page's CodeMirror bundle (`ui/vendor/`) is built from `tools/ui-vendor/`: `cd tools/ui-vendor && npm install && npm run build`.

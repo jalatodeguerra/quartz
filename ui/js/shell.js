@@ -4,6 +4,7 @@ import { el } from "./dom.js";
 import { icon } from "./icons.js";
 import { toggleLeft, toggleRight, registerToggles } from "./panels.js";
 import { setPane } from "./tree.js";
+import { focusSearch } from "./search.js";
 import { openSettings } from "./settings.js";
 import { goBack, goForward, canBack, canForward } from "./history.js";
 
@@ -11,7 +12,7 @@ export function initShell() {
   const leftBtn = el("button.ic.ic-30", { id: "toggle-left", html: icon("panel-left") });
   leftBtn.addEventListener("click", () => toggleLeft());
   const filesBtn = el("button.ic.ic-30.gap", { id: "pane-files-btn", "aria-label": "Files", title: "Files", html: icon("files"), onclick: () => setPane("files") });
-  const searchBtn = el("button.ic.ic-30", { id: "pane-search-btn", "aria-label": "Search all notes", title: "Search (coming later)", html: icon("search"), onclick: () => setPane("search") });
+  const searchBtn = el("button.ic.ic-30", { id: "pane-search-btn", "aria-label": "Search all notes", title: "Search (Ctrl+Shift+F)", html: icon("search"), onclick: () => focusSearch() });
   document.getElementById("title-left").replaceChildren(leftBtn, filesBtn, searchBtn);
 
   const backBtn = el("button.ic.nav-btn", { id: "nav-back", "aria-label": "Back, Alt+Left", title: "Back (Alt+←)", html: icon("back", 15, "", 2), onclick: () => goBack() });

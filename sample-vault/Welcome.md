@@ -21,3 +21,5 @@ fn main() {
 > A note is just text with a name.
 
 See also [[Ideas]] and [[Reading list]].
+
+#welcome

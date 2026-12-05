@@ -56,7 +56,10 @@ export async function runSelftest({ note }) {
     // 7. Milestone 5: the link index, completion, rewriting links on rename, back and forward.
     await links();
 
-    // 8. Milestone 3: create, edit, autosave, outside change, rename, move, trash.
+    // 8. Milestone 6: full-text search, tags, the # completion and the command palette.
+    await searchTagsPalette();
+
+    // 9. Milestone 3: create, edit, autosave, outside change, rename, move, trash.
     await editAndFiles();
     result = { ok: true, detail: "ui selftest passed" };
   } catch (e) {
@@ -158,6 +161,70 @@ async function links() {
   const again = (await request("links.backlinks", { path: "Books.md" })).backlinks.map((b) => b.path);
   assert(again.includes("Welcome.md") && again.includes("Daily/2025-01-15.md"), "the index should know the new name: " + JSON.stringify(again));
   await waitFor(() => [...document.querySelectorAll("#outgoing .og-item")].some((o) => o.dataset.path === "Books.md"), "the outgoing pane to show Books");
+}
+
+/**
+ * Search and tags of the real backend, then through the UI: a phrase is found on the right line, the tag
+ * filter and the tag list know a nested tag and a front matter one, `#` offers them in the editor, and the
+ * command palette runs "Toggle right panel".
+ */
+async function searchTagsPalette() {
+  const found = await request("search.query", { q: '"across the vault"' });
+  assert(found.total === 1 && found.results[0].path === "Projects/Quartz/Roadmap.md", "the phrase should be found in the roadmap: " + JSON.stringify(found));
+  const hit = found.results[0].matches[0];
+  assert(hit.line === 12 && hit.text === "3. Search across the vault" && JSON.stringify(hit.ranges) === "[[10,26]]", "the match should be on line 12 with its range: " + JSON.stringify(hit));
+  assert(typeof found.took_ms === "number", "search.query reports took_ms");
+  const plain = await request("search.query", { q: "ROADMAP -tag:#idea" });
+  assert(plain.results.length > 0 && plain.results[0].name === "Roadmap" && !plain.results.some((r) => r.path === "Ideas.md"), "a name match comes first and -tag: leaves notes out: " + JSON.stringify(plain.results.map((r) => r.path)));
+  const byTag = await request("search.query", { q: "tag:#project/quartz" });
+  const tagged = byTag.results.map((r) => r.path).sort();
+  assert(JSON.stringify(tagged) === JSON.stringify(["Ideas.md", "Projects/Quartz/Roadmap.md"]), "tag:#project/quartz should find the roadmap and (by the nested tag) Ideas: " + JSON.stringify(tagged));
+  const byFront = await request("search.query", { q: "tag:#journal" });
+  assert(byFront.results.length === 1 && byFront.results[0].path === "Daily/2025-01-16.md", "the front matter tag journal/review should be found by tag:#journal: " + JSON.stringify(byFront.results));
+  const list = await request("tags.list", {});
+  const count = (tag) => (list.find((t) => t.tag === tag) || {}).count;
+  assert(count("project/quartz") === 2 && count("project") === 2 && count("journal/review") === 1 && count("daily") === 1 && count("welcome") === 1, "tags.list should count nested and front matter tags: " + JSON.stringify(list));
+  assert(!list.some((t) => t.tag === "123" || t.tag === "Heading"), "headings and numbers are not tags");
+  const complete = await request("tags.complete", { query: "proj" });
+  assert(complete.length >= 2 && complete[0].tag === "project" && complete.some((t) => t.tag === "project/quartz" && t.count === 2), "tags.complete should rank project first: " + JSON.stringify(complete));
+
+  // The search pane, by the hotkey.
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "F", ctrlKey: true, shiftKey: true, bubbles: true }));
+  const box = await waitFor(() => $("#search-input"), "the search box");
+  assert(document.activeElement === box, "Ctrl+Shift+F should focus the search box");
+  box.value = '"across the vault"';
+  box.dispatchEvent(new Event("input", { bubbles: true }));
+  const line = await waitFor(() => $('#search-results .sr-card[data-path="Projects/Quartz/Roadmap.md"] .sr-line'), "the search result");
+  assert(line.querySelector(".sr-ln").textContent === "12" && line.querySelector("mark").textContent === "across the vault", "the result should show line 12 with the match marked");
+  await waitFor(() => $("#tags-list .tag-row"), "the tags view");
+  line.click();
+  await waitFor(() => shownPath() === "Projects/Quartz/Roadmap.md", "the roadmap to open");
+  await waitFor(() => $(".cm-flash"), "the match to light up");
+  box.value = "";
+  box.dispatchEvent(new Event("input", { bubbles: true }));
+
+  // # completion in the editor.
+  openFile("Daily/2025-01-16.md");
+  await waitFor(() => shownPath() === "Daily/2025-01-16.md" && currentText().includes("Short day"), "the daily note");
+  insertText("\n\nTagged #proj");
+  const popup = await waitFor(() => [...document.querySelectorAll(".cm-tooltip-autocomplete li")].map((li) => li.textContent).filter((t) => t.startsWith("project")).length && $(".cm-tooltip-autocomplete"), "the tag completion popup");
+  assert(popup.textContent.includes("project/quartz") && popup.textContent.includes("2 notes"), "the popup should offer project/quartz with its count: " + popup.textContent);
+  document.querySelector(".cm-content").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+
+  // The command palette: Ctrl+P, type, Enter.
+  const rightOpen = state.rightOpen;
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "p", ctrlKey: true, bubbles: true }));
+  const pal = await waitFor(() => $("#palette-input"), "the command palette");
+  assert($('.dialog[aria-label="Command palette"]') && document.activeElement === pal, "the palette opens with its box focused");
+  pal.value = "toggle right";
+  pal.dispatchEvent(new Event("input", { bubbles: true }));
+  await waitFor(() => $(".pal-item.sel .pal-name") && $(".pal-item.sel .pal-name").textContent === "Toggle right panel", "Toggle right panel to be the first match");
+  pal.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  await waitFor(() => !$(".overlay"), "the palette to close");
+  assert(state.rightOpen === !rightOpen && $("#right").hidden === rightOpen, "the right panel should have toggled");
+  $("#toggle-right").click();
+  assert(state.rightOpen === rightOpen, "the right panel toggles back");
+  $("#pane-files-btn").click();
 }
 
 async function editAndFiles() {

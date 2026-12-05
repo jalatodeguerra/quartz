@@ -8,6 +8,7 @@
 // `outside` helpers (write, create, remove) that change the "disk" behind the UI's back, for tests.
 
 import * as L from "./mock-links.js";
+import * as S from "./mock-search.js";
 
 const SAMPLE = {
   "Welcome.md": "# Welcome to Quartz\n\nQuartz is a small, fast notes app. Your notes are plain **markdown** files in a folder.\n\n- Press `Ctrl+O` to jump to any note\n- Browse the file tree on the left\n- See [[Getting started]] for the basics\n\n> Notes are editable: changes save by themselves.\n",
@@ -61,13 +62,25 @@ export function createMockBackend(deliver) {
   const folders = new Set();
   const trash = new Map();
   for (const [p, text] of Object.entries(SAMPLE)) files.set(p, { text, mtime: MTIME0 });
+  if (!selftest) {
+    // Tags for the search and tag tests (the self-test has its own, below, to match the sample vault).
+    const tagged = {
+      "Inbox.md": (t) => t + "\n#todo\n",
+      "Daily/2026-12-03.md": (t) => "---\ntags: [daily, work/standup]\n---\n" + t,
+      "Daily/2026-12-04.md": (t) => t.trimEnd() + " #daily #work/review\n",
+      "Projects/Quartz/Ideas.md": (t) => t + "\n#idea #project/quartz\n",
+    };
+    for (const [p, f] of Object.entries(tagged)) files.get(p).text = f(files.get(p).text);
+  }
   if (selftest) {
     // The self-test is written for the real sample vault: give the mock the links it relies on.
     const fixtures = {
-      "Welcome.md": "# Welcome to Quartz\n\nLink notes together with wikilinks, like [[Projects/Quartz/Roadmap]] or [[Daily/2025-01-15]].\n\nSee also [[Ideas]] and [[Reading list]].\n",
-      "Ideas.md": "# Ideas\n\nRelated: [[Projects/Quartz/Roadmap]]\n",
+      "Welcome.md": "# Welcome to Quartz\n\nLink notes together with wikilinks, like [[Projects/Quartz/Roadmap]] or [[Daily/2025-01-15]].\n\nSee also [[Ideas]] and [[Reading list]].\n\n#welcome\n",
+      "Ideas.md": "# Ideas\n\nRelated: [[Projects/Quartz/Roadmap]]\n\n#idea #project/quartz/ideas\n",
       "Reading list.md": "# Reading list\n\nBack to [[Welcome]].\n",
       "Daily/2025-01-15.md": "# 2025-01-15\n\n- Wrote the first sketch of the roadmap: [[Projects/Quartz/Roadmap]]\n- Read two chapters from the [[Reading list]]\n",
+      "Daily/2025-01-16.md": "---\ntags: [daily, journal/review]\n---\n# 2025-01-16\n\nShort day. Cleaned up [[Ideas]] and moved two items to the roadmap.\n",
+      "Projects/Quartz/Roadmap.md": "# Quartz roadmap\n\n## Done\n\n- Window and messaging spike\n- App shell: file tree, tabs, settings\n\n## Next\n\n1. Editing with live preview\n2. Saving and a file watcher\n3. Search across the vault\n\n## Later\n\nBacklinks and a graph view. See [[Ideas]].\n\nTags: #project/quartz #roadmap\n",
     };
     for (const [p, text] of Object.entries(fixtures)) files.set(p, { text, mtime: MTIME0 });
   }
@@ -141,6 +154,10 @@ export function createMockBackend(deliver) {
 
   // Events the real backend sends: the watcher echo after our own changes, and outside changes.
   const emit = (event, data) => setTimeout(() => deliver(JSON.stringify({ event, data })), 0);
+  // The real backend says so, a moment later, when the text or the tags of notes changed.
+  let searchTimer = null;
+  const searchSoon = () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => emit("search.changed", {}), 200); };
+  const MUTATING = new Set(["note.write", "note.create", "entry.rename", "entry.move", "entry.trash", "selftest.touch"]);
   const emitTreeSoon = () => setTimeout(() => emit("tree.changed", { tree: buildTree() }), 60);
   function emitChanged(path) {
     const f = files.get(path);
@@ -185,6 +202,19 @@ export function createMockBackend(deliver) {
   const index = () => L.build(files);
 
   const handlers = {
+    "search.query"({ q = "", limit = 0, case: matchCase = false, word = false }) {
+      needVault();
+      if (typeof q !== "string") throw new Error("parameter `q` must be a string");
+      return S.query(files, q, { case: matchCase, word, limit });
+    },
+    "tags.list"() {
+      needVault();
+      return S.tagList(files);
+    },
+    "tags.complete"({ query = "" }) {
+      needVault();
+      return S.tagComplete(files, query);
+    },
     "links.complete"({ query = "", from = "" }) {
       needVault();
       return L.complete(index(), query, from, recentNotes);
@@ -379,11 +409,13 @@ export function createMockBackend(deliver) {
       const f = files.get(path);
       if (f) { f.text = text; f.mtime = nextMtime(); }
       else { files.set(path, { text, mtime: nextMtime() }); emitTreeSoon(); }
+      searchSoon();
       if (!silent) emitChanged(path);
     },
     remove(path) {
       files.delete(path);
       for (const p of [...folders]) if (p === path || p.startsWith(path + "/")) folders.delete(p);
+      searchSoon();
       emitTreeSoon();
     },
   };
@@ -400,6 +432,7 @@ export function createMockBackend(deliver) {
         const fn = handlers[req.method];
         if (!fn) throw new Error("Unknown method: " + req.method);
         reply = { id: req.id, ok: fn(req.params || {}) };
+        if (MUTATING.has(req.method)) searchSoon();
       } catch (e) {
         reply = { id: req.id, error: e.message };
       }

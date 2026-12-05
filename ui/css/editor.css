@@ -109,6 +109,8 @@
 .cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-fence::before { content: "Language"; }
 .cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-link::before { content: "Notes"; }
 .cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-heading::before { content: "Headings"; }
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-tag::before { content: "Tags"; }
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete.cm-menu-tag { min-width: 240px; }
 .cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul { font-family: Inter, system-ui, sans-serif; max-height: 420px; }
 .cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul > li { display: flex; align-items: center; gap: 10px; padding: 5px 10px; border-radius: 5px; line-height: 1.4; color: var(--text); }
 .cm-editor .cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected] { background: var(--acc-soft); color: var(--text); }
@@ -140,3 +142,10 @@
 .og-item.missing { color: var(--muted); }
 .og-item.missing .og-name { text-decoration: underline dashed var(--faint); text-underline-offset: 3px; }
 .og-missing { flex: 0 0 auto; font-size: 11px; color: var(--faint); }
+
+/* Tags: a pill in live preview, plain accent colour otherwise; a search match lights up for a moment after it was opened */
+.cm-editor .cm-tag { color: var(--acc); }
+.cm-editor .cm-live .cm-tag, .cm-editor.cm-live .cm-tag { background: var(--acc-soft); padding: 1px 7px; border-radius: 10px; font-size: 0.88em; cursor: pointer; }
+.cm-editor.cm-live .cm-tag:hover { background: var(--acc); color: var(--on-acc); }
+.cm-editor .cm-flash { background: var(--mark); border-radius: 3px; box-shadow: 0 0 0 2px var(--mark); animation: flash-fade 2.2s ease-out forwards; }
+@keyframes flash-fade { 0%, 70% { background: var(--mark); box-shadow: 0 0 0 2px var(--mark); } 100% { background: transparent; box-shadow: 0 0 0 2px transparent; } }

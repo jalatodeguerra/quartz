@@ -14,6 +14,7 @@ import { parseWikiTarget, findNote } from "./notes.js";
 import { openFile } from "./tabs.js";
 import { revealIn } from "./editor.js";
 import { createNamed } from "./fileops.js";
+import { searchFor } from "./search.js";
 
 export function openExternal(url) {
   if (!/^(https?:\/\/|mailto:)/i.test(url)) return;
@@ -100,6 +101,18 @@ export const linkClicks = EditorView.domEventHandlers({
     if (!node) return false;
     event.preventDefault();
     followNode(node);
+    return true;
+  },
+});
+
+/** A click on a #tag pill searches for the notes with that tag. */
+export const tagClicks = EditorView.domEventHandlers({
+  mousedown(event, view) {
+    if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return false;
+    const node = event.target instanceof Element ? event.target.closest(".cm-tag") : null;
+    if (!node || !node.dataset.tag) return false;
+    event.preventDefault();
+    searchFor("tag:#" + node.dataset.tag);
     return true;
   },
 });

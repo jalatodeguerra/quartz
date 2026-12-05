@@ -4,7 +4,7 @@ import { request } from "./backend.js";
 import { el, toast } from "./dom.js";
 import { icon } from "./icons.js";
 import { openModal, closeModal } from "./modal.js";
-import { HOTKEYS } from "./hotkeys.js";
+import { hotkeyCommands } from "./commands.js";
 
 /** Applies state.settings to the page (theme, font size). Editor-specific ones are handled in editor.js. */
 export function applySettings() {
@@ -41,7 +41,7 @@ const SECTIONS = {
     toggle("open_last_vault", "Open last vault on start", "Skip the welcome screen and reopen the vault you used last."),
     toggle("update_links_on_rename", "Update links when renaming", "When you rename or move a note, rewrite the links to it in your other notes so they keep working."),
   ],
-  Hotkeys: () => HOTKEYS.map((h) => ({ type: "key", label: h.label, desc: h.desc, keys: h.keys })),
+  Hotkeys: () => hotkeyCommands().map((c) => ({ type: "key", id: c.id, label: c.name, desc: c.desc, keys: c.keys })),
   About: () => [
     { type: "value", label: "Version", desc: "Quartz", value: state.version || "unknown" },
     { type: "value", label: "Built with", desc: "The backend is written in Colibri; the interface runs in a WebView.", value: "Colibri" },
@@ -79,7 +79,7 @@ export function openSettings(section = lastSection) {
           onclick: async () => { await setSetting(r.key, !state.settings[r.key]); render(); },
         });
       } else if (r.type === "key") {
-        control = el("kbd", {}, r.keys);
+        control = el("kbd", { "data-command": r.id }, r.keys);
       } else {
         control = el("span.value", {}, r.value);
       }

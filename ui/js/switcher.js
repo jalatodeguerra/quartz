@@ -30,7 +30,7 @@ export function fuzzy(query, text) {
   return { score, positions };
 }
 
-function highlight(text, positions) {
+export function highlight(text, positions) {
   const set = new Set(positions);
   const out = [];
   let run = "";

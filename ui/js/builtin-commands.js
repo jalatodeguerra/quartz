@@ -1,0 +1,72 @@
+// Every command of the app (see commands.js). main.js calls registerBuiltinCommands once, with the two
+// things only it knows how to do: leaving the vault and opening another one.
+import { state } from "./state.js";
+import { toast, copyText, revealEntry } from "./dom.js";
+import { defineCommand } from "./commands.js";
+import { toggleLeft, toggleRight } from "./panels.js";
+import { closeTab, closeOthers } from "./tabs.js";
+import { createNote, createFolder, renameEntry, moveEntry, trashEntry, defaultFolder } from "./fileops.js";
+import { saveActive, shownPath, foldAll, unfoldAll, insertBlock, insertAtCursor } from "./editor.js";
+import { goBack, goForward, canBack, canForward } from "./history.js";
+import { openSettings, setSetting } from "./settings.js";
+import { openSwitcher } from "./switcher.js";
+import { openPalette } from "./palette.js";
+import { focusSearch, showTags } from "./search.js";
+import { modalName, closeModal } from "./modal.js";
+
+const p2 = (n) => String(n).padStart(2, "0");
+
+export function today() {
+  const d = new Date();
+  return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+}
+
+const TABLE = "| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n|  |  |  |\n|  |  |  |";
+const CALLOUT = "> [!note] Title\n> ";
+
+const hasNote = () => !!state.active;
+const inEditor = () => !!shownPath();
+
+export function registerBuiltinCommands({ pickVault, leaveVault }) {
+  const def = defineCommand;
+
+  // Notes and files
+  def({ id: "new-note", name: "New note", group: "Note", keys: "Ctrl+N", desc: "Create a note next to the current one.", run: () => createNote(defaultFolder()) });
+  def({ id: "new-folder", name: "New folder", group: "Note", desc: "Create a folder next to the current note.", run: () => createFolder(defaultFolder()) });
+  def({ id: "rename", name: "Rename note", group: "Note", keys: "F2", desc: "Rename the current note.", when: hasNote, run: () => renameEntry(state.active) });
+  def({ id: "move-note", name: "Move note to…", group: "Note", desc: "Move the current note to another folder.", when: hasNote, run: () => moveEntry(state.active) });
+  def({ id: "delete-note", name: "Delete note", group: "Note", desc: "Move the current note to the vault's trash.", when: hasNote, run: () => trashEntry(state.active) });
+  def({ id: "reveal", name: "Reveal in file explorer", group: "Note", desc: "Show the current note in the system's file manager.", when: hasNote, run: () => revealEntry(state.active) });
+  def({ id: "copy-path", name: "Copy note path", group: "Note", desc: "Copy the vault-relative path of the current note.", when: hasNote, run: async () => { if (await copyText(state.active)) toast("Copied " + state.active, "info"); } });
+  def({ id: "save", name: "Save note", group: "Note", keys: "Ctrl+S", desc: "Save now (notes also save as you type).", when: hasNote, run: () => saveActive() });
+  def({ id: "close-tab", name: "Close tab", group: "Note", keys: "Ctrl+W", desc: "Close the current note.", when: hasNote, run: () => closeTab(state.active) });
+  def({ id: "close-others", name: "Close other tabs", group: "Note", desc: "Close every tab but the current one.", when: () => hasNote() && state.tabs.length > 1, run: () => closeOthers(state.active) });
+
+  // Going places
+  def({ id: "switcher", name: "Open quick switcher", group: "Go", keys: "Ctrl+O", desc: "Open any note by name.", inModal: true, run: () => (modalName() === "switcher" ? closeModal() : openSwitcher()) });
+  def({ id: "palette", name: "Open command palette", group: "Go", keys: "Ctrl+P", desc: "Run any command by name.", inModal: true, hidden: true, run: () => (modalName() === "palette" ? closeModal() : openPalette()) });
+  def({ id: "search", name: "Search all notes", group: "Go", keys: "Ctrl+Shift+F", desc: "Full-text search in the left panel.", run: () => focusSearch() });
+  def({ id: "tags", name: "Show tags", group: "Go", desc: "List the tags of the vault under the search box.", run: () => showTags() });
+  def({ id: "back", name: "Back", group: "Go", keys: "Alt+Left", passive: true, desc: "Go to the previous note.", when: canBack, run: () => goBack() });
+  def({ id: "forward", name: "Forward", group: "Go", keys: "Alt+Right", passive: true, desc: "Go to the next note.", when: canForward, run: () => goForward() });
+
+  // The window
+  def({ id: "left", name: "Toggle left panel", group: "View", keys: "Ctrl+Shift+L", desc: "Show or hide the file tree and search.", run: () => toggleLeft() });
+  def({ id: "right", name: "Toggle right panel", group: "View", keys: "Ctrl+Shift+R", desc: "Show or hide outline and backlinks.", run: () => toggleRight() });
+  def({ id: "toggle-preview", name: "Toggle live preview", group: "View", keys: "Ctrl+E", desc: "Switch between live preview and source mode.", run: () => setSetting("live_preview", state.settings.live_preview === false) });
+  def({ id: "toggle-theme", name: "Toggle theme", group: "View", desc: "Switch between the dark and the light theme.", run: () => setSetting("theme", state.settings.theme === "light" ? "dark" : "light") });
+  def({ id: "settings", name: "Open settings", group: "App", keys: "Ctrl+,", desc: "Appearance, editor and files.", global: true, inModal: true, run: () => openSettings() });
+  def({ id: "open-vault", name: "Open vault…", group: "App", desc: "Open another folder as a vault.", run: () => pickVault() });
+  def({ id: "close-vault", name: "Close vault", group: "App", desc: "Close this vault and go back to the start screen.", run: () => leaveVault() });
+
+  // In the note
+  def({ id: "fold-all", name: "Fold all headings", group: "Editor", desc: "Fold every heading of the note.", when: inEditor, run: () => foldAll() });
+  def({ id: "unfold-all", name: "Unfold all", group: "Editor", desc: "Unfold everything in the note.", when: inEditor, run: () => unfoldAll() });
+  def({ id: "insert-date", name: "Insert today's date", group: "Editor", desc: "Write today's date (YYYY-MM-DD) at the cursor.", when: inEditor, run: () => insertAtCursor(today()) });
+  def({ id: "insert-table", name: "Insert table", group: "Editor", desc: "Insert a table with 3 columns.", when: inEditor, run: () => insertBlock(TABLE, 2, 10) });
+  def({ id: "insert-callout", name: "Insert callout", group: "Editor", desc: "Insert a highlighted callout box.", when: inEditor, run: () => insertBlock(CALLOUT, 10, 15) });
+
+  // Only listed in Settings > Hotkeys: the key is handled by the editor or the dialog itself.
+  def({ id: "find", name: "Find in note", group: "Editor", keys: "Ctrl+F", passive: true, hidden: true, desc: "Search inside the current note." });
+  def({ id: "dismiss", name: "Close dialog", group: "App", keys: "Esc", passive: true, hidden: true, desc: "Close settings, the quick switcher or the palette." });
+}

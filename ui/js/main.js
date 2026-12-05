@@ -2,18 +2,19 @@
 import * as backend from "./backend.js";
 import { state, emit, setTree } from "./state.js";
 import { el, toast } from "./dom.js";
-import { initPanels, toggleLeft, toggleRight } from "./panels.js";
+import { initPanels } from "./panels.js";
 import { initShell } from "./shell.js";
-import { initTabs, setNewTabHandler, closeTab } from "./tabs.js";
+import { initTabs, setNewTabHandler } from "./tabs.js";
 import { initTree, setLeaveVaultHandler } from "./tree.js";
-import { initEditor, saveActive, flushAll } from "./editor.js";
-import { initFileOps, createNote, renameActive, defaultFolder } from "./fileops.js";
+import { initEditor, flushAll } from "./editor.js";
+import { initFileOps } from "./fileops.js";
 import { isMenuOpen, closeMenu } from "./menu.js";
 import { initWelcome, setOpenVaultHandler } from "./welcome.js";
-import { openSettings, applySettings } from "./settings.js";
+import { applySettings } from "./settings.js";
 import { openSwitcher } from "./switcher.js";
 import { isModalOpen, closeModal } from "./modal.js";
-import { matchHotkey } from "./hotkeys.js";
+import { matchCommand } from "./commands.js";
+import { registerBuiltinCommands } from "./builtin-commands.js";
 import { initWorkspace, restore, setEnabled, flush } from "./workspace.js";
 import { runSelftest } from "./selftest.js";
 import { initHistory, goBack, goForward } from "./history.js";
@@ -72,24 +73,25 @@ async function leaveVault() {
   showScreen("welcome");
 }
 
+/** Every hotkey goes through the command registry (commands.js). */
 function onKeydown(e) {
-  if (e.key === "F2" && !e.ctrlKey && !e.metaKey && !e.altKey) {
-    if (state.vault && state.active && !isModalOpen() && !isMenuOpen()) { e.preventDefault(); renameActive(); }
-    return;
-  }
-  const hk = matchHotkey(e);
-  if (!hk) return;
-  const inVault = !!state.vault;
-  if (hk.id === "settings") { e.preventDefault(); openSettings(); return; }
-  if (!inVault || (isModalOpen() && hk.id !== "switcher")) return;
+  const cmd = matchCommand(e);
+  if (!cmd) return;
+  if (!cmd.global && !state.vault) return;
+  if (isModalOpen() && !cmd.inModal) return;
+  if (cmd.id === "rename" && isMenuOpen()) return;
   if (isMenuOpen()) closeMenu();
   e.preventDefault();
-  if (hk.id === "switcher") { if (isModalOpen()) closeModal(); else openSwitcher(); }
-  else if (hk.id === "close-tab" && state.active) closeTab(state.active);
-  else if (hk.id === "save") saveActive();
-  else if (hk.id === "new-note") createNote(defaultFolder());
-  else if (hk.id === "left") toggleLeft();
-  else if (hk.id === "right") toggleRight();
+  if (!cmd.when || cmd.when()) cmd.run();
+}
+
+async function pickVault() {
+  try {
+    const { path } = await backend.request("app.pick_folder", {});
+    if (path) await openVault(path);
+  } catch (e) {
+    toast(e.message);
+  }
 }
 
 /** Alt+Left / Alt+Right: back and forward (in the capture phase, before the editor moves the cursor by word). */
@@ -110,6 +112,7 @@ async function boot() {
   state.recent = ready.recent;
   applySettings();
 
+  registerBuiltinCommands({ pickVault, leaveVault });
   initHistory(); // before the editor: it reads the cursor of the note being left
   initPanels();
   initShell();
