@@ -19,6 +19,7 @@ Colibri is the backend; the page in `ui/` is the front end.
 - **Search**: full-text search of the whole vault (`Ctrl+Shift+F`) with phrases, exclusions and `path:`, `file:`,
   `tag:` filters; results by note with the matching lines.
 - **Tags**: `#tag`, `#nested/tags` and front matter `tags:`; pills in the note, `#` completion, a tag tree with counts.
+- **Colibri in notes**: run ```` ```colibri ```` blocks in place and use a console (below).
 - **Command palette** (`Ctrl+P`): every action by name, recently used first; the hotkeys are listed in Settings.
 - Dark and light themes; settings for font size, line length, line numbers, live preview and more. Your notes stay
   plain `.md` files; nothing leaves your computer.
@@ -150,6 +151,34 @@ below do).
   the palette, Settings > Hotkeys and the keyboard handler all read that registry. Fuzzy match on the name, the
   commands used last first, `Enter` runs, `Esc` or a click outside closes.
 
+## Colibri in notes
+
+Code blocks marked `colibri` get a **Run** button (and Copy) at the top right. Press `Ctrl+Enter` with the cursor in a
+block to run it: the output (stdout and stderr as it arrives, the time, red errors with the line in the block) appears
+under the block. It is not saved in the note; the x clears it (as does editing the fence line). **Stop** ends a running block at once. With text selected, `Ctrl+Enter` runs just the selection, in the
+console. Try `sample-vault/Colibri.md`.
+
+The **Console** tab of the right panel (`Open Colibri console` in the palette) is a REPL: `let x = 41`, then `x + 1`
+prints `= 42 : int`; definitions stay until you press Reset or close the vault. Up and Down recall earlier entries,
+`Enter` runs, `Esc` stops, `Ctrl+L` clears. Commands: Run code block, Run selection, Open Colibri console, Clear console.
+
+Every run gets a fresh Colibri `Vm` on a thread of its own (the console keeps one for its session):
+
+- Sandbox: the std modules that are pure computation (`math`, `json`, `regex`, `str`, `collections`, ...) and a
+  `vault` module. No file system, processes, environment, or network (no capabilities are granted).
+- `vault` (write `import vault` first): `vault.read(path) -> Result[str]`, `vault.write(path, text) -> Result[()]`
+  (atomic; creates folders), `vault.list(folder) -> Result[List[str]]` (the `.md` notes below a folder, recursively, as paths relative to the
+  vault, sorted; dot folders hidden; `vault.list("") or []` is the usual form), `vault.exists(path) -> bool`, `vault.root() -> str` (the
+  vault's folder, with `/` separators) and `vault.now() -> int` (unix seconds; `time` needs capabilities a run does not have).
+  Paths are relative to the vault; `..`, absolute paths, drive letters and links that leave the vault are refused.
+- Limits: a wall-clock timeout (Settings > Colibri, 1 to 60 s, default 5), 256 MB of memory, 1 MB of output, at most 4
+  blocks at once. A block that runs too long, uses too much, or panics ends with an error, never a crash of the app.
+- Settings > Colibri also has "Allow vault writes" (default on); when off `vault.write` fails.
+- A block is a complete program: top-level statements run, and `fn main()` is called if there is one.
+
+Building the shell needs the Colibri crates `colibri-std` and `colibri-syntax` by path, so `.engine/colibri` must be a
+real checkout (what `tools/setup.*` makes), not a symlink, and `COLIBRI_SOURCE` must point at it (`tools/run.*` does).
+
 ## Editing, saving and outside changes
 
 - A note is saved atomically, and only when the file on disk still has the modification time the page
@@ -201,7 +230,7 @@ On Linux or macOS: `tools/setup.sh`, then `tools/run.sh`.
 
 Copies `sample-vault/` (or the `--vault=` folder) to a temporary folder, opens that copy with a
 throw-away config folder, lets the page drive the app (tree, tabs, panels, settings, quick switcher,
-editing, links and back/forward, search, tags and the command palette, file operations, an outside change through the self-test-only `selftest.touch`), and prints
+editing, links and back/forward, search, tags and the command palette, Colibri blocks and the console, file operations, an outside change through the self-test-only `selftest.touch`), and prints
 `QUARTZ OK` and exits 0. The copy is deleted at the end; the original is never touched. Anything else
 prints `QUARTZ FAILED: reason` and exits 1 (also when the page does not report within 30 s):
 
@@ -214,9 +243,9 @@ Headless on Linux: `xvfb-run -a tools/run.sh --selftest`.
 ## Tests
 
 ```
-colibri test .                    # paths, tree, settings, file operations, own-write logic, the watcher, the link index, search and tags
+colibri test .                    # paths, tree, settings, file operations, own-write logic, the watcher, the link index, search and tags, the code runner and its protocol
 colibri bindings --check          # shell.cbi is up to date
-node tools/ui-smoke.mjs           # the page against the mock backend in headless Chromium (needs `playwright`); screenshots in /tmp/quartz-shots-m6
+node tools/ui-smoke.mjs           # the page against the mock backend in headless Chromium (needs `playwright`); blocks, the console and settings too; screenshots in /tmp/quartz-shots-m7
 ```
 
 The page's CodeMirror bundle (`ui/vendor/`) is built from `tools/ui-vendor/`: `cd tools/ui-vendor && npm install && npm run build`.

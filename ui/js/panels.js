@@ -4,6 +4,7 @@ import { el } from "./dom.js";
 import { icon } from "./icons.js";
 import { initOutline } from "./outline.js";
 import { initBacklinks } from "./backlinks.js";
+import { initConsole } from "./console.js";
 
 export const LIMITS = { left: [180, 520], right: [200, 520] };
 const clamp = (v, [lo, hi]) => Math.max(lo, Math.min(hi, Math.round(v)));
@@ -81,19 +82,34 @@ export function initPanels() {
   const mentionsCount = el("span.count", { id: "backlinks-count" });
   const outgoingCount = el("span.count", { id: "outgoing-count" });
   initBacklinks(mentions, outgoing, mentionsCount, outgoingCount);
+  const consoleBody = el("div.console", { id: "console", "aria-label": "Colibri console" });
+  initConsole(consoleBody);
+  const outlineBody = el("div.panel-body", { id: "right-outline" },
+    outline,
+    el("div.right-section", {}, el("span.section-title", {}, "Linked mentions ", mentionsCount)),
+    mentions,
+    el("div.right-section", {}, el("span.section-title", {}, "Outgoing links ", outgoingCount)),
+    outgoing,
+  );
+  const tabOutline = el("button.rtab", { id: "rtab-outline", role: "tab", type: "button", onclick: () => setRightTab("outline") }, "Outline");
+  const tabConsole = el("button.rtab", { id: "rtab-console", role: "tab", type: "button", onclick: () => setRightTab("console") }, "Console");
   right.replaceChildren(
     el("div.panel-head", {},
-      el("span.section-title", {}, "Outline"),
+      el("span.rtabs", { role: "tablist", "aria-label": "Right panel" }, tabOutline, tabConsole),
       el("button.ic.ic-28", { "aria-label": "Collapse right panel", title: "Collapse right panel", onclick: () => toggleRight(false), html: icon("panel-right-close") }),
     ),
-    el("div.panel-body", {},
-      outline,
-      el("div.right-section", {}, el("span.section-title", {}, "Linked mentions ", mentionsCount)),
-      mentions,
-      el("div.right-section", {}, el("span.section-title", {}, "Outgoing links ", outgoingCount)),
-      outgoing,
-    ),
+    outlineBody,
+    consoleBody,
   );
+  function showTab() {
+    const consoleOn = state.rightTab === "console";
+    tabOutline.setAttribute("aria-selected", String(!consoleOn));
+    tabConsole.setAttribute("aria-selected", String(consoleOn));
+    outlineBody.hidden = consoleOn;
+    consoleBody.hidden = !consoleOn;
+  }
+  on("rtab", showTab);
+  showTab();
 
   apply();
 }
@@ -113,4 +129,12 @@ export function toggleLeft(open = !state.leftOpen) {
 export function toggleRight(open = !state.rightOpen) {
   state.rightOpen = open;
   emit("layout");
+}
+
+export function setRightTab(tab) {
+  state.rightTab = tab;
+  state.rightOpen = true;
+  emit("rtab");
+  emit("layout");
+  if (tab === "console") setTimeout(() => { const i = document.getElementById("console-input"); if (i) i.focus(); }, 0);
 }

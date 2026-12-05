@@ -26,6 +26,7 @@ export async function setSetting(key, value) {
 
 const seg = (key, label, desc, options) => ({ type: "seg", key, label, desc, options });
 const toggle = (key, label, desc) => ({ type: "toggle", key, label, desc });
+const number = (key, label, desc, min, max, unit) => ({ type: "number", key, label, desc, min, max, unit });
 
 const SECTIONS = {
   Appearance: () => [
@@ -40,6 +41,10 @@ const SECTIONS = {
   "Files and links": () => [
     toggle("open_last_vault", "Open last vault on start", "Skip the welcome screen and reopen the vault you used last."),
     toggle("update_links_on_rename", "Update links when renaming", "When you rename or move a note, rewrite the links to it in your other notes so they keep working."),
+  ],
+  Colibri: () => [
+    number("code_timeout", "Run timeout", "A code block, a selection or a console entry is stopped after this many seconds.", 1, 60, "seconds"),
+    toggle("code_allow_write", "Allow code to write notes", "Let `vault.write` in code blocks and the console create and change notes in this vault. Reading is always allowed; code never reaches files outside the vault."),
   ],
   Hotkeys: () => hotkeyCommands().map((c) => ({ type: "key", id: c.id, label: c.name, desc: c.desc, keys: c.keys })),
   About: () => [
@@ -78,6 +83,17 @@ export function openSettings(section = lastSection) {
           role: "switch", "aria-label": r.label, "aria-checked": String(!!state.settings[r.key]),
           onclick: async () => { await setSetting(r.key, !state.settings[r.key]); render(); },
         });
+      } else if (r.type === "number") {
+        const input = el("input.num", {
+          type: "number", min: r.min, max: r.max, step: 1, value: state.settings[r.key], "aria-label": r.label,
+        });
+        input.addEventListener("change", async () => {
+          const n = Math.round(Number(input.value));
+          if (!Number.isFinite(n) || n < r.min || n > r.max) { toast(`${r.label} must be between ${r.min} and ${r.max}`); input.value = state.settings[r.key]; return; }
+          await setSetting(r.key, n);
+          render();
+        });
+        control = el("span.numwrap", {}, input, el("span.unit", {}, r.unit));
       } else if (r.type === "key") {
         control = el("kbd", { "data-command": r.id }, r.keys);
       } else {

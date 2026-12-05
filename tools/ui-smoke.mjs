@@ -1,8 +1,9 @@
 // Playwright smoke test for the Quartz UI against the in-memory mock backend.
-//   node tools/ui-smoke.mjs        (screenshots go to /tmp/quartz-shots-m6/)
+//   node tools/ui-smoke.mjs        (screenshots go to /tmp/quartz-shots-m7/)
 // Covers the app shell, editing and files (milestone 3) and live preview, the editing helpers, folding
 // and the outline (milestone 4), and links (milestone 5): the backlinks pane, [[ completion, Ctrl+click,
 // back/forward and renaming with link updates, and search, tags and the command palette (milestone 6).
+// milestone 7: runnable colibri blocks (Run/Stop, Ctrl+Enter, selection), the console and its settings.
 // Any console error fails the run.
 import { createRequire } from "node:module";
 import { createServer } from "node:http";
@@ -14,7 +15,7 @@ const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
 
 const ui = resolve(dirname(fileURLToPath(import.meta.url)), "../ui");
-const shots = "/tmp/quartz-shots-m6";
+const shots = "/tmp/quartz-shots-m7";
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".txt": "text/plain", ".png": "image/png" };
 
 const server = createServer(async (req, res) => {
@@ -407,6 +408,7 @@ try {
   await row("Welcome.md").click();
   await p3.keyboard.press("Control+n");
   await p3.waitForSelector('.dialog[aria-label="Rename note"]');
+  await p3.waitForSelector('.tab[data-path="Untitled.md"]');
   check((await p3.locator("#ren-input").inputValue()) === "Untitled.md", "new note is Untitled.md");
   check((await tab("Untitled.md").count()) === 1, "new note is open in a tab");
   await p3.keyboard.type("Fresh idea");
@@ -1475,6 +1477,129 @@ try {
   await p6.keyboard.press("Control+Shift+r");
   await p6.waitForSelector("#right", { state: "visible" });
   await p6.context().close();
+
+  // ---- milestone 7: Colibri inside notes ------------------------------------------------------------------
+  step = "colibri blocks: toolbar and output";
+  const p7 = await newPage("?vault=1");
+  await p7.waitForSelector('#left .tnode[data-path="Welcome.md"]');
+  await p7.keyboard.press("Control+n");
+  await p7.waitForSelector(".tab.active");
+  await p7.waitForSelector('.dialog[aria-label="Rename note"]');
+  await p7.keyboard.press("Enter");
+  await p7.waitForSelector(".overlay", { state: "detached" });
+  const note7 = [
+    "# Code", "", "```colibri", 'let name = "Quartz"', 'print("Hello from a note, {name}!")', "```", "",
+    "```colibri", "print(xs[7])", "```", "", "```colibri", "while true {", "}", "```", "", "plain\n",
+  ].join("\n");
+  await p7.evaluate(async (t) => (await import("/js/editor.js")).insertText(t), note7);
+  await p7.waitForFunction(() => document.querySelectorAll(".cm-content .run-btn.run").length === 3);
+  check((await p7.locator(".cm-content .run-btn.copy").count()) === 3, "each block has a Copy button");
+  check((await p7.locator(".cm-content .run-out").count()) === 0, "no output runsBefore a run");
+
+  await p7.locator(".cm-content .run-btn.run").first().dispatchEvent("mousedown");
+  await p7.waitForSelector('.cm-content .run-out[data-status="ok"]');
+  const out1 = await p7.locator(".cm-content .run-out-body").first().innerText();
+  check(out1.includes("Hello from a note, Quartz!"), "the block printed " + JSON.stringify(out1));
+  check((await mockCalls(p7, "code.run")).length === 1, "one code.run call");
+  const ran = (await mockCalls(p7, "code.run"))[0];
+  check(ran.source.includes('print("Hello from a note') && !ran.source.includes("```"), "only the block's code is sent: " + JSON.stringify(ran.source));
+  await p7.screenshot({ path: `${shots}/block-output.png` });
+
+  step = "colibri blocks: a compile or runtime error shows red";
+  await p7.locator(".cm-content .run-btn.run").nth(1).dispatchEvent("mousedown");
+  await p7.waitForSelector('.cm-content .run-out[data-status="error"]');
+  check((await p7.locator(".cm-content .run-out .fail").count()) === 1, "the error is drawn in .fail");
+  await p7.screenshot({ path: `${shots}/block-error.png` });
+
+  step = "colibri blocks: Stop ends a run that never finishes";
+  await p7.locator(".cm-content .run-btn.run").nth(2).dispatchEvent("mousedown");
+  await p7.waitForSelector(".cm-content .run-btn.stop");
+  await p7.locator(".cm-content .run-btn.stop").dispatchEvent("mousedown");
+  await p7.waitForSelector('.cm-content .run-out[data-status="error"] >> text=stopped', { timeout: 3000 }).catch(async () => {
+    check((await p7.locator('.cm-content .run-out[data-status="running"]').count()) === 0, "the stopped block is no longer running");
+  });
+  await p7.waitForFunction(() => !document.querySelector(".cm-content .run-btn.stop"));
+  check((await mockCalls(p7, "code.cancel")).length >= 1, "Stop sent code.cancel");
+
+  step = "colibri blocks: Ctrl+Enter in a block, and the selection";
+  await p7.locator(".cm-content .run-out-clear").first().dispatchEvent("mousedown");
+  const runsBefore = (await mockCalls(p7, "code.run")).length;
+  await p7.evaluate(async () => {
+    const { shownView } = await import("/js/editor.js");
+    const v = shownView();
+    v.focus();
+    v.dispatch({ selection: { anchor: v.state.doc.toString().indexOf("print(\"Hello") + 3 } });
+  });
+  await p7.keyboard.press("Control+Enter");
+  await p7.waitForFunction((n) => window.__mock.calls.filter((c) => c.method === "code.run").length === n + 1, runsBefore);
+  await p7.waitForSelector('.cm-content .run-out[data-status="ok"]');
+  // outside a block Ctrl+Enter does nothing; with a selection it runs the selection in the console
+  await p7.evaluate(async () => {
+    const { shownView } = await import("/js/editor.js");
+    const v = shownView();
+    const at = v.state.doc.toString().indexOf("plain");
+    v.dispatch({ selection: { anchor: at } });
+  });
+  await p7.keyboard.press("Control+Enter");
+  await p7.waitForTimeout(150);
+  check((await mockCalls(p7, "code.run")).length === runsBefore + 1, "Ctrl+Enter outside a block runs nothing");
+  await p7.evaluate(async () => {
+    const { shownView } = await import("/js/editor.js");
+    const v = shownView();
+    const t = v.state.doc.toString();
+    const from = t.indexOf('print("Hello');
+    v.dispatch({ selection: { anchor: from, head: from + 'print("Hello from a note, {name}!")'.length } });
+  });
+  await p7.keyboard.press("Control+Enter");
+  await p7.waitForSelector("#right .con-line", { timeout: 3000 });
+  check((await mockCalls(p7, "code.run")).length === runsBefore + 2, "the selection ran through code.run");
+  check((await p7.locator("#rtab-console").getAttribute("aria-selected")) === "true", "the Console tab opened");
+
+  step = "console: entries keep state, errors are red, history, clear";
+  const input = p7.locator("#right .con-input");
+  await input.click();
+  await input.fill("let x = 41");
+  await input.press("Enter");
+  await p7.waitForFunction(() => window.__mock.calls.some((c) => c.method === "repl.eval"));
+  await p7.waitForSelector('#right .con-run[aria-label="Stop"]', { state: "hidden" });
+  await input.fill("x + 1");
+  await input.press("Enter");
+  await p7.waitForFunction(() => document.querySelector("#right .con-log")?.innerText.includes("= 42 : int"));
+  await p7.waitForSelector('#right .con-run[aria-label="Stop"]', { state: "hidden" });
+  await input.fill('panic("boom")');
+  await input.press("Enter");
+  await p7.waitForFunction(() => [...document.querySelectorAll("#right .con-line.err")].some((l) => l.innerText.includes("boom")));
+  check((await p7.locator("#right .con-line.err").last().innerText()).includes("boom"), "the panic is shown in red: " + await p7.locator("#right .con-log").innerText());
+  await input.press("ArrowUp");
+  check((await input.inputValue()) === 'panic("boom")', "Up recalls the last entry");
+  await input.press("ArrowUp");
+  check((await input.inputValue()) === "x + 1", "Up again recalls the one runsBefore");
+  await p7.screenshot({ path: `${shots}/console.png` });
+  await p7.locator("#console-clear").click();
+  check((await p7.locator("#right .con-line").count()) === 0, "Clear empties the log");
+
+  step = "console: palette commands";
+  for (const [name, id] of [["Run code block", "run-code"], ["Run selection", "run-selection"], ["Open Colibri console", "open-console"], ["Clear console", "clear-console"]]) {
+    await p7.keyboard.press("Control+p");
+    await p7.keyboard.type(name);
+    const hit = await p7.locator(".overlay .pitem, .overlay [role=option]").first().innerText();
+    check(hit.includes(name), `the palette lists "${name}": ${JSON.stringify(hit)}`);
+    await p7.keyboard.press("Escape");
+    await p7.waitForSelector(".overlay", { state: "detached" });
+  }
+
+  step = "settings: Colibri tab";
+  await p7.keyboard.press("Control+,");
+  await p7.waitForSelector('.dialog[aria-label="Settings"]');
+  await p7.locator(".settings-tab", { hasText: "Colibri" }).click();
+  const timeout = p7.locator('.settings-body input[type="number"]');
+  await timeout.fill("9");
+  await timeout.press("Tab");
+  await p7.waitForFunction(() => window.__mock.settings.code_timeout === 9);
+  await p7.locator('.settings-body [role="switch"], .settings-body input[type="checkbox"]').last().click();
+  await p7.waitForFunction(() => window.__mock.settings.code_allow_write === false);
+  await p7.keyboard.press("Escape");
+  await p7.context().close();
 
   step = "selftest flow";
   const page2 = await newPage("?selftest");

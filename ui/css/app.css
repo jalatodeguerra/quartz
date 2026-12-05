@@ -10,7 +10,7 @@
   --bg: #1E1F22; --panel: #191A1D; --chrome: #141517; --border: #2E3035;
   --text: #DCDDDE; --soft: #C3C7CC; --muted: #9BA1A8; --faint: #6B7079;
   --hover: #2A2C31; --code: #2C2E33; --input: #24262A; --mark: #6B5414;
-  --acc: #2DD4BF; --acc-soft: #2DD4BF26; --on-acc: #0B1F1C; --danger: #F87171; --warn: #FBBF24;
+  --acc: #2DD4BF; --acc-soft: #2DD4BF26; --on-acc: #0B1F1C; --danger: #F87171; --warn: #FBBF24; --ok: #4ADE80;
   --thumb: #3A3D43; --thumb-h: #50545C;
   --overlay: rgba(0, 0, 0, 0.55); --shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
   --ic-image: #4ADE80; --ic-pdf: #F87171; --ic-code: #A78BFA;
@@ -23,7 +23,7 @@
   --bg: #FFFFFF; --panel: #F6F7F8; --chrome: #EEF0F2; --border: #E1E4E8;
   --text: #1F2328; --soft: #3B4148; --muted: #5B636E; --faint: #9AA1A9;
   --hover: #E9ECEF; --code: #EEF0F2; --input: #FFFFFF; --mark: #FDE68A;
-  --acc: #0F766E; --acc-soft: #0F766E26; --on-acc: #FFFFFF; --danger: #B91C1C; --warn: #B45309;
+  --acc: #0F766E; --acc-soft: #0F766E26; --on-acc: #FFFFFF; --danger: #B91C1C; --warn: #B45309; --ok: #15803D;
   --thumb: #C9CDD2; --thumb-h: #A9AEB5;
   --overlay: rgba(20, 24, 28, 0.3); --shadow: 0 20px 50px rgba(20, 24, 28, 0.22);
   --ic-image: #16A34A; --ic-pdf: #DC2626; --ic-code: #7C3AED;
@@ -338,3 +338,33 @@ mark { background: var(--mark); color: var(--text); border-radius: 2px; }
 .tag-pill { padding: 1px 8px; border-radius: 10px; background: var(--acc-soft); color: var(--acc); font-size: 12px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tag-pill:hover { background: var(--acc); color: var(--on-acc); }
 .tag-count { margin-left: auto; padding-left: 8px; font-size: 11.5px; color: var(--muted); }
+
+/* ---- right panel tabs and the Colibri console ---- */
+.rtabs { display: flex; gap: 2px; }
+.rtab { font-size: 11px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; padding: 3px 8px; border-radius: 4px; color: var(--muted); }
+.rtab:hover { color: var(--text); }
+.rtab[aria-selected="true"] { background: var(--acc-soft); color: var(--acc); }
+.console { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; padding: 6px 8px 8px; gap: 0; }
+.con-head { display: flex; align-items: center; gap: 2px; padding: 0 2px 6px 4px; }
+.con-head .spacer { flex: 1; }
+.con-title { font-size: 12px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); }
+.con-clear { font-size: 11.5px; padding: 2px 6px; border-radius: 4px; color: var(--muted); }
+.con-log { flex: 1 1 0; min-height: 90px; overflow: auto; padding: 8px 10px; border-radius: 6px 6px 0 0; background: var(--bg); border: 1px solid var(--border); border-bottom: 0; font: 11.5px/1.6 var(--mono); user-select: text; }
+.con-log:focus-visible { outline-offset: -2px; }
+.con-line { white-space: pre-wrap; overflow-wrap: anywhere; }
+.con-line.in { color: var(--acc); margin-top: 4px; }
+.con-line.out { color: var(--text); }
+.con-line.result { color: var(--soft); }
+.con-line.err { color: var(--danger); }
+.con-line.ok { color: var(--ok); }
+.con-line.muted, .con-line.note, .con-hint { color: var(--muted); }
+.con-hint { font-family: Inter, system-ui, sans-serif; font-size: 12px; line-height: 1.5; white-space: normal; }
+.con-inputrow { display: flex; align-items: center; gap: 6px; padding: 0 4px 0 10px; border: 1px solid var(--border); border-radius: 0 0 6px 6px; background: var(--bg); }
+.con-inputrow:focus-within { border-color: var(--acc); }
+.con-prompt { color: var(--acc); font-family: var(--mono); }
+.con-input { flex: 1; min-width: 0; height: 30px; border: 0; outline: none; background: transparent; color: var(--text); font: 11.5px var(--mono); }
+input.con-input:focus, input.con-input:focus-visible { outline: none; box-shadow: none; }
+.con-run { flex: 0 0 26px; width: 26px; height: 26px; color: var(--acc); }
+.con-foot { padding: 8px 4px 0; font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+.numwrap { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); }
+.numwrap .num { width: 64px; height: 30px; padding: 0 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--input); color: var(--text); text-align: right; }

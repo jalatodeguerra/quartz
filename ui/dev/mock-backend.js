@@ -9,6 +9,7 @@
 
 import * as L from "./mock-links.js";
 import * as S from "./mock-search.js";
+import { createMockRunner } from "./mock-code.js";
 
 const SAMPLE = {
   "Welcome.md": "# Welcome to Quartz\n\nQuartz is a small, fast notes app. Your notes are plain **markdown** files in a folder.\n\n- Press `Ctrl+O` to jump to any note\n- Browse the file tree on the left\n- See [[Getting started]] for the basics\n\n> Notes are editable: changes save by themselves.\n",
@@ -45,7 +46,7 @@ export function createMockBackend(deliver) {
   const params = new URLSearchParams(location.search);
   const selftest = params.has("selftest");
   const log = [];
-  const settings = { theme: "dark", font_size: 16, open_last_vault: true, readable_line_length: true, show_line_numbers: false, live_preview: true, update_links_on_rename: true };
+  const settings = { theme: "dark", font_size: 16, open_last_vault: true, readable_line_length: true, show_line_numbers: false, live_preview: true, update_links_on_rename: true, code_timeout: 5, code_allow_write: true };
   const SETTING_KEYS = Object.keys(settings);
   let recent = [
     { path: "/home/user/Notes", name: "Notes", opened_at: 1796400000, exists: true },
@@ -83,6 +84,8 @@ export function createMockBackend(deliver) {
       "Projects/Quartz/Roadmap.md": "# Quartz roadmap\n\n## Done\n\n- Window and messaging spike\n- App shell: file tree, tabs, settings\n\n## Next\n\n1. Editing with live preview\n2. Saving and a file watcher\n3. Search across the vault\n\n## Later\n\nBacklinks and a graph view. See [[Ideas]].\n\nTags: #project/quartz #roadmap\n",
     };
     for (const [p, text] of Object.entries(fixtures)) files.set(p, { text, mtime: MTIME0 });
+    // The first two blocks of the real sample vault's Colibri.md (the mock only runs simple code).
+    files.set("Colibri.md", { mtime: MTIME0, text: "# Colibri in notes\n\nCode blocks marked `colibri` run right here.\n\n## Hello\n\n```colibri\nlet name = \"Quartz\"\nprint(\"Hello from a note, {name}!\")\n```\n\n## How many notes?\n\n```colibri\nimport vault\n\nlet notes = vault.list(\"\") or []\nprint(\"{notes.len()} notes in this vault\")\n```\n" });
   }
 
   const parentOf = (p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
@@ -201,6 +204,7 @@ export function createMockBackend(deliver) {
   const recentNotes = [];
   const index = () => L.build(files);
 
+  const runner = createMockRunner({ emit, listNotes: () => [...files.keys()].filter((p) => /\.md$/i.test(p) && !p.split("/").some((x) => x.startsWith("."))).sort() });
   const handlers = {
     "search.query"({ q = "", limit = 0, case: matchCase = false, word = false }) {
       needVault();
@@ -260,7 +264,12 @@ export function createMockBackend(deliver) {
       touchRecent(path);
       return vaultInfo(path);
     },
+    "code.run"(p) { needVault(); return runner.run(p); },
+    "code.cancel"(p) { return runner.cancel(p); },
+    "repl.eval"(p) { return runner.evalRepl(p); },
+    "repl.reset"() { return runner.reset(); },
     "vault.close"() {
+      runner.reset();
       openVaultPath = null;
       return null;
     },
@@ -383,6 +392,7 @@ export function createMockBackend(deliver) {
       if (!SETTING_KEYS.includes(key)) throw new Error("Unknown setting: " + key);
       if (typeof value !== typeof settings[key]) throw new Error("Wrong type for setting " + key);
       if (key === "theme" && value !== "dark" && value !== "light") throw new Error("Invalid theme");
+      if (key === "code_timeout" && (!Number.isInteger(value) || value < 1 || value > 60)) throw new Error("`code_timeout` must be between 1 and 60 seconds");
       settings[key] = value;
       return { ...settings };
     },

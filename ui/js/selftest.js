@@ -3,7 +3,9 @@
 import { request } from "./backend.js";
 import { state, setTree } from "./state.js";
 import { waitFor } from "./dom.js";
-import { currentText, insertText, isDirty, shownPath } from "./editor.js";
+import { currentText, insertText, isDirty, shownPath, shownView } from "./editor.js";
+import { runCommand } from "./commands.js";
+import { evaluate, runSource, showConsole, clearConsole, consoleText, consoleRunning } from "./console.js";
 import { openFile } from "./tabs.js";
 import { goBack, goForward } from "./history.js";
 import { doRename, doMove, doTrash } from "./fileops.js";
@@ -61,6 +63,9 @@ export async function runSelftest({ note }) {
 
     // 9. Milestone 3: create, edit, autosave, outside change, rename, move, trash.
     await editAndFiles();
+
+    // 10. Milestone 7: runnable colibri blocks, the output widget, the console.
+    await colibriInNotes();
     result = { ok: true, detail: "ui selftest passed" };
   } catch (e) {
     result = { ok: false, detail: String(e && e.message ? e.message : e) };
@@ -274,5 +279,118 @@ function revealFolders(note) {
   for (let i = 1; i <= parts.length; i++) {
     const dir = $(`#left .tnode.folder[data-path="${parts.slice(0, i).join("/")}"]`);
     if (dir && dir.getAttribute("aria-expanded") === "false") dir.click();
+  }
+}
+
+// ---- Colibri in notes ------------------------------------------------------------------------------------
+
+function outputsOf() {
+  return [...document.querySelectorAll(".cm-content .run-out")];
+}
+
+/** Puts the cursor on the first occurrence of `needle` in the shown note. */
+function cursorAt(needle) {
+  const v = shownView();
+  const at = v.state.doc.toString().indexOf(needle);
+  assert(at >= 0, "the note should contain " + needle);
+  v.dispatch({ selection: { anchor: at }, scrollIntoView: true });
+  return v;
+}
+
+/** Waits for the output widget of the block holding `needle` to settle; returns its text and status. */
+async function blockResult(needle, what) {
+  const v = shownView();
+  const at = v.state.doc.toString().indexOf(needle);
+  assert(at >= 0, "the note should contain " + needle);
+  let found = null;
+  await waitFor(() => {
+    // The output sits under the block: keep the end of the block on screen, or the editor does not draw it.
+    const end = v.state.doc.toString().indexOf("\n```", at) + 1;
+    v.dispatch({ selection: { anchor: end }, scrollIntoView: true });
+    const widgets = outputsOf();
+    found = widgets.find((w) => w.dataset.status !== "running" && w.querySelector(".run-out-body").textContent.length && sameBlock(w, at, v));
+    return found;
+  }, what, 20000);
+  return { text: found.querySelector(".run-out-body").textContent, status: found.dataset.status };
+}
+
+// The output widget that sits right after the block holding position `at`.
+function sameBlock(widget, at, view) {
+  const wpos = view.posAtDOM(widget);
+  const close = view.state.doc.toString().indexOf("\n```", at);
+  return wpos >= close && wpos <= close + 5;
+}
+
+async function colibriInNotes() {
+  openFile("Colibri.md");
+  await waitFor(() => shownPath() === "Colibri.md" && currentText().includes("# Colibri in notes"), "Colibri.md in the editor");
+  const runBtns = await waitFor(() => { const b = document.querySelectorAll(".cm-content .run-btn.run"); return b.length >= 2 ? b : null; }, "the Run buttons of the code blocks");
+
+  // 1. The Run button of the first block shows its output under it.
+  const mouse = (el) => el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+  mouse(runBtns[0]);
+  const hello = await blockResult("Hello from a note", "the output of the first block");
+  assert(hello.status === "ok" && hello.text.includes("Hello from a note, Quartz!"), "the hello block printed " + JSON.stringify(hello.text));
+
+  // 2. Ctrl+Enter's command runs the block at the cursor: the vault listing.
+  cursorAt('print("{notes.len()}');
+  assert(runCommand("run-code"), "the run-code command should be available inside a block");
+  const mdCount = [...state.files.keys()].filter((p) => p.toLowerCase().endsWith(".md")).length;
+  const counted = await blockResult("notes in this vault", "the output of the count block");
+  assert(counted.status === "ok" && counted.text.trim() === `${mdCount} notes in this vault`, `the count block printed ${JSON.stringify(counted.text)}, expected ${mdCount}`);
+
+  // 3. The console: state between entries, results, errors, the history of runs.
+  showConsole(false);
+  await waitFor(() => $("#console-input, .con-input"), "the console input");
+  const idle = () => !consoleRunning();
+  evaluate("let x = 41");
+  await waitFor(idle, "the first console entry");
+  evaluate("x + 1");
+  await waitFor(idle, "the second console entry");
+  await waitFor(() => consoleText().includes("= 42"), "the value of x + 1 in the console");
+  assert(consoleText().includes("42 : int") || consoleText().includes("= 42"), "the console shows 42");
+  evaluate('panic("boom")');
+  await waitFor(idle, "the panicking console entry");
+  await waitFor(() => consoleText().includes("boom"), "the panic message in the console");
+  assert(document.querySelector(".con-line.err, .con-err, .con .err"), "the panic is drawn as an error");
+
+  // 4. A selection runs in the console.
+  const v = cursorAt('let name = "Quartz"');
+  const from = v.state.selection.main.head;
+  v.dispatch({ selection: { anchor: from, head: from + 'let name = "Quartz"'.length } });
+  assert(runCommand("run-selection"), "run-selection should be available with a selection");
+  await waitFor(() => consoleText().includes("selection of Colibri"), "the selection's run in the console");
+  await waitFor(idle, "the selection's run to finish");
+  clearConsole();
+  assert(consoleText() === "", "Clear empties the console");
+  runSource('print("from the helper")', "selftest");
+  await waitFor(() => consoleText().includes("from the helper"), "runSource's output");
+  await waitFor(idle, "runSource to finish");
+
+  // The rest needs the real vault (and the real runner): the mock does not run blocks that use it.
+  if (window.__mock) return;
+
+  const tags = (await runBlockAndWait("let tag = regex.compile", "the tags block"));
+  assert(tags.status === "ok" && tags.text.includes("#colibri"), "the tags block printed " + JSON.stringify(tags.text));
+
+  const wrote = (await runBlockAndWait('vault.write("Note index.md"', "the write block"));
+  assert(wrote.status === "ok" && wrote.text.includes("wrote Note index.md"), "the write block printed " + JSON.stringify(wrote.text));
+  await waitFor(() => state.files.has("Note index.md"), "Note index.md in the tree", 5000);
+
+  const failed = (await runBlockAndWait("print(xs[7])", "the error block"));
+  assert(failed.status === "error" && /out of bounds/.test(failed.text), "the error block printed " + JSON.stringify(failed.text));
+  clearConsole();
+}
+
+async function runBlockAndWait(needle, what) {
+  cursorAt(needle);
+  assert(runCommand("run-code"), "run-code should be available for " + what);
+  try {
+    return await blockResult(needle, "the output of " + what);
+  } catch (e) {
+    const seen = outputsOf().map((w) => `${w.dataset.status}:${JSON.stringify(w.querySelector(".run-out-body").textContent.slice(0, 80))}`);
+    const v = shownView();
+    const info = `sel=${v.state.selection.main.head} stop=${document.querySelectorAll(".cm-content .run-btn.stop").length} runbtns=${document.querySelectorAll(".cm-content .run-btn.run").length} con=${JSON.stringify(consoleText().slice(-200))}`;
+    throw new Error(e.message + " (widgets: " + seen.join(" | ") + "; " + info + ")");
   }
 }
