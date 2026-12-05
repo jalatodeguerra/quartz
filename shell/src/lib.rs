@@ -312,9 +312,25 @@ fn js_string_literal(text: &str) -> String {
     out
 }
 
+/// Shows the system's "choose a folder" dialog and gives the folder as a native path, or `none`
+/// when the user cancelled. The dialog runs on a worker thread (`run_async`), so the coroutines of
+/// the program, the pump among them, keep running while it is open. (Where a coroutine cannot wait,
+/// say in a `Drop` hook, the call simply blocks.)
+#[colibri::export]
+pub fn pick_folder(cx: &mut colibri::Ctx, title: &str) -> Option<String> {
+    let title = title.to_string();
+    cx.run_async(move || {
+        rfd::FileDialog::new()
+            .set_title(title)
+            .pick_folder()
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+}
+
 #[colibri::module]
 fn shell(m: &mut colibri::Module<'_>) -> Result<(), colibri::Error> {
     m.add_class::<Window>()?;
+    m.add_fn(pick_folder::export)?;
     Ok(())
 }
 

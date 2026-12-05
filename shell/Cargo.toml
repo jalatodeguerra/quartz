@@ -10,3 +10,5 @@ publish = false
 colibri-runtime = "0.1"
 tao = "0.38"
 wry = "0.58"
+# Native folder dialog. Windows needs no backend; on Linux the GTK 3 one (already needed by wry).
+rfd = { version = "0.18", default-features = false, features = ["gtk3"] }
