@@ -786,3 +786,154 @@ test "five thousand notes: one read feeds the link index and the search index, q
     let t = call(app, request(9, "tags.list", "{{}}"))
     print("  tags.list: {(time.now() - tl0) * 1000.0:.1} ms ({field(t, "ok").len()} tags)")
 }
+
+/// Pumps the runner into the app's events until `code.done` of `id` arrives; the events collected.
+fn pump_runner(app: protocol.App, id: str) -> List[json.Value] {
+    return (go pump_runner_co(app, id)).join()
+}
+
+fn pump_runner_co(app: protocol.App, id: str) -> List[json.Value] {
+    let seen: List[json.Value] = []
+    let start = time.now()
+    while time.now() - start < 20.0 {
+        protocol.poll_runner(app)
+        while !app.events.is_empty() {
+            let e = json.parse(app.events.remove(0)).expect("event JSON")
+            seen.push(e)
+            let data = field(e, "data")
+            if field(e, "event").as_str() == some("code.done")
+                && field(data, "id").as_str() == some(id) {
+                return seen
+            }
+        }
+        wait_real(0.01)
+    }
+    return seen
+}
+
+test "code.run streams output events and ends with code.done" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = make_vault(dir)
+    protocol.open_vault(app, root).expect("open")
+    let a = call(
+        app,
+        request(
+            1,
+            "code.run",
+            r#"{"id":"b1","source":"import vault\nprint(vault.list(\"\") or [])","note":"Welcome.md"}"#,
+        ),
+    )
+    assert(a.get("error").is_none(), a.to_json() or "")
+    assert(field(a, "ok").is_null())
+    let events = pump_runner(app, "b1")
+    let mut text = ""
+    for e in events {
+        if field(e, "event").as_str() == some("code.output") {
+            text += field(field(e, "data"), "text").as_str() or ""
+        }
+    }
+    assert_eq(text, "[\"Projects/a.md\", \"Welcome.md\"]\n")
+    let done = field(events[events.len() - 1], "data")
+    assert_eq(field(done, "ok").as_bool(), some(true))
+    assert(field(done, "ms").as_float().is_some())
+}
+
+test "code.run needs an id and source, validates the note, and refuses a busy id" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    assert(call(app, request(1, "code.run", r#"{"source":"print(1)"}"#)).get("error").is_some())
+    assert(call(app, request(2, "code.run", r#"{"id":"x"}"#)).get("error").is_some())
+    assert(
+        call(app, request(3, "code.run", r#"{"id":"","source":"print(1)"}"#))
+            .get("error")
+            .is_some(),
+    )
+    assert(
+        call(app, request(4, "code.run", r#"{"id":"x","source":"print(1)","note":"../x.md"}"#))
+            .get("error")
+            .is_some(),
+    )
+    assert(
+        call(app, request(5, "code.run", r#"{"id":"busy","source":"while true {}"}"#))
+            .get("error")
+            .is_none(),
+    )
+    assert(
+        call(app, request(6, "code.run", r#"{"id":"busy","source":"print(1)"}"#))
+            .get("error")
+            .is_some(),
+    )
+    assert(call(app, request(7, "code.cancel", r#"{"id":"busy"}"#)).get("error").is_none())
+    let events = pump_runner(app, "busy")
+    let done = field(events[events.len() - 1], "data")
+    assert_eq(field(done, "ok").as_bool(), some(false))
+    assert(call(app, request(8, "code.cancel", "{{}}")).get("error").is_some())
+    // Cancelling something that is not running is fine.
+    assert(call(app, request(9, "code.cancel", r#"{"id":"nobody"}"#)).get("error").is_none())
+}
+
+test "the code settings reach the runs: timeout and writes" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = make_vault(dir)
+    protocol.open_vault(app, root).expect("open")
+    call(app, request(1, "settings.set", r#"{"key":"code_allow_write","value":false}"#))
+    call(
+        app,
+        request(
+            2,
+            "code.run",
+            r#"{"id":"w","source":"import vault\nprint(vault.write(\"n.md\", \"x\").is_err())"}"#,
+        ),
+    )
+    let events = pump_runner(app, "w")
+    assert(!fs.exists(path.join(root, "n.md")))
+    assert_eq(field(field(events[0], "data"), "text").as_str(), some("true\n"))
+    call(app, request(3, "settings.set", r#"{"key":"code_timeout","value":1}"#))
+    call(app, request(4, "code.run", r#"{"id":"t","source":"while true {}"}"#))
+    let slow = pump_runner(app, "t")
+    let done = field(slow[slow.len() - 1], "data")
+    assert(field(done, "error").as_str().expect("an error").contains("1 s"))
+    assert(
+        call(app, request(5, "settings.set", r#"{"key":"code_timeout","value":0}"#))
+            .get("error")
+            .is_some(),
+    )
+}
+
+test "repl.eval keeps state, repl.reset forgets, a vault change resets" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = make_vault(dir)
+    let ask = fn(n: int, input: str) -> List[json.Value] {
+        let id = "repl-{n}"
+        let a = call(
+            app,
+            request(
+                n,
+                "repl.eval",
+                "{{\"id\":\"{id}\",\"input\":" + (json.encode(input) or "\"\"") + "}}",
+            ),
+        )
+        assert(a.get("error").is_none(), a.to_json() or "")
+        return pump_runner(app, id)
+    }
+    let r1 = ask(1, "let total = 40")
+    assert_eq(field(field(r1[r1.len() - 1], "data"), "ok").as_bool(), some(true))
+    let r2 = ask(2, "total + 2")
+    assert_eq(field(field(r2[0], "data"), "text").as_str(), some("= 42 : int"))
+    assert_eq(field(field(r2[0], "data"), "kind").as_str(), some("result"))
+    call(app, request(3, "repl.reset", "{{}}"))
+    let r3 = ask(3, "total")
+    assert_eq(field(field(r3[r3.len() - 1], "data"), "ok").as_bool(), some(false))
+    ask(4, "let total = 1")
+    protocol.open_vault(app, root).expect("open")
+    let r5 = ask(5, "total")
+    assert_eq(field(field(r5[r5.len() - 1], "data"), "ok").as_bool(), some(false))
+    assert(
+        call(app, request(6, "repl.eval", r#"{"id":"notrepl","input":"1"}"#))
+            .get("error")
+            .is_some(),
+    )
+}

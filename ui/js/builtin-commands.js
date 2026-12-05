@@ -6,7 +6,9 @@ import { defineCommand } from "./commands.js";
 import { toggleLeft, toggleRight } from "./panels.js";
 import { closeTab, closeOthers } from "./tabs.js";
 import { createNote, createFolder, renameEntry, moveEntry, trashEntry, defaultFolder } from "./fileops.js";
-import { saveActive, shownPath, foldAll, unfoldAll, insertBlock, insertAtCursor } from "./editor.js";
+import { saveActive, shownPath, shownView, foldAll, unfoldAll, insertBlock, insertAtCursor } from "./editor.js";
+import { runCursorBlock, runSelection, cursorInBlock, selectedSource } from "./code-blocks.js";
+import { showConsole, clearConsole } from "./console.js";
 import { goBack, goForward, canBack, canForward } from "./history.js";
 import { openSettings, setSetting } from "./settings.js";
 import { openSwitcher } from "./switcher.js";
@@ -65,6 +67,13 @@ export function registerBuiltinCommands({ pickVault, leaveVault }) {
   def({ id: "insert-date", name: "Insert today's date", group: "Editor", desc: "Write today's date (YYYY-MM-DD) at the cursor.", when: inEditor, run: () => insertAtCursor(today()) });
   def({ id: "insert-table", name: "Insert table", group: "Editor", desc: "Insert a table with 3 columns.", when: inEditor, run: () => insertBlock(TABLE, 2, 10) });
   def({ id: "insert-callout", name: "Insert callout", group: "Editor", desc: "Insert a highlighted callout box.", when: inEditor, run: () => insertBlock(CALLOUT, 10, 15) });
+
+  // Colibri code
+  const selection = () => { const v = shownView(); return !!v && selectedSource(v.state).trim() !== ""; };
+  def({ id: "run-code", name: "Run code block", group: "Code", keys: "Ctrl+Enter", passive: true, desc: "Run the colibri code block the cursor is in; output appears under it. With text selected, Ctrl+Enter runs the selection instead.", when: () => { const v = shownView(); return !!v && cursorInBlock(v.state); }, run: () => { const v = shownView(); if (v) runCursorBlock(v); } });
+  def({ id: "run-selection", name: "Run selection", group: "Code", desc: "Run the selected text as Colibri code; the output goes to the console.", when: selection, run: () => { const v = shownView(); if (v) runSelection(v); } });
+  def({ id: "open-console", name: "Open Colibri console", group: "Code", desc: "Show the console in the right panel: try the vault API, run one line at a time.", run: () => showConsole() });
+  def({ id: "clear-console", name: "Clear console", group: "Code", desc: "Empty the console's log (what it defined stays; Reset forgets that too).", run: () => clearConsole() });
 
   // Only listed in Settings > Hotkeys: the key is handled by the editor or the dialog itself.
   def({ id: "find", name: "Find in note", group: "Editor", keys: "Ctrl+F", passive: true, hidden: true, desc: "Search inside the current note." });

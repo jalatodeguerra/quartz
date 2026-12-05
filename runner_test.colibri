@@ -1,0 +1,523 @@
+// Colibri code inside notes: the Rust Runner (a Vm of its own per run), on scratch vaults.
+import fs
+import json
+import path
+import process
+import shell
+import time
+
+/// What one run reported.
+struct Run {
+    out: str
+    errout: str
+    results: List[str]
+    done: bool
+    good: bool
+    error: str
+    line: int
+    ms: float
+    events: int
+}
+
+fn field(v: json.Value, key: str) -> json.Value => v.get(key) or json.Value.null()
+
+/// Collects the events of `id` until its `done` (or `limit` seconds). `wait_real` must run in a
+/// coroutine, and in a test `wait` is a fake clock.
+fn collect(r: shell.Runner, id: str, limit: float) -> Run {
+    return (go collect_co(r, id, limit)).join()
+}
+
+fn collect_co(r: shell.Runner, id: str, limit: float) -> Run {
+    let mut run = Run {
+        out: "",
+        errout: "",
+        results: [],
+        done: false,
+        good: false,
+        error: "",
+        line: 0,
+        ms: 0.0,
+        events: 0,
+    }
+    let start = time.now()
+    while !run.done && time.now() - start < limit {
+        while let some(text) = r.poll() {
+            let e = json.parse(text).expect("event JSON")
+            assert_eq(field(e, "id").as_str(), some(id))
+            run.events += 1
+            let kind = field(e, "kind").as_str().expect("kind")
+            if kind == "stdout" {
+                run.out += field(e, "text").as_str().expect("text")
+            } else if kind == "stderr" {
+                run.errout += field(e, "text").as_str().expect("text")
+            } else if kind == "result" {
+                run.results.push(field(e, "text").as_str().expect("text"))
+            } else if kind == "done" {
+                run.done = true
+                run.good = field(e, "ok").as_bool().expect("ok")
+                run.error = field(e, "error").as_str() or ""
+                run.line = field(e, "line").as_int() or 0
+                run.ms = field(e, "ms").as_float() or 0.0
+            }
+        }
+        wait_real(0.01)
+    }
+    return run
+}
+
+fn exec(r: shell.Runner, id: str, source: str, root: str) -> Run {
+    r.run(id, source, root, 5, true).expect("queued")
+    return collect(r, id, 20.0)
+}
+
+fn make_vault() -> str {
+    let root = fs.make_temp_dir("quartz-runner-").expect("temp")
+    fs.create_dir(path.join(root, "Projects")).expect("dir")
+    fs.create_dir(path.join(root, ".colibri")).expect("dir")
+    fs.write(path.join(root, "Welcome.md"), "Hello #intro").expect("note")
+    fs.write(path.join(root, "Projects/a.md"), "a note").expect("note")
+    fs.write(path.join(root, ".colibri/workspace.json"), "{{}}").expect("hidden")
+    fs.write(path.join(root, "picture.png"), "x").expect("not a note")
+    return root
+}
+
+test "a block runs: output arrives, ok is true, ms is set" {
+    let r = shell.Runner.start()
+    let run = exec(r, "t1", "print(\"hello\")\nprint(1 + 2)", "")
+    assert(run.done)
+    assert(run.good, run.error)
+    assert_eq(run.out, "hello\n3\n")
+    assert(run.ms > 0.0)
+    assert(!r.is_running("t1"))
+}
+
+test "top-level statements and fn main both run, main after the statements" {
+    let r = shell.Runner.start()
+    let run = exec(r, "t2", "print(\"top\")\nfn main() {{\n    print(\"main\")\n}}\n", "")
+    assert(run.good, run.error)
+    assert_eq(run.out, "top\nmain\n")
+    let only = exec(
+        r,
+        "t2b",
+        "fn main() -> Result[()] {{\n    print(\"only main\")\n    return ok(())\n}}\n",
+        "",
+    )
+    assert(only.good, only.error)
+    assert_eq(only.out, "only main\n")
+    let failing = exec(r, "t2c", "fn main() -> Result[()] {{\n    return err(\"nope\")\n}}\n", "")
+    assert(!failing.good)
+    assert(failing.error.contains("nope"), failing.error)
+}
+
+test "the standard library's pure modules work" {
+    let r = shell.Runner.start()
+    let src = "import json\nimport math\nimport regex\nimport str\nprint(math.floor(math.PI * 100.0))\nprint(json.encode([1, 2]) or \"\")\nprint(\"a-b\".split(\"-\").len())\n"
+    let run = exec(r, "t3", src, "")
+    assert(run.good, run.error)
+    assert_eq(run.out, "314.0\n[1,2]\n2\n")
+}
+
+test "a compile error is done ok:false with the rendered diagnostic and the line of the block" {
+    let r = shell.Runner.start()
+    let run = exec(r, "t4", "print(1)\nprint(2)\nlet x: int = \"text\"\n", "")
+    assert(run.done)
+    assert(!run.good)
+    assert_eq(run.line, 3)
+    assert(run.error.contains("code:3"), run.error)
+    assert_eq(run.out, "")
+}
+
+test "a panic keeps the output before it and names the line" {
+    let r = shell.Runner.start()
+    let run = exec(r, "t5", "print(\"before\")\nlet xs: List[int] = [1]\nprint(xs[5])\n", "")
+    assert(!run.good)
+    assert_eq(run.out, "before\n")
+    assert_eq(run.line, 3)
+    assert(run.error.contains("out of bounds") || run.error.contains("index"), run.error)
+}
+
+test "an endless loop ends at the timeout" {
+    let r = shell.Runner.start()
+    r.run("t6", "print(\"start\")\nwhile true {{\n}}\n", "", 1, true).expect("queued")
+    let run = collect(r, "t6", 10.0)
+    assert(run.done, "never ended")
+    assert(!run.good)
+    assert(run.error.contains("timeout"), run.error)
+    assert_eq(run.out, "start\n")
+    // Real time passed in the coroutine's wait_real calls; the fake clock of the test does not move.
+    assert(run.ms < 2500.0, "took {run.ms} ms")
+    assert(run.ms >= 900.0, "stopped early: {run.ms} ms")
+}
+
+test "a coroutine that waits too long is stopped too" {
+    let r = shell.Runner.start()
+    r
+        .run("t6b", "fn slow() {{\n    wait_real(100.0)\n}}\ngo slow()\n", "", 1, true)
+        .expect("queued")
+    let run = collect(r, "t6b", 10.0)
+    assert(!run.good)
+    assert(run.error.contains("timeout"), run.error)
+    assert(run.ms < 2500.0, "took {run.ms} ms")
+}
+
+test "the memory limit ends a run that hoards" {
+    let r = shell.Runner.start()
+    let src = "let xs: List[str] = []\nfor i in 0..100_000_000 {{\n    xs.push(\"x\".repeat(1000))\n}}\n"
+    r.run("t7", src, "", 30, true).expect("queued")
+    let run = collect(r, "t7", 40.0)
+    assert(run.done)
+    assert(!run.good)
+    assert(run.error.contains("memory"), run.error)
+}
+
+test "cancel stops a running block" {
+    let r = shell.Runner.start()
+    r.run("t8", "while true {{\n}}\n", "", 30, true).expect("queued")
+    assert(r.is_running("t8"))
+    (go cancel_later(r, "t8")).join()
+    let run = collect(r, "t8", 10.0)
+    assert(run.done)
+    assert(!run.good)
+    assert_eq(run.error.starts_with("stopped"), true)
+    assert(run.ms < 3000.0, "took {run.ms} ms")
+}
+
+fn cancel_later(r: shell.Runner, id: str) {
+    wait_real(0.2)
+    r.cancel(id)
+}
+
+test "one run per id, and at most four at a time" {
+    let r = shell.Runner.start()
+    r.run("same", "while true {{\n}}\n", "", 30, true).expect("queued")
+    assert(r.run("same", "print(1)", "", 5, true).is_err())
+    r.run("b", "while true {{\n}}\n", "", 30, true).expect("queued")
+    r.run("c", "while true {{\n}}\n", "", 30, true).expect("queued")
+    r.run("d", "while true {{\n}}\n", "", 30, true).expect("queued")
+    assert(r.run("e", "print(1)", "", 5, true).is_err())
+    for id in ["same", "b", "c", "d"] {
+        r.cancel(id)
+    }
+    (go wait_idle(r, ["same", "b", "c", "d"])).join()
+}
+
+/// Drains the events until none of `ids` is running.
+fn wait_idle(r: shell.Runner, ids: List[str]) {
+    let start = time.now()
+    while time.now() - start < 10.0 {
+        while let some(_) = r.poll() {}
+        let mut any = false
+        for id in ids {
+            any = any || r.is_running(id)
+        }
+        if !any {
+            return
+        }
+        wait_real(0.02)
+    }
+    panic("still running")
+}
+
+test "output is streamed while a run goes on" {
+    let r = shell.Runner.start()
+    let src = "print(\"one\")\nwait_real(0.4)\nprint(\"two\")\n"
+    // `wait_real` needs a coroutine: the block starts one.
+    let run = exec(
+        r,
+        "t9",
+        "fn go_on() {{\n    print(\"one\")\n    wait_real(0.4)\n    print(\"two\")\n}}\ngo go_on()\n",
+        "",
+    )
+    assert(run.good, run.error)
+    assert_eq(run.out, "one\ntwo\n")
+    assert(run.events >= 3, "output came in {run.events} events, expected the chunks and the done")
+    assert(src != "")
+}
+
+test "the vault module reads, lists, checks and writes inside the vault" {
+    let root = make_vault()
+    defer fs.remove_tree(root).expect("cleanup")
+    let r = shell.Runner.start()
+    let src = r#"import vault
+print(vault.read("Welcome.md") or "?")
+print(vault.list("") or [])
+print(vault.list("Projects") or [])
+print(vault.exists("Welcome.md"))
+print(vault.exists("nope.md"))
+print(vault.exists("Projects"))
+vault.write("Out/new.md", "written by code")?
+print(vault.read("Out/new.md") or "?")
+print(vault.root() != "")
+print(vault.now() > 1000000)
+"#
+    let wrapped = src.replace("import vault\n", "import vault\nfn main() -> Result[()] {{\n") +
+        "return ok(())\n}}\n"
+    let run = exec(r, "v1", wrapped, root)
+    assert(run.good, run.error)
+    let lines = run.out.split("\n")
+    assert_eq(lines[0], "Hello #intro")
+    assert_eq(lines[1], "[\"Projects/a.md\", \"Welcome.md\"]")
+    assert_eq(lines[2], "[\"Projects/a.md\"]")
+    assert_eq(lines[3], "true")
+    assert_eq(lines[4], "false")
+    assert_eq(lines[5], "true")
+    assert_eq(lines[6], "written by code")
+    assert_eq(lines[7], "true")
+    assert_eq(lines[8], "true")
+    // On disk, atomically: no temp file stays.
+    assert_eq(fs.read(path.join(root, "Out/new.md")).expect("file"), "written by code")
+    assert(!fs.exists(path.join(root, "Out/new.md.quartz-tmp")))
+}
+
+test "the vault module refuses escapes, dot folders and absolute paths" {
+    let root = make_vault()
+    defer fs.remove_tree(root).expect("cleanup")
+    let outside = fs.make_temp_dir("quartz-outside-").expect("temp")
+    defer fs.remove_tree(outside).expect("cleanup")
+    fs.write(path.join(outside, "secret.md"), "secret").expect("secret")
+    let r = shell.Runner.start()
+    let src = r#"import vault
+fn show(label: str, r: Result[str]) {
+    match r {
+        ok(v) => print("{label} OK {v}"),
+        err(e) => print("{label} ERR"),
+    }
+}
+fn main() {
+    show("up", vault.read("../secret.md"))
+    show("deep", vault.read("Projects/../../secret.md"))
+    show("dot", vault.read(".colibri/workspace.json"))
+    show("abs", vault.read("/etc/passwd"))
+    show("win", vault.read("C:/Windows/win.ini"))
+    show("missing", vault.read("nothing.md"))
+    let w1 = vault.write("../evil.md", "x")
+    print("w1 {w1.is_err()}")
+    let w2 = vault.write(".colibri/x", "x")
+    print("w2 {w2.is_err()}")
+    let w3 = vault.write("Projects/.hidden/x.md", "x")
+    print("w3 {w3.is_err()}")
+    let l = vault.list("..")
+    print("list {l.is_err()}")
+    print("ex {vault.exists("../secret.md")}")
+}
+"#
+    let run = exec(r, "v2", src, root)
+    assert(run.good, run.error)
+    for label in ["up", "deep", "dot", "abs", "win", "missing"] {
+        assert(run.out.contains("{label} ERR"), "{label} was not refused: {run.out}")
+    }
+    for line in ["w1 true", "w2 true", "w3 true", "list true", "ex false"] {
+        assert(run.out.contains(line), "{line} missing: {run.out}")
+    }
+    assert(!fs.exists(path.join(path.parent(root) or "", "evil.md")))
+    assert(!fs.exists(path.join(root, ".colibri/x")))
+}
+
+test "a symlink that leads out of the vault is refused" {
+    let root = make_vault()
+    defer fs.remove_tree(root).expect("cleanup")
+    let outside = fs.make_temp_dir("quartz-outside-").expect("temp")
+    defer fs.remove_tree(outside).expect("cleanup")
+    fs.write(path.join(outside, "secret.md"), "secret").expect("secret")
+    if process.run("ln", ["-s", outside, path.join(root, "link")]).is_err() {
+        return
+    }
+    let r = shell.Runner.start()
+    let run = exec(
+        r,
+        "v3",
+        "import vault\nprint(vault.read(\"link/secret.md\").is_err())\nprint(vault.write(\"link/new.md\", \"x\").is_err())\nprint(vault.list(\"\") or [])\n",
+        root,
+    )
+    assert(run.good, run.error)
+    assert_eq(run.out, "true\ntrue\n[\"Projects/a.md\", \"Welcome.md\"]\n")
+    assert(!fs.exists(path.join(outside, "new.md")))
+}
+
+test "writes can be turned off, and no vault means errors" {
+    let root = make_vault()
+    defer fs.remove_tree(root).expect("cleanup")
+    let r = shell.Runner.start()
+    r
+        .run(
+            "w",
+            "import vault\nprint(vault.write(\"x.md\", \"x\").is_err())\nprint(vault.read(\"Welcome.md\").is_ok())\n",
+            root,
+            5,
+            false,
+        )
+        .expect("queued")
+    let run = collect(r, "w", 10.0)
+    assert_eq(run.out, "true\ntrue\n")
+    assert(!fs.exists(path.join(root, "x.md")))
+    let nothing = exec(
+        r,
+        "nv",
+        "import vault\nprint(vault.read(\"a.md\").is_err())\nprint(vault.list(\"\").is_err())\nprint(vault.exists(\"a.md\"))\n",
+        "",
+    )
+    assert_eq(nothing.out, "true\ntrue\nfalse\n")
+}
+
+test "scripts have no fs, os, process, http or net" {
+    let r = shell.Runner.start()
+    for src in [
+        "import fs\nprint(fs.read(\"/etc/passwd\") or \"\")",
+        "import process\nprint(process.run(\"ls\", []) or \"\")",
+        "import os\nos.exit(0)",
+        "import os\nprint(os.env(\"HOME\") or \"\")",
+        "import http\nprint(http.get(\"http://127.0.0.1:1\") or \"\")",
+        "import net\nprint(\"x\")\nlet c = net.connect(\"127.0.0.1:1\")",
+        "import io\nlet l = io.read_line()",
+        "import time\nprint(time.unix())",
+        "import datetime\nprint(datetime.now())",
+    ] {
+        let run = exec(r, "cap", src, "")
+        assert(run.done)
+        assert(!run.good, "should have been refused: {src}\n{run.out}")
+        assert(run.out == "", "output before the refusal: {src}")
+    }
+}
+
+test "stderr is its own stream" {
+    let r = shell.Runner.start()
+    let run = exec(r, "e", "import io\nio.eprintln(\"to stderr\")\nprint(\"to stdout\")", "")
+    assert(run.good, run.error)
+    assert_eq(run.out, "to stdout\n")
+    assert_eq(run.errout, "to stderr\n")
+}
+
+test "too much output stops the run" {
+    let r = shell.Runner.start()
+    let run = exec(
+        r,
+        "big",
+        "for i in 0..10_000_000 {{\n    print(\"line number {{i}} of a long, long output\")\n}}\n",
+        "",
+    )
+    assert(!run.good)
+    assert(run.error.contains("printed more than"), run.error)
+    assert(run.out.len() <= 1100000)
+}
+
+test "unicode output survives chunking" {
+    let r = shell.Runner.start()
+    let run = exec(r, "u", "for i in 0..2000 {{\n    print(\"héllo wörld ✓ 日本語\")\n}}\n", "")
+    assert(run.good, run.error)
+    let lines = run.out.split("\n")
+    assert_eq(lines.len(), 2001)
+    assert_eq(lines[0], "héllo wörld ✓ 日本語")
+    assert_eq(lines[1999], "héllo wörld ✓ 日本語")
+}
+
+fn eval(r: shell.Runner, n: int, input: str) -> Run {
+    let id = "repl-{n}"
+    r.repl_eval(id, input, "", 5, true).expect("queued")
+    return collect(r, id, 20.0)
+}
+
+test "the console keeps state between entries" {
+    let r = shell.Runner.start()
+    let a = eval(r, 1, "let x = 1")
+    assert(a.good, a.error)
+    let b = eval(r, 2, "x + 1")
+    assert(b.good, b.error)
+    assert_eq(b.results, ["= 2 : int"])
+    let c = eval(r, 3, "fn double(n: int) -> int => n * 2")
+    assert(c.good, c.error)
+    let d = eval(r, 4, "double(x + 20)")
+    assert_eq(d.results, ["= 42 : int"])
+    let e = eval(r, 5, "let mut xs: List[int] = []\nxs.push(3)\nxs.push(4)\nprint(xs.len())")
+    assert(e.good, e.error)
+    assert_eq(e.out, "2\n")
+    let f = eval(r, 6, "xs")
+    assert_eq(f.results, ["= [3, 4] : List[int]"])
+    // Redefining a function replaces it.
+    assert(eval(r, 7, "fn double(n: int) -> int => n * 3").good)
+    assert_eq(eval(r, 8, "double(2)").results, ["= 6 : int"])
+    // A type error is reported with a line of the entry, and the session goes on.
+    let g = eval(r, 9, "let y: int = \"no\"")
+    assert(!g.good)
+    assert(g.error.contains("int"), g.error)
+    assert_eq(eval(r, 10, "x").results, ["= 1 : int"])
+    // A panic too.
+    let h = eval(r, 11, "xs[9]")
+    assert(!h.good)
+    assert_eq(eval(r, 12, "xs.len()").results, ["= 2 : int"])
+    // The vault is there.
+    let root = make_vault()
+    defer fs.remove_tree(root).expect("cleanup")
+    r.repl_eval("repl-13", "(vault.list(\"\") or []).len()", root, 5, true).expect("queued")
+    assert_eq(collect(r, "repl-13", 10.0).results, ["= 2 : int"])
+    // Reset forgets.
+    r.repl_reset()
+    let i = eval(r, 14, "x")
+    assert(!i.good)
+    assert(eval(r, 15, "let x = 5").good)
+    assert_eq(eval(r, 16, "x").results, ["= 5 : int"])
+}
+
+test "a console entry can be stopped and the session survives" {
+    let r = shell.Runner.start()
+    r.repl_eval("repl-a", "let kept = 7", "", 5, true).expect("queued")
+    assert(collect(r, "repl-a", 10.0).good)
+    r.repl_eval("repl-b", "while true {{\n}}", "", 30, true).expect("queued")
+    (go cancel_later(r, "repl-b")).join()
+    let stopped = collect(r, "repl-b", 10.0)
+    assert(!stopped.good)
+    assert(stopped.error.starts_with("stopped"), stopped.error)
+    r.repl_eval("repl-c", "kept", "", 5, true).expect("queued")
+    assert_eq(collect(r, "repl-c", 10.0).results, ["= 7 : int"])
+    r.repl_eval("repl-d", "while true {{\n}}", "", 1, true).expect("queued")
+    let slow = collect(r, "repl-d", 10.0)
+    assert(slow.error.contains("timeout"), slow.error)
+}
+
+/// The `colibri` blocks of a note, as a list of sources.
+fn blocks_of(text: str) -> List[str] {
+    let out: List[str] = []
+    let mut current: str? = none
+    for line in text.split("\n") {
+        if let some(code) = current {
+            if line.starts_with("```") {
+                out.push(code)
+                current = none
+            } else {
+                current = some(code + line + "\n")
+            }
+        } else if line.starts_with("```colibri") {
+            current = some("")
+        }
+    }
+    return out
+}
+
+test "the examples of the sample vault's Colibri.md run" {
+    let root = fs.make_temp_dir("quartz-sample-").expect("temp")
+    defer fs.remove_tree(root).expect("cleanup")
+    for name in fs.list("sample-vault").expect("the sample vault") {
+        let from = path.join("sample-vault", name)
+        if fs.is_file(from) {
+            fs.write(path.join(root, name), fs.read(from).expect("read")).expect("copy")
+        }
+    }
+    let r = shell.Runner.start()
+    let blocks = blocks_of(fs.read(path.join(root, "Colibri.md")).expect("note"))
+    assert_eq(blocks.len(), 5)
+    let hello = exec(r, "s0", blocks[0], root)
+    assert(hello.good, hello.error)
+    assert_eq(hello.out, "Hello from a note, Quartz!\n")
+    let count = exec(r, "s1", blocks[1], root)
+    assert(count.good, count.error)
+    assert(count.out.ends_with(" notes in this vault\n"), count.out)
+    let tags = exec(r, "s2", blocks[2], root)
+    assert(tags.good, tags.error)
+    assert(tags.out.contains("#colibri  1"), tags.out)
+    let wrote = exec(r, "s3", blocks[3], root)
+    assert(wrote.good, wrote.error)
+    assert(wrote.out.starts_with("wrote Note index.md with "), wrote.out)
+    assert(fs.read(path.join(root, "Note index.md")).expect("written").contains("- [[Colibri]]"))
+    let oops = exec(r, "s4", blocks[4], root)
+    assert(!oops.good)
+    assert_eq(oops.line, 2)
+}

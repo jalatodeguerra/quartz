@@ -12,6 +12,8 @@ import path
 const MAX_RECENT = 10
 const MIN_FONT_SIZE = 8
 const MAX_FONT_SIZE = 40
+const MIN_CODE_TIMEOUT = 1
+const MAX_CODE_TIMEOUT = 60
 
 /// The global settings. The field names are the keys the page uses.
 struct Settings {
@@ -24,6 +26,10 @@ struct Settings {
     live_preview: bool = true
     /// Rewrite the links to a note (and from a moved note) when it is renamed or moved.
     update_links_on_rename: bool = true
+    /// How long a Colibri code block (or the console) may run, in seconds.
+    code_timeout: int = 5
+    /// Whether code may write notes through `vault.write`.
+    code_allow_write: bool = true
 }
 
 /// One entry of the recent list, as stored.
@@ -83,6 +89,8 @@ const KEYS = [
     "show_line_numbers",
     "live_preview",
     "update_links_on_rename",
+    "code_timeout",
+    "code_allow_write",
 ]
 
 /// `settings` with `key` set to `value`. Unknown keys, values of the wrong type and values out of
@@ -120,6 +128,22 @@ pub fn apply(settings: Settings, key: str, value: json.Value) -> Result[Settings
     } else if key == "update_links_on_rename" {
         s.update_links_on_rename = value.as_bool() or {
             return err(error("`update_links_on_rename` must be true or false"))
+        }
+    } else if key == "code_timeout" {
+        let n = value.as_int() or {
+            return err(error("`code_timeout` must be a whole number of seconds"))
+        }
+        if n < MIN_CODE_TIMEOUT || n > MAX_CODE_TIMEOUT {
+            return err(
+                error(
+                    "`code_timeout` must be between {MIN_CODE_TIMEOUT} and {MAX_CODE_TIMEOUT} seconds",
+                ),
+            )
+        }
+        s.code_timeout = n
+    } else if key == "code_allow_write" {
+        s.code_allow_write = value.as_bool() or {
+            return err(error("`code_allow_write` must be true or false"))
         }
     } else {
         return err(error("unknown setting `{key}` (known: {KEYS.join(", ")})"))

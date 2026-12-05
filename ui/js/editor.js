@@ -22,6 +22,7 @@ import { helpers } from "./helpers.js";
 import { linkClicks, tagClicks, linkMenuItems } from "./links.js";
 import { findHeading } from "./headings.js";
 import { codeStyle, previewProse, sourceProse } from "./highlight.js";
+import { codeBlocks, setCodeHost } from "./code-blocks.js";
 
 const SAVE_DELAY_MS = 800;
 
@@ -69,6 +70,7 @@ function makeEntry(path, text, mtime) {
       folding,
       linkClicks,
       tagClicks,
+      codeBlocks,
       flashField,
       syntaxHighlighting(codeStyle),
       previewSlot.of(previewExt()),
@@ -111,6 +113,19 @@ export function onEditorChange(fn) {
 
 function notifyEditor(kind) {
   for (const fn of [...editorListeners]) fn(kind);
+}
+
+/** Applies state effects to an open note, shown or not (output of a code block arriving while another tab is shown). */
+function applyEffects(path, effects) {
+  const entry = docs.get(path);
+  if (!entry) return;
+  if (entry === shown && view) view.dispatch({ effects });
+  else entry.st = entry.st.update({ effects }).state;
+}
+
+/** The view of the shown note (null when none), for commands that work on the editor itself. */
+export function shownView() {
+  return shown && view ? view : null;
 }
 
 /** The state of the shown note (null when none is open) for the outline. */
@@ -361,6 +376,7 @@ export function initEditor(openSwitcher) {
   msg = document.getElementById("note-msg");
   crumbs = document.getElementById("crumbs");
   view = new EditorView({ parent: host });
+  setCodeHost({ path: () => (shown ? shown.path : null), apply: applyEffects });
   bar = el("div.statusbar", { id: "statusbar", role: "status", "aria-label": "Note status", hidden: true });
   document.getElementById("main").append(bar);
   empty.replaceChildren(
