@@ -1,0 +1,16 @@
+/* The quick-capture window (capture.html): a small always-on-top card. Colours come from app.css. */
+html, body { height: 100%; }
+.capture-body { margin: 0; background: var(--bg); color: var(--text); overflow: hidden; user-select: none; }
+.cap { height: 100vh; box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; padding: 12px 14px 10px; border: 1px solid var(--border); background: var(--bg); }
+.cap-head { display: flex; align-items: baseline; gap: 10px; font-size: 12px; color: var(--muted); }
+.cap-title { font-weight: 600; color: var(--acc); letter-spacing: .02em; }
+.cap-where { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cap-text { flex: 1; min-height: 0; resize: none; box-sizing: border-box; width: 100%; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); color: var(--text); font-size: 15px; line-height: 1.45; font-family: inherit; user-select: text; }
+.cap-text:focus-visible { outline: 2px solid var(--acc); outline-offset: 0; border-color: var(--acc); }
+.cap-text:disabled { opacity: .5; }
+.cap-novault { display: flex; align-items: center; gap: 12px; font-size: 13px; color: var(--warn); }
+.cap-novault[hidden] { display: none; }
+.cap-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12px; color: var(--muted); min-height: 18px; }
+.cap-msg { color: var(--ok); }
+.cap-msg.error { color: var(--danger); }
+.cap-keys kbd { font: 11px var(--mono, monospace); padding: 1px 5px; border: 1px solid var(--border); border-radius: 4px; background: var(--panel); }

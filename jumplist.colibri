@@ -1,0 +1,80 @@
+// The taskbar jump list as a model: the tasks "New note" and "Quick capture", and the recently opened
+// notes of the open vault as a category. The shell (shell/src/jumplist.rs, winint.rs) turns the model
+// into jump-list entries; each entry starts Quartz again with `args` (see launch.colibri).
+import json
+import path
+
+/// One entry.
+pub struct Item {
+    title: str
+    args: List[str]
+    description: str
+}
+
+/// The whole jump list.
+pub struct Model {
+    tasks: List[Item]
+    recent_title: str
+    recent: List[Item]
+}
+
+/// How many recent notes the list shows.
+pub const MAX_RECENT = 8
+
+fn is_visible_note(rel: str) -> bool {
+    if !rel.to_lower().ends_with(".md") {
+        return false
+    }
+    for part in rel.split("/") {
+        if part.starts_with(".") {
+            return false
+        }
+    }
+    return true
+}
+
+/// The model for the vault at `vault_path` ("" when none is open) and its recently opened notes
+/// (vault-relative paths, the last opened first). At most `limit` notes; the name of an entry is the
+/// note's name, or its path (without `.md`) when two entries would have the same name.
+pub fn build(vault_path: str, recent: List[str], limit: int) -> Model {
+    let tasks = [
+        Item {
+            title: "New note",
+            args: ["--new-note"],
+            description: "Create a note in the open vault",
+        },
+        Item {
+            title: "Quick capture",
+            args: ["--capture"],
+            description: "Jot something down in the capture note",
+        },
+    ]
+    let items: List[Item] = []
+    if vault_path != "" {
+        let notes = recent.filter(is_visible_note)
+        let mut count = notes.len()
+        if count > limit {
+            count = limit
+        }
+        let shown = notes[0..count]
+        for rel in shown {
+            let stem = rel[0..rel.len() - 3]
+            let name = path.file_name(stem) or stem
+            let twins = shown.filter(
+                fn(other) => (path.file_name(other[0..other.len() - 3]) or other) == name,
+            )
+            let title = if twins.len() > 1 { stem } else { name }
+            items.push(
+                Item {
+                    title: title,
+                    args: ["--open={vault_path}|{rel}"],
+                    description: rel,
+                },
+            )
+        }
+    }
+    return Model { tasks: tasks, recent_title: "Recent notes", recent: items }
+}
+
+/// The model as the JSON text the shell takes.
+pub fn to_json(m: Model) -> str => json.encode(m) or "{{}}"

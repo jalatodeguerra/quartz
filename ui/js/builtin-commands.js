@@ -16,6 +16,8 @@ import { openSwitcher } from "./switcher.js";
 import { openPalette } from "./palette.js";
 import { focusSearch, showTags } from "./search.js";
 import { modalName, closeModal } from "./modal.js";
+import { request } from "./backend.js";
+import { resolvedTheme } from "./theme.js";
 
 const p2 = (n) => String(n).padStart(2, "0");
 
@@ -57,7 +59,9 @@ export function registerBuiltinCommands({ pickVault, leaveVault }) {
   def({ id: "left", name: "Toggle left panel", group: "View", keys: "Ctrl+Shift+L", desc: "Show or hide the file tree and search.", run: () => toggleLeft() });
   def({ id: "right", name: "Toggle right panel", group: "View", keys: "Ctrl+Shift+R", desc: "Show or hide outline and backlinks.", run: () => toggleRight() });
   def({ id: "toggle-preview", name: "Toggle live preview", group: "View", keys: "Ctrl+E", desc: "Switch between live preview and source mode.", run: () => setSetting("live_preview", state.settings.live_preview === false) });
-  def({ id: "toggle-theme", name: "Toggle theme", group: "View", desc: "Switch between the dark and the light theme.", run: () => setSetting("theme", state.settings.theme === "light" ? "dark" : "light") });
+  def({ id: "toggle-theme", name: "Toggle theme", group: "View", desc: "Switch between the dark and the light theme.", run: () => setSetting("theme", resolvedTheme() === "light" ? "dark" : "light") });
+  def({ id: "quick-capture", name: "Quick capture", group: "App", desc: "Open the small capture window: type a thought, Enter adds it to the capture note (the same window the global hotkey opens).", global: true, run: () => request("capture.open", {}).catch((e) => toast(e.message)) });
+  def({ id: "hide-window", name: "Hide window to tray", group: "App", desc: "Hide Quartz in the notification area; the tray icon or the capture hotkey brings it back.", global: true, when: () => !!(state.native && state.native.tray), run: () => request("app.hide", {}).catch((e) => toast(e.message)) });
   def({ id: "settings", name: "Open settings", group: "App", keys: "Ctrl+,", desc: "Appearance, editor and files.", global: true, inModal: true, run: () => openSettings() });
   def({ id: "vault-health", name: "Vault health", group: "App", desc: "Broken links, orphan notes, unused attachments, empty notes and duplicate names.", run: () => openHealth() });
   def({ id: "open-vault", name: "Open vault…", group: "App", desc: "Open another folder as a vault.", run: () => pickVault() });

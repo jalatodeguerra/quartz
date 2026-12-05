@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <title>Quartz quick capture</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="css/app.css">
+  <link rel="stylesheet" href="css/capture.css">
+</head>
+<body class="capture-body">
+  <main id="cap" class="cap" aria-label="Quick capture">
+    <header class="cap-head">
+      <span class="cap-title">Quick capture</span>
+      <span id="cap-where" class="cap-where"></span>
+    </header>
+    <textarea id="cap-text" class="cap-text" placeholder="Jot something down…" aria-label="Text to capture" spellcheck="true" rows="3"></textarea>
+    <div id="cap-novault" class="cap-novault" hidden>
+      <span>No vault is open.</span>
+      <button id="cap-open-last" class="btn primary" type="button" hidden></button>
+    </div>
+    <footer class="cap-foot">
+      <span id="cap-msg" class="cap-msg" role="status" aria-live="polite"></span>
+      <span class="cap-keys"><kbd>Enter</kbd> save · <kbd>Shift+Enter</kbd> new line · <kbd>Esc</kbd> cancel</span>
+    </footer>
+  </main>
+  <script type="module" src="js/capture.js"></script>
+</body>
+</html>

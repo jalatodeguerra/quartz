@@ -8,6 +8,8 @@
 // v2 batch A: hover previews of links (also in the backlinks pane and the search results), block references
 // ([[Note#^id]] completion, the id written into the target, the preview of just that paragraph), unlinked mentions
 // with their Link button, and the vault health report.
+// v2 batch B (Windows integration): the System theme and the Windows accent colour, the capture settings with the hotkey
+// recorder, the palette commands, launches forwarded by a second instance, and the capture window's page.
 // Any console error fails the run.
 import { createRequire } from "node:module";
 import { createServer } from "node:http";
@@ -21,6 +23,7 @@ const { chromium } = require("playwright");
 const ui = resolve(dirname(fileURLToPath(import.meta.url)), "../ui");
 const shots = "/tmp/quartz-shots-m7b";
 const shotsV2 = "/tmp/quartz-shots-v2a";
+const shotsV2b = "/tmp/quartz-shots-v2b";
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".txt": "text/plain", ".png": "image/png" };
 
 const server = createServer(async (req, res) => {
@@ -41,6 +44,7 @@ const base = `http://127.0.0.1:${server.address().port}/`;
 
 await mkdir(shots, { recursive: true });
 await mkdir(shotsV2, { recursive: true });
+await mkdir(shotsV2b, { recursive: true });
 const browser = await chromium.launch();
 const errors = [];
 let step = "start";
@@ -2105,6 +2109,239 @@ try {
   await p9.keyboard.press("Escape");
   await p9.waitForSelector(".overlay", { state: "detached" });
   await p9.context().close();
+
+
+  // ---- v2 batch B: Windows integration ----------------------------------------------------------------------------
+  const pw = await newPage("?vault=1");
+  await pw.waitForSelector('#left .tnode[data-path="Welcome.md"]');
+  const dataTheme = () => pw.evaluate(() => document.documentElement.dataset.theme);
+  const accentVar = () => pw.evaluate(() => document.documentElement.style.getPropertyValue("--acc"));
+  const openSettingsSection = async (name) => {
+    if (!(await pw.locator('.dialog[aria-label="Settings"]').count())) await pw.keyboard.press("Control+,");
+    await pw.waitForSelector('.dialog[aria-label="Settings"]');
+    await pw.locator(".settings-tab", { hasText: name }).click();
+  };
+  const srow = (label) => pw.locator(".srow", { has: pw.locator(".t b", { hasText: new RegExp("^" + label + "$") }) });
+
+  step = "theme: System follows the operating system live";
+  await pw.emulateMedia({ colorScheme: "light" });
+  await openSettingsSection("Appearance");
+  const themeButtons = await srow("Theme").locator(".seg button").allInnerTexts();
+  check(themeButtons.join() === "Dark,Light,System", "Theme offers Dark, Light and System: " + themeButtons);
+  await srow("Theme").locator(".seg button", { hasText: "System" }).click();
+  await pw.waitForFunction(() => window.__mock.settings.theme === "system");
+  await pw.waitForFunction(() => document.documentElement.dataset.theme === "light");
+  await pw.emulateMedia({ colorScheme: "dark" });
+  await pw.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+  await pw.emulateMedia({ colorScheme: "light" });
+  await pw.waitForFunction(() => document.documentElement.dataset.theme === "light");
+  await pw.waitForFunction(() => window.__mock.titleDark === false);
+  await pw.emulateMedia({ colorScheme: "dark" });
+  await pw.waitForFunction(() => window.__mock.titleDark === true);
+  // The backend's own word (Windows' registry value) wins over prefers-color-scheme.
+  await pw.evaluate(() => { window.__mock.look.dark = false; });
+  await pw.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await pw.waitForFunction(() => document.documentElement.dataset.theme === "light");
+  await pw.evaluate(() => { window.__mock.look.dark = null; });
+  await pw.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await pw.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+  check((await dataTheme()) === "dark", "back to the OS's dark");
+
+  step = "theme: the Windows accent colour, readable for each theme";
+  const accentBefore = await pw.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--acc").trim());
+  check(accentBefore === "#2DD4BF", "the default accent is teal: " + accentBefore);
+  await srow("Use Windows accent colour").locator('[role="switch"]').click();
+  await pw.waitForFunction(() => window.__mock.settings.use_windows_accent === true);
+  await pw.waitForFunction(() => document.documentElement.style.getPropertyValue("--acc") === "#4CC2FF");
+  check((await pw.evaluate(() => document.documentElement.style.getPropertyValue("--on-acc"))) === "#0B1F1C", "text on the accent");
+  await pw.emulateMedia({ colorScheme: "light" });
+  await pw.waitForFunction(() => document.documentElement.style.getPropertyValue("--acc") === "#0067C0");
+  await pw.screenshot({ path: `${shotsV2b}/theme-system.png` });
+  await srow("Use Windows accent colour").locator('[role="switch"]').click();
+  await pw.waitForFunction(() => window.__mock.settings.use_windows_accent === false);
+  await pw.waitForFunction(() => document.documentElement.style.getPropertyValue("--acc") === "");
+  await srow("Theme").locator(".seg button", { hasText: "Dark" }).click();
+  await pw.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+  await pw.waitForFunction(() => window.__mock.titleDark === true);
+
+  step = "settings: capture hotkey, note, format and close to tray";
+  await openSettingsSection("Capture and tray");
+  const hkrow = srow("Quick capture hotkey");
+  check((await hkrow.locator("kbd.hk").innerText()) === "Ctrl+Alt+Space", "the default hotkey is shown: " + (await hkrow.locator("kbd.hk").innerText()));
+  await hkrow.locator("button", { hasText: "Change" }).click();
+  check((await hkrow.locator("kbd.hk").innerText()).includes("Press the keys"), "the recorder waits for the keys");
+  await pw.keyboard.press("Escape");
+  check((await pw.locator('.dialog[aria-label="Settings"]').count()) === 1, "Esc while recording cancels the recording, not the dialog");
+  check((await hkrow.locator("kbd.hk").innerText()) === "Ctrl+Alt+Space", "cancelled: the hotkey is unchanged");
+  await hkrow.locator("button", { hasText: "Change" }).click();
+  await pw.keyboard.down("Control");
+  await pw.keyboard.down("Alt");
+  await pw.keyboard.press("KeyJ");
+  await pw.keyboard.up("Alt");
+  await pw.keyboard.up("Control");
+  await pw.waitForFunction(() => window.__mock.settings.capture_hotkey === "Ctrl+Alt+J");
+  check((await hkrow.locator("kbd.hk").innerText()) === "Ctrl+Alt+J", "the recorded hotkey is shown");
+  // A hotkey another program owns is refused with the reason, and nothing changes.
+  await hkrow.locator("button", { hasText: "Change" }).click();
+  await pw.keyboard.down("Control");
+  await pw.keyboard.down("Alt");
+  await pw.keyboard.press("KeyK");
+  await pw.keyboard.up("Alt");
+  await pw.keyboard.up("Control");
+  await pw.waitForSelector(".toast", { hasText: "another program" });
+  check((await pw.evaluate(() => window.__mock.settings.capture_hotkey)) === "Ctrl+Alt+J", "a taken hotkey is not kept");
+  check((await hkrow.locator("kbd.hk").innerText()) === "Ctrl+Alt+J", "the row still shows the working hotkey");
+  await pw.evaluate(() => document.querySelectorAll(".toast").forEach((t) => t.remove()));
+  // A combination without Ctrl, Alt or Win is refused by the backend (Shift alone would take over typing).
+  await hkrow.locator("button", { hasText: "Change" }).click();
+  await pw.keyboard.press("Shift+KeyA");
+  await pw.waitForSelector(".toast", { hasText: "Ctrl, Alt or Win" });
+  await pw.evaluate(() => document.querySelectorAll(".toast").forEach((t) => t.remove()));
+  await hkrow.locator("button", { hasText: "Change" }).click();
+  await pw.keyboard.down("Control");
+  await pw.keyboard.down("Alt");
+  await pw.keyboard.press("Space");
+  await pw.keyboard.up("Alt");
+  await pw.keyboard.up("Control");
+  await pw.waitForFunction(() => window.__mock.settings.capture_hotkey === "Ctrl+Alt+Space");
+
+  const targetInput = srow("Capture note").locator("input");
+  await targetInput.fill("Journal/Quick");
+  await targetInput.press("Tab");
+  await pw.waitForFunction(() => window.__mock.settings.capture_target === "Journal/Quick.md");
+  await targetInput.fill("../escape.md");
+  await targetInput.press("Tab");
+  await pw.waitForSelector(".toast", { hasText: "not a valid path" });
+  check((await pw.evaluate(() => window.__mock.settings.capture_target)) === "Journal/Quick.md", "an invalid capture note is not kept");
+  check((await targetInput.inputValue()) === "Journal/Quick.md", "the field goes back to the saved value");
+  await targetInput.fill("Inbox.md");
+  await targetInput.press("Tab");
+  await pw.waitForFunction(() => window.__mock.settings.capture_target === "Inbox.md");
+  const capFormats = await srow("Capture format").locator(".seg button").allInnerTexts();
+  check(capFormats.join() === "Plain line,List item,With time", "capture capFormats: " + capFormats);
+  await srow("Capture format").locator(".seg button", { hasText: "List item" }).click();
+  await pw.waitForFunction(() => window.__mock.settings.capture_format === "list");
+  await srow("Capture format").locator(".seg button", { hasText: "With time" }).click();
+  await pw.waitForFunction(() => window.__mock.settings.capture_format === "timestamped");
+  await srow("Close to tray").locator('[role="switch"]').click();
+  await pw.waitForFunction(() => window.__mock.settings.close_to_tray === true);
+  await srow("Close to tray").locator('[role="switch"]').click();
+  await pw.waitForFunction(() => window.__mock.settings.close_to_tray === false);
+  await pw.evaluate(() => document.querySelectorAll(".toast").forEach((t) => t.remove()));
+  await pw.screenshot({ path: `${shotsV2b}/settings-capture.png` });
+  // Off removes the hotkey; setting it again brings it back.
+  await hkrow.locator("button", { hasText: "Off" }).click();
+  await pw.waitForFunction(() => window.__mock.settings.capture_hotkey === "");
+  check((await hkrow.locator("kbd.hk").innerText()) === "Off", "the hotkey can be turned off");
+  await pw.evaluate(async () => (await import("/js/settings.js")).setSetting("capture_hotkey", "Ctrl+Alt+Space"));
+  await pw.keyboard.press("Escape");
+  await pw.waitForSelector(".overlay", { state: "detached" });
+
+  step = "palette: Quick capture and Hide window to tray";
+  await pw.keyboard.press("Control+p");
+  await pw.keyboard.type("quick capt");
+  check((await pw.locator(".overlay .pitem, .overlay [role=option]").first().innerText()).includes("Quick capture"), "the palette offers Quick capture");
+  await pw.keyboard.press("Enter");
+  await pw.waitForSelector(".overlay", { state: "detached" });
+  check((await mockCalls(pw, "capture.open")).length === 1, "Quick capture asks the backend to open the capture window");
+  await pw.keyboard.press("Control+p");
+  await pw.keyboard.type("hide window");
+  check((await pw.locator(".overlay .pitem, .overlay [role=option]").first().innerText()).includes("Hide window to tray"), "the palette offers Hide window to tray");
+  await pw.keyboard.press("Enter");
+  await pw.waitForSelector(".overlay", { state: "detached" });
+  check((await mockCalls(pw, "app.hide")).length === 1, "Hide window to tray asks the backend");
+
+  step = "launch: a second instance's --open, --new-note and another vault";
+  await pw.evaluate(() => window.__mock.launch({ kind: "open", vault: "", same_vault: true, path: "Formatting.md" }));
+  await pw.waitForSelector('.tab.active[data-path="Formatting.md"]');
+  const launchTabs = await tabCount(pw);
+  await pw.evaluate(() => window.__mock.launch({ kind: "open", vault: "", same_vault: true, path: "Formatting.md" }));
+  await pw.waitForTimeout(150);
+  check((await tabCount(pw)) === launchTabs, "opening a note that is open only focuses its tab");
+  await pw.evaluate(() => window.__mock.launch({ kind: "new_note", vault: "", same_vault: true, path: "" }));
+  await pw.waitForSelector('.tab.active[data-path="Untitled.md"]');
+  await pw.keyboard.press("Escape");
+  await pw.evaluate(() => window.__mock.launch({ kind: "open", vault: "/home/user/Work", same_vault: false, path: "Welcome.md" }));
+  await pw.waitForFunction(() => window.__mock.calls.some((c) => c.method === "vault.open" && c.params.path === "/home/user/Work"));
+  await pw.waitForSelector('.tab.active[data-path="Welcome.md"]');
+  await pw.context().close();
+
+  step = "capture window: the page";
+  const capctx = await browser.newContext({ viewport: { width: 520, height: 220 }, deviceScaleFactor: 1 });
+  const cap1 = await capctx.newPage();
+  cap1.on("console", (m) => { if (m.type() === "error") errors.push(`capture console.error: ${m.text()}`); });
+  cap1.on("pageerror", (e) => errors.push(`capture pageerror: ${e.message}`));
+  await cap1.goto(base + "capture.html?novault");
+  await cap1.waitForSelector("#cap-novault:not([hidden])");
+  check((await cap1.locator("#cap-open-last").innerText()) === "Open Notes", "no vault: the page offers the last one: " + (await cap1.locator("#cap-open-last").innerText()));
+  check(await cap1.locator("#cap-text").isDisabled(), "no vault: the text area is off");
+  await cap1.screenshot({ path: `${shotsV2b}/capture-novault.png` });
+  await cap1.locator("#cap-open-last").click();
+  await cap1.waitForFunction(() => !document.getElementById("cap-text").disabled, null, { timeout: 8000 });
+  check(await cap1.locator("#cap-novault").isHidden(), "the vault opened: the notice is gone");
+  check((await cap1.locator("#cap-where").innerText()) === "Notes › Inbox.md", "where it goes: " + (await cap1.locator("#cap-where").innerText()));
+  check(await cap1.evaluate(() => document.activeElement.id === "cap-text"), "the text area has the focus");
+  await cap1.keyboard.type("buy milk");
+  await cap1.screenshot({ path: `${shotsV2b}/capture.png` });
+  await cap1.keyboard.press("Enter");
+  await cap1.waitForFunction(() => window.__mock.captures.length === 1);
+  const firstCapture = await cap1.evaluate(() => window.__mock.captures[0]);
+  check(firstCapture.text === "buy milk" && /^- buy milk \(\d{4}-\d{2}-\d{2} \d{2}:\d{2}\)$/.test(firstCapture.line), "Enter saves: " + JSON.stringify(firstCapture));
+  check((await cap1.locator("#cap-text").inputValue()) === "", "the text is cleared after saving");
+  await cap1.keyboard.type("two");
+  await cap1.keyboard.press("Shift+Enter");
+  await cap1.keyboard.type("lines");
+  check((await cap1.locator("#cap-text").inputValue()) === "two\nlines", "Shift+Enter is a new line");
+  check((await cap1.evaluate(() => window.__mock.captures.length)) === 1, "Shift+Enter does not save");
+  await cap1.keyboard.press("Enter");
+  await cap1.waitForFunction(() => window.__mock.captures.length === 2);
+  check((await cap1.evaluate(() => window.__mock.captures[1].line)).startsWith("- two\n  lines ("), "a multi-line capture is one list item");
+  await cap1.keyboard.press("Enter");
+  check((await cap1.locator("#cap-msg").innerText()).includes("Nothing to capture"), "Enter on an empty box says so and does not save");
+  check((await cap1.evaluate(() => window.__mock.captures.length)) === 2, "nothing was saved for an empty text");
+  await cap1.keyboard.type("draft I did not finish");
+  const hiddenBefore = await cap1.evaluate(() => window.__mock.hidden);
+  await cap1.keyboard.press("Escape");
+  await cap1.waitForFunction((n) => window.__mock.hidden === n + 1, hiddenBefore);
+  check((await cap1.locator("#cap-text").inputValue()) === "", "Esc cancels: the text is dropped");
+  // Losing focus only hides the window (the shell does it): the page keeps the draft.
+  await cap1.keyboard.type("keep me");
+  await cap1.evaluate(() => window.dispatchEvent(new Event("blur")));
+  check((await cap1.locator("#cap-text").inputValue()) === "keep me", "a draft survives losing focus");
+  // Shown again by the hotkey: the state is refreshed, the draft and the cursor stay.
+  await cap1.evaluate(() => window.quartz.receive(JSON.stringify({ event: "capture.show", data: { vault: "Work", target: "Inbox.md", format: "list", hotkey: "Ctrl+Alt+Space", theme: "dark", use_windows_accent: false, last: null, selftest: null } })));
+  await cap1.waitForFunction(() => document.getElementById("cap-where").textContent === "Work › Inbox.md");
+  check((await cap1.locator("#cap-text").inputValue()) === "keep me", "the draft is still there when shown again");
+  check(await cap1.evaluate(() => document.activeElement.id === "cap-text"), "and the cursor is back in it");
+  await capctx.close();
+
+  const capctx2 = await browser.newContext({ viewport: { width: 520, height: 220 }, deviceScaleFactor: 1 });
+  const cap2 = await capctx2.newPage();
+  cap2.on("pageerror", (e) => errors.push(`capture pageerror: ${e.message}`));
+  await cap2.goto(base + "capture.html?autotext=typed%20by%20the%20self-test");
+  await cap2.waitForFunction(() => window.__mock.captures.length === 1);
+  check((await cap2.evaluate(() => window.__mock.captures[0].text)) === "typed by the self-test", "the self-test hook saves through Enter");
+  await capctx2.close();
+
+  step = "no tray: the settings say so and the hide command is not offered";
+  const pn = await newPage("?vault=1&notray");
+  await pn.waitForSelector('#left .tnode[data-path="Welcome.md"]');
+  await pn.keyboard.press("Control+p");
+  await pn.keyboard.type("hide window");
+  check(!(await pn.locator(".overlay .pitem, .overlay [role=option]").allInnerTexts()).join().includes("Hide window"), "no tray, no Hide window command");
+  await pn.keyboard.press("Escape");
+  await pn.keyboard.press("Control+,");
+  await pn.waitForSelector('.dialog[aria-label="Settings"]');
+  await pn.locator(".settings-tab", { hasText: "Capture and tray" }).click();
+  check((await pn.locator(".srow", { hasText: "Close to tray" }).innerText()).includes("Not available here"), "Close to tray says why it cannot work");
+  await pn.context().close();
+  const ph = await newPage("?vault=1&hotkeyerror");
+  await ph.waitForSelector('#left .tnode[data-path="Welcome.md"]');
+  await ph.waitForSelector(".toast", { hasText: "another program" });
+  await ph.keyboard.press("Control+,");
+  await ph.locator(".settings-tab", { hasText: "Capture and tray" }).click();
+  check((await ph.locator(".hk-status").innerText()).includes("another program"), "the hotkey row shows why registration failed");
+  await ph.context().close();
 
   step = "selftest flow";
   const page2 = await newPage("?selftest");

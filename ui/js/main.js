@@ -20,6 +20,9 @@ import { runSelftest } from "./selftest.js";
 import { initHistory, goBack, goForward } from "./history.js";
 import { loadScripts, startScripts } from "./scripts.js";
 import { initHover } from "./hover.js";
+import { initTheme } from "./theme.js";
+import { openFile } from "./tabs.js";
+import { createNote, defaultFolder } from "./fileops.js";
 
 function showScreen(name) {
   const app = name === "app";
@@ -89,6 +92,28 @@ function onKeydown(e) {
   if (!cmd.when || cmd.when()) cmd.run({ via: "hotkey" });
 }
 
+/**
+ * What a launch asked for, from a second `quartz --open=...` (or the jump list, or the tray menu): another vault is
+ * opened after the unsaved notes are saved, then the note opens in a tab or a new note is made.
+ */
+async function handleLaunch(d) {
+  try {
+    if ((d.kind === "open" || d.kind === "vault") && d.vault && !d.same_vault) {
+      if (state.vault) { await flushAll(); await flush(); }
+      await openVault(d.vault);
+    }
+    if (d.kind === "open") {
+      if (!state.vault) toast("Open a vault first: " + d.path);
+      else await openFile(d.path);
+    } else if (d.kind === "new_note") {
+      if (!state.vault) toast("Open a vault first to make a note");
+      else await createNote(defaultFolder());
+    }
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
 async function pickVault() {
   try {
     const { path } = await backend.request("app.pick_folder", {});
@@ -114,7 +139,13 @@ async function boot() {
   state.version = ready.version;
   state.settings = ready.settings;
   state.recent = ready.recent;
+  state.native = ready.native || null;
+  // A launch that comes while the vault is still opening waits until the app is up.
+  const earlyLaunches = [];
+  let launchesLive = false;
+  backend.onEvent("app.launch", (d) => { if (launchesLive) handleLaunch(d); else earlyLaunches.push(d); });
   applySettings();
+  initTheme();
 
   registerBuiltinCommands({ pickVault, leaveVault });
   initHistory(); // before the editor: it reads the cursor of the note being left
@@ -144,6 +175,10 @@ async function boot() {
   if (ready.vault) await enterVault(ready.vault);
   else showScreen("welcome");
   emit("settings");
+
+  for (const d of [...(ready.launch || []), ...earlyLaunches]) await handleLaunch(d);
+  launchesLive = true;
+  if (ready.native && ready.native.hotkey_error && state.settings.capture_hotkey) toast("Quick capture hotkey: " + ready.native.hotkey_error);
 
   if (ready.selftest) runSelftest(ready.selftest);
 }

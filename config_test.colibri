@@ -23,8 +23,51 @@ test "the defaults" {
     assert(s.update_links_on_rename)
     assert_eq(
         json.encode(s).expect("json"),
-        r#"{"theme":"dark","font_size":16,"open_last_vault":true,"readable_line_length":true,"show_line_numbers":false,"live_preview":true,"update_links_on_rename":true,"code_timeout":5,"code_allow_write":true}"#,
+        r#"{"theme":"dark","font_size":16,"open_last_vault":true,"readable_line_length":true,"show_line_numbers":false,"live_preview":true,"update_links_on_rename":true,"code_timeout":5,"code_allow_write":true,"use_windows_accent":false,"close_to_tray":false,"capture_hotkey":"Ctrl+Alt+Space","capture_target":"Inbox.md","capture_format":"timestamped"}"#,
     )
+}
+
+test "the windows integration defaults" {
+    let s = config.Settings {}
+    assert(!s.use_windows_accent)
+    assert(!s.close_to_tray)
+    assert_eq(s.capture_hotkey, "Ctrl+Alt+Space")
+    assert_eq(s.capture_target, "Inbox.md")
+    assert_eq(s.capture_format, "timestamped")
+}
+
+test "the system theme, the tray and the capture settings are validated" {
+    let s = config.Settings {}
+    assert_eq(config.apply(s, "theme", val("\"system\"")).expect("theme").theme, "system")
+    assert(config.apply(s, "theme", val("\"sepia\"")).is_err())
+    assert(config.apply(s, "use_windows_accent", val("true")).expect("b").use_windows_accent)
+    assert(config.apply(s, "use_windows_accent", val("1")).is_err())
+    assert(config.apply(s, "close_to_tray", val("true")).expect("b").close_to_tray)
+    assert(config.apply(s, "close_to_tray", val("\"yes\"")).is_err())
+    // The hotkey is stored in its canonical form; the empty text turns it off.
+    assert_eq(
+        config.apply(s, "capture_hotkey", val("\"alt+control+k\"")).expect("k").capture_hotkey,
+        "Ctrl+Alt+K",
+    )
+    assert_eq(config.apply(s, "capture_hotkey", val("\"\"")).expect("off").capture_hotkey, "")
+    for bad in ["\"Space\"", "\"Shift+A\"", "\"Ctrl+Alt\"", "\"Ctrl+Nope\"", "5", "null"] {
+        assert(config.apply(s, "capture_hotkey", val(bad)).is_err(), "accepted: {bad}")
+    }
+    assert_eq(
+        config.apply(s, "capture_target", val("\"Notes\\\\Quick\"")).expect("t").capture_target,
+        "Notes/Quick.md",
+    )
+    for bad in ["\"\"", "\"../x.md\"", "\".hidden.md\"", "\"a:b\"", "3"] {
+        assert(config.apply(s, "capture_target", val(bad)).is_err(), "accepted: {bad}")
+    }
+    for good in ["plain", "list", "timestamped"] {
+        assert_eq(
+            config.apply(s, "capture_format", val("\"{good}\"")).expect("f").capture_format,
+            good,
+        )
+    }
+    assert(config.apply(s, "capture_format", val("\"fancy\"")).is_err())
+    assert(config.apply(s, "capture_format", val("true")).is_err())
 }
 
 test "valid settings are applied, and the original is untouched" {

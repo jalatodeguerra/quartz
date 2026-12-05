@@ -13,7 +13,8 @@
 // note.create, folder.create, entry.rename, entry.move, entry.trash, entry.reveal, app.open_url, settings.set,
 // workspace.save, recent.remove, code.run, code.cancel, repl.eval, repl.reset, links.complete, links.headings, links.resolve, links.backlinks,
 // links.opened, links.blocks, links.ensure_block, links.unlinked, links.link_mention, vault.health, search.query, tags.list, tags.complete, scripts.list, scripts.start, scripts.run, scripts.toggle, scripts.new,
-// scripts.reveal, scripts.log.clear, code.complete, code.diagnose, selftest.done and (self-test only) selftest.touch. An unknown
+// scripts.reveal, scripts.log.clear, code.complete, code.diagnose, app.system_look, app.theme, app.hide, capture.open,
+// selftest.done and (self-test only) selftest.touch, selftest.capture, selftest.capture_status. An unknown
 // method, a missing or wrong parameter, or a failing handler all end in an `error` answer; nothing
 // here panics on bad input. All paths are vault-relative with `/` (vault.validate_rel), and the
 // ones that change something may not name a hidden entry (a part that starts with `.`).
@@ -38,6 +39,41 @@
 //   entry.reveal {path}                  -> null           (shows it in the system's file manager)
 //   app.open_url {url}                   -> null           (http, https or mailto only: the system's browser)
 //   app.ready {tz?}                      `tz` is the page's UTC offset in seconds east (`vault.today()` uses it)
+//
+// Windows integration (the tray, the global hotkey, the quick-capture window, other launches, the jump list, the system theme).
+// `app.ready` also returns {launch: [Launch], native: {platform, tray, tray_error, hotkey_error}}: `native.tray` is whether the
+// tray icon exists, the two errors say why the tray icon or the hotkey is not there ("" when they are, or not asked for). `launch` is
+// what the command line of this start asked for besides opening a vault (Launch, below), once; the settings are in `settings`:
+//   theme "dark" | "light" | "system"     system follows the OS light/dark mode (the page decides, see below)
+//   use_windows_accent bool               the app's accent colour is Windows' (the page applies it)
+//   close_to_tray bool                    closing the main window hides it while the tray icon exists
+//   capture_hotkey str                    "Ctrl+Alt+Space" (stored in the form hotkey.colibri writes; "" is off). settings.set
+//                                         registers it first: when another program owns it the answer is an `error` and nothing changes
+//   capture_target str                    the note a capture is appended to, vault-relative, `.md` added ("Inbox.md")
+//   capture_format str                    "plain" | "list" | "timestamped" (capture.colibri)
+//   app.system_look {}                    -> {dark: bool|null, accent: {dark, light, on_dark, on_light}|null}   what Windows says: the app
+//                                           mode (light or dark) and the accent colour, moved to a readable contrast for each theme. Both
+//                                           null off Windows; the page then uses `prefers-color-scheme` and keeps its own accent.
+//   app.theme {dark}                      -> null   the page is dark (or not): the native title bar follows (DWM, Windows)
+//   app.hide {}                           -> null   the main window goes into the tray (an error when there is no tray icon)
+//   capture.open {}                       -> null   shows the capture window (what the hotkey and the tray's "Quick capture" do)
+// The capture window is a second page (capture.html) on the same event loop with a queue of its own, so a request is answered to the
+// window it came from. It may only call (handle_capture): capture.state {} -> {vault: name|null, target, format, hotkey, theme,
+// use_windows_accent, last: {name, path}|null, selftest}  (`last`: with no vault open, the last vault that can be opened);
+// capture.save {text, tz?} -> {path, created}  (appends one entry in the setting's format to the capture note, `tz` is the clock's
+// offset in seconds east, through fileops.write_note with the mtime it read, so a note someone else saved is never overwritten; an own
+// write: note.changed and, for a new note, tree.changed go to the main page; the window hides); capture.hide {} -> null (Esc);
+// capture.open_last {} -> null (asks the main page to open the last vault: the event `app.launch`); app.system_look.
+// It receives the event capture.show {state} when it is shown again (the text it holds stays as a draft).
+//
+// Events to the main page besides the ones above: `app.launch {kind, vault, same_vault, path}`: a launch asked for something.
+//   kind "open" (the note `path` of `vault`; "" is the open vault), "new_note", or "vault" (open `vault`); `same_vault` says the vault is the open one,
+//   so the page need not switch: it saves what is unsaved, then calls vault.open itself. Sent for a forwarded second launch (single
+//   instance), the tray's "New note" and `--open`/`--new-note` that came while the page was still starting (they come with
+//   `app.ready` as `launch` instead). The command line is launch.colibri: `--open="<vault>|<note>"`, `--new-note`, `--capture`, `--vault=PATH`.
+// What the system did, from the shell (Window.poll_native, see shell/src/lib.rs): the hotkey (the capture window shows, or hides when it
+// is open), the tray menu (Quick capture, Open Quartz, New note, Quit) and a click on the tray icon. The jump list (jumplist.colibri,
+// Windows) is set again 1.5 s after the last of: a note was opened, a vault opened or closed, an entry was renamed or moved.
 //
 // Colibri code in notes (the `Runner` of shell/, a Vm of its own per run; the standard library without
 // fs/os/process/net, plus the `vault` module scoped to the open vault):
@@ -176,14 +212,18 @@
 //   scripts.log {entry}                  a script run ended (or was skipped): one Entry
 //   app.notify {script, text}            a script asks for a message; app.status {script, text} for the status bar
 //                                        (empty text clears it); app.open {script, path} to open a note
+import capture
 import changes
 import config
 import fileops
 import fs
 import fsutil
 import health
+import jumplist
 import json
+import launch
 import links
+import os
 import search
 import path
 import process
@@ -241,6 +281,33 @@ pub class App {
     completer: shell.Completer?
     /// True from the moment a vault is opened until the page asks for the `app.start` scripts.
     start_due: bool
+    /// True when the app is part of the desktop for real: the tray icon, the global hotkey, the
+    /// jump list and the single-instance listener are set up (not in the tests, and not in a plain
+    /// `--selftest`).
+    native: bool
+    /// Another launch's messages arrive here (single instance); none when this app is not "the" instance.
+    instance: shell.Instance?
+    /// Why the tray icon or the hotkey is not there ("" when it is, or was not asked for).
+    tray_error: str
+    hotkey_error: str
+    /// The page's UTC offset in seconds east (`app.ready`), for the capture stamp.
+    tz: int
+    /// When the jump list is due to be set again (a clock time), 0 when nothing is waiting.
+    jump_due: float
+    /// The last jump list given to the shell, as JSON, so an unchanged one is not set again.
+    jump_last: str
+    /// Self-test only: the text the capture window types and saves on its own, and how many captures were saved.
+    capture_auto: str
+    capture_saved: int
+    /// Self-test only: "" for the normal flow, "instance" when the page waits for a second launch to
+    /// forward an `--open` (tools/instance-check.sh).
+    selftest_mode: str
+    /// What the command line of this launch asked for besides opening a vault (a note to open, a new
+    /// note): handed to the page with `app.ready`, once, because the page cannot take events before it
+    /// has started.
+    startup: List[launch.Action]
+    /// True once the page has asked `app.ready`: before that, an action that is for the page waits in `startup`.
+    page_ready: bool
 }
 
 /// A new app state from the saved config.
@@ -269,6 +336,18 @@ pub fn new_app(selftest: bool) -> App {
         scripts: scripts.new_engine(),
         completer: none,
         start_due: false,
+        native: false,
+        instance: none,
+        tray_error: "",
+        hotkey_error: "",
+        tz: 0,
+        jump_due: 0.0,
+        jump_last: "",
+        capture_auto: "",
+        capture_saved: 0,
+        selftest_mode: "",
+        startup: [],
+        page_ready: false,
     }
 }
 
@@ -757,6 +836,7 @@ fn vault_health(app: App) -> Result[json.Value] {
 fn links_opened(app: App, params: json.Value) -> Result[json.Value] {
     let rel = vault.validate_rel(str_param(params, "path")?)?
     links.opened(app.index, rel)
+    jump_changed(app)
     fire_hook(app, "note.opened", rel, "")
     return ok(json.Value.null())
 }
@@ -777,6 +857,7 @@ pub fn open_vault(app: App, p: str) -> Result[vault.Vault] {
     scripts.open(app.scripts, v.path, time.now())
     app.start_due = true
     app.recent = config.recent_add(app.recent, p, time.unix())
+    jump_changed(app)
     // The vault is open even when the list cannot be saved.
     save_config(app) or |e| {
         print("cannot save the config: {e}")
@@ -1150,7 +1231,9 @@ fn app_ready(app: App) -> Result[json.Value] {
         none    => json.Value.null()
     }
     let selftest = if app.selftest {
-        object([("note", json.Value.str(SELFTEST_NOTE))])
+        object(
+            [("note", json.Value.str(SELFTEST_NOTE)), ("mode", json.Value.str(app.selftest_mode))],
+        )
     } else {
         json.Value.null()
     }
@@ -1162,6 +1245,18 @@ fn app_ready(app: App) -> Result[json.Value] {
                 ("recent", to_value(config.recent_views(app.recent))?),
                 ("vault", vault_value_or_null),
                 ("selftest", selftest),
+                ("launch", take_startup(app)),
+                (
+                    "native",
+                    object(
+                        [
+                            ("platform", json.Value.str(os.platform())),
+                            ("tray", json.Value.bool(app.native && app.tray_error == "")),
+                            ("tray_error", json.Value.str(app.tray_error)),
+                            ("hotkey_error", json.Value.str(app.hotkey_error)),
+                        ],
+                    ),
+                ),
             ],
         ),
     )
@@ -1182,10 +1277,25 @@ fn set_setting(app: App, params: json.Value) -> Result[json.Value] {
     let value = params.get("value") or return err(error("missing parameter `value`"))
     let next = config.apply(app.settings, key, value)?
     let before = app.settings
+    // A hotkey is tried before it is kept: another program may own it, and then nothing changes.
+    if app.native && next.capture_hotkey != before.capture_hotkey {
+        if let some(w) = app.window {
+            w.set_hotkey(next.capture_hotkey) or |e| {
+                return err(error("{e}"))
+            }
+            app.hotkey_error = ""
+        }
+    }
     app.settings = next
     save_config(app) or |e| {
         app.settings = before
+        if app.native && next.capture_hotkey != before.capture_hotkey {
+            apply_hotkey(app)
+        }
         return err(e.context("cannot save the settings"))
+    }
+    if let some(w) = app.window {
+        w.set_close_to_tray(app.settings.close_to_tray)
     }
     return to_value(app.settings)
 }
@@ -1211,6 +1321,7 @@ fn moved(app: App, v: vault.Vault, from: str, to: str) {
     }
     changes.forget_below(app.writes, from)
     changes.remember_tree(app.writes, path.from_native(v.path), to)
+    jump_changed(app)
 }
 
 fn float_param(params: json.Value, key: str) -> Result[float] {
@@ -1268,11 +1379,371 @@ fn selftest_touch(app: App, params: json.Value) -> Result[json.Value] {
     return ok(json.Value.null())
 }
 
+// ---- Windows integration: the tray, the hotkey, the capture window, other launches, the jump list ---------
+
+/// How long after a change the jump list is set again (more changes in between share it).
+const JUMP_DELAY = 1.5
+
+fn show_main(app: App) {
+    let w = app.window or {
+        return
+    }
+    w.show_main() or |e| {
+        print("cannot show the window: {e}")
+    }
+}
+
+/// Sets up what the desktop offers, once the window exists: the "Close to tray" setting, the tray icon,
+/// the global hotkey and the jump list. Each that the system cannot give is logged and left out (a
+/// Linux desktop without a tray, a hotkey another program owns); the app goes on without it.
+pub fn start_native(app: App) {
+    let w = app.window or {
+        return
+    }
+    if !app.native {
+        return
+    }
+    w.set_close_to_tray(app.settings.close_to_tray)
+    w.start_tray() or |e| {
+        app.tray_error = "{e}"
+        print("tray icon: {e}")
+    }
+    apply_hotkey(app)
+    w.set_dark(app.settings.theme == "dark")
+    jump_changed(app)
+}
+
+fn apply_hotkey(app: App) {
+    let w = app.window or {
+        return
+    }
+    app.hotkey_error = ""
+    if app.settings.capture_hotkey == "" {
+        w.set_hotkey("") or |e| {
+            print("capture hotkey: {e}")
+        }
+        return
+    }
+    w.set_hotkey(app.settings.capture_hotkey) or |e| {
+        app.hotkey_error = "{e}"
+        print("capture hotkey: {e}")
+    }
+}
+
+/// What the capture page shows: the open vault, where a capture goes, and (with no vault open) the last
+/// vault it could open.
+fn capture_state(app: App) -> json.Value {
+    let mut vault_name = json.Value.null()
+    if let some(v) = app.current {
+        vault_name = json.Value.str(v.name)
+    }
+    let mut last = json.Value.null()
+    if app.current.is_none() {
+        for r in app.recent {
+            if fs.is_dir(path.from_native(r.path)) {
+                last = object([("name", json.Value.str(r.name)), ("path", json.Value.str(r.path))])
+                break
+            }
+        }
+    }
+    let mut auto = json.Value.null()
+    if app.selftest && app.capture_auto != "" {
+        auto = json.Value.str(app.capture_auto)
+    }
+    return object(
+        [
+            ("vault", vault_name),
+            ("target", json.Value.str(app.settings.capture_target)),
+            ("format", json.Value.str(app.settings.capture_format)),
+            ("hotkey", json.Value.str(app.settings.capture_hotkey)),
+            ("theme", json.Value.str(app.settings.theme)),
+            ("use_windows_accent", json.Value.bool(app.settings.use_windows_accent)),
+            ("last", last),
+            ("selftest", auto),
+        ],
+    )
+}
+
+/// Shows the capture window (the hotkey, the tray menu, the palette, a launch with `--capture`).
+pub fn open_capture(app: App) {
+    let w = app.window or {
+        return
+    }
+    w.open_capture() or |e| {
+        print("capture window: {e}")
+        return
+    }
+    // The page asks for its state when it loads; when it is already there it is told to look again.
+    w.send_capture(event("capture.show", capture_state(app).to_json() or "{{}}")) or |e| {
+        print("capture window: {e}")
+    }
+}
+
+fn hide_capture(app: App) {
+    if let some(w) = app.window {
+        w.hide_capture()
+    }
+}
+
+/// capture.save {text, tz?}: appends the text to the capture note and hides the window.
+fn capture_save(app: App, params: json.Value) -> Result[json.Value] {
+    let v = need_vault(app)?
+    let text = str_param(params, "text")?
+    let tz = (params.get("tz") or json.Value.null()).as_int() or app.tz
+    let line = capture.entry(text, app.settings.capture_format, capture.stamp(time.unix(), tz))?
+    let out = capture.append(v, app.settings.capture_target, line)?
+    // The same bookkeeping as a save from the page: the watcher does not report it again, the indexes
+    // learn it, and the page reloads the note where it is open.
+    own_write(app, out.path, out.text, out.mtime)
+    if out.created {
+        let now = tree_text(v)
+        if now != "" && now != app.last_tree {
+            app.last_tree = now
+            push_event(app, "tree.changed", "{{\"tree\":" + now + "}}")
+        }
+        fire_hook(app, "note.created", out.path, "")
+    } else {
+        fire_hook(app, "note.saved", out.path, "")
+    }
+    app.capture_saved += 1
+    app.capture_auto = ""
+    hide_capture(app)
+    return ok(
+        object([("path", json.Value.str(out.path)), ("created", json.Value.bool(out.created))]),
+    )
+}
+
+/// capture.open_last {}: with no vault open, asks the main page to open the last one (it saves and
+/// switches itself; the capture page looks again until the vault is there).
+fn capture_open_last(app: App) -> Result[json.Value] {
+    let state = capture_state(app)
+    let last = state.get("last") or json.Value.null()
+    let p = (last.get("path") or json.Value.null()).as_str() or {
+        return err(error("there is no vault to open"))
+    }
+    let m = Map[str, json.Value]()
+    m["kind"] = json.Value.str("vault")
+    m["vault"] = json.Value.str(p)
+    m["same_vault"] = json.Value.bool(false)
+    m["path"] = json.Value.str("")
+    push_event(app, "app.launch", json.Value.map(m).to_json() or "{{}}")
+    return ok(json.Value.null())
+}
+
+/// The requests of the capture page.
+fn route_capture(app: App, method: str, params: json.Value) -> Result[json.Value] {
+    if method == "capture.state" {
+        return ok(capture_state(app))
+    } else if method == "capture.save" {
+        return capture_save(app, params)
+    } else if method == "capture.hide" {
+        hide_capture(app)
+        return ok(json.Value.null())
+    } else if method == "capture.open_last" {
+        return capture_open_last(app)
+    } else if method == "app.system_look" {
+        return system_look()
+    }
+    return err(
+        error(
+            "unknown method `{method}` (the capture window knows capture.state, capture.save, capture.hide, capture.open_last, app.system_look)",
+        ),
+    )
+}
+
+/// Does what a launch asked for (a second launch forwarded it, or the tray menu was used).
+fn run_action(app: App, a: launch.Action) {
+    if a.kind == "capture" {
+        open_capture(app)
+        return
+    }
+    show_main(app)
+    if a.kind == "show" {
+        return
+    }
+    if !app.page_ready {
+        // A second launch that came while the page was still starting: it gets this with `app.ready`.
+        app.startup.push(a)
+        return
+    }
+    push_event(app, "app.launch", launch_data(app, a).to_json() or "{{}}")
+}
+
+/// An action as the page gets it: `{kind, vault, same_vault, path}`; `same_vault` says that the vault is the
+/// open one (or none was named), so the page need not switch.
+fn launch_data(app: App, a: launch.Action) -> json.Value {
+    let mut same = a.vault == ""
+    if let some(v) = app.current {
+        same = a.vault == "" || config.path_key(v.path) == config.path_key(a.vault)
+    }
+    let m = Map[str, json.Value]()
+    m["kind"] = json.Value.str(a.kind)
+    m["vault"] = json.Value.str(a.vault)
+    m["same_vault"] = json.Value.bool(same)
+    m["path"] = json.Value.str(a.path)
+    return json.Value.map(m)
+}
+
+/// The command line of this launch as actions; main.colibri calls it for its own arguments too.
+pub fn run_actions(app: App, actions: List[launch.Action]) {
+    for a in actions {
+        run_action(app, a)
+    }
+}
+
+/// Remembers what the command line asked for: `open` and `new_note` go to the page with `app.ready`
+/// (the vault of an `open` was opened by `boot`); `capture` shows the capture window at once.
+pub fn set_startup(app: App, actions: List[launch.Action]) {
+    for a in actions {
+        if a.kind == "open" || a.kind == "new_note" {
+            app.startup.push(a)
+        }
+    }
+}
+
+/// What `app.ready` tells the page to do about the command line, once.
+fn take_startup(app: App) -> json.Value {
+    let out: List[json.Value] = []
+    for a in app.startup {
+        out.push(launch_data(app, a))
+    }
+    app.startup = []
+    app.page_ready = true
+    return json.Value.list(out)
+}
+
+/// Takes what other launches forwarded (never waits): the pump calls it on every turn.
+pub fn poll_instance(app: App) {
+    let inst = app.instance or {
+        return
+    }
+    while let some(text) = inst.poll() {
+        let actions = launch.parse_message(text) or |e| {
+            print("ignored a message from another launch: {e}")
+            continue
+        }
+        run_actions(app, actions)
+    }
+}
+
+/// Takes what the system did (the hotkey, the tray menu, the main window going into the tray) and what
+/// the capture page asked, and answers the latter. Never waits.
+pub fn poll_native(app: App) {
+    let w = app.window or {
+        return
+    }
+    while let some(text) = w.poll_capture() {
+        w.send_capture(handle_from(app, text, true)) or print("send to the capture window failed")
+    }
+    while let some(text) = w.poll_native() {
+        let doc = json.parse(text) or {
+            continue
+        }
+        let name = (doc.get("event") or json.Value.null()).as_str() or ""
+        if name == "hotkey" {
+            // Pressed again while it is open: the window goes away (the draft stays).
+            if w.capture_visible() {
+                w.hide_capture()
+            } else {
+                open_capture(app)
+            }
+        } else if name == "tray.capture" {
+            open_capture(app)
+        } else if name == "tray.new_note" {
+            run_action(app, launch.Action { kind: "new_note", vault: "", path: "" })
+        } else if name == "tray.quit" {
+            w.close()
+        }
+    }
+}
+
+/// The jump list is out of date: set it again soon.
+pub fn jump_changed(app: App) {
+    if app.native && app.jump_due == 0.0 {
+        app.jump_due = time.now() + JUMP_DELAY
+    }
+}
+
+/// Sets the jump list when it is due and different from the one the shell has (Windows only; the shell
+/// ignores it elsewhere). The pump calls it on every turn.
+pub fn poll_jumplist(app: App) {
+    if !app.native || app.jump_due == 0.0 || time.now() < app.jump_due {
+        return
+    }
+    app.jump_due = 0.0
+    let w = app.window or {
+        return
+    }
+    let mut root = ""
+    let mut notes: List[str] = []
+    if let some(v) = app.current {
+        root = path.from_native(v.path)
+        notes = app.index.recent.filter(fn(rel) => fs.is_file(path.join(root, rel)))
+    }
+    let text = jumplist.to_json(jumplist.build(root, notes, jumplist.MAX_RECENT))
+    if text == app.jump_last {
+        return
+    }
+    app.jump_last = text
+    w.set_jump_list(text) or |e| {
+        print("jump list: {e}")
+    }
+}
+
+/// app.system_look {}: what Windows says about light or dark and its accent colour (nulls elsewhere).
+fn system_look() -> Result[json.Value] => json.parse(shell.system_look())
+
+/// app.theme {dark}: the page is dark (or not): the native title bar follows.
+fn app_theme(app: App, params: json.Value) -> Result[json.Value] {
+    let dark = (params.get("dark") or json.Value.null()).as_bool() or {
+        return err(error("parameter `dark` must be true or false"))
+    }
+    if let some(w) = app.window {
+        w.set_dark(dark)
+    }
+    return ok(json.Value.null())
+}
+
+/// app.hide {}: the main window goes into the tray.
+fn app_hide(app: App) -> Result[json.Value] {
+    let w = app.window or {
+        return err(error("there is no window"))
+    }
+    w.hide_main()?
+    return ok(json.Value.null())
+}
+
+/// selftest.capture {text}: the capture window opens and types and saves `text` on its own.
+fn selftest_capture(app: App, params: json.Value) -> Result[json.Value] {
+    if !app.selftest {
+        return err(error("not in self-test mode"))
+    }
+    app.capture_auto = str_param(params, "text")?
+    open_capture(app)
+    return ok(json.Value.null())
+}
+
+fn selftest_capture_status(app: App) -> Result[json.Value] {
+    if !app.selftest {
+        return err(error("not in self-test mode"))
+    }
+    let mut visible = false
+    if let some(w) = app.window {
+        visible = w.capture_visible()
+    }
+    return ok(
+        object(
+            [("saved", json.Value.int(app.capture_saved)), ("visible", json.Value.bool(visible))],
+        ),
+    )
+}
+
 /// Runs the method; the error of a failing one becomes the `error` answer.
 fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
     if method == "app.ready" {
         if let some(tz) = (params.get("tz") or json.Value.null()).as_int() {
             app.runner.set_timezone(tz)
+            app.tz = tz
         }
         return app_ready(app)
     } else if method == "app.pick_folder" {
@@ -1302,6 +1773,7 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         app.links_due = 0.0
         app.search_due = 0.0
         announce_vault_root(app)
+        jump_changed(app)
         return ok(json.Value.null())
     } else if method == "vault.tree" {
         let v = need_vault(app)?
@@ -1425,6 +1897,19 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         return selftest_touch(app, params)
     } else if method == "settings.set" {
         return set_setting(app, params)
+    } else if method == "app.system_look" {
+        return system_look()
+    } else if method == "app.theme" {
+        return app_theme(app, params)
+    } else if method == "app.hide" {
+        return app_hide(app)
+    } else if method == "capture.open" {
+        open_capture(app)
+        return ok(json.Value.null())
+    } else if method == "selftest.capture" {
+        return selftest_capture(app, params)
+    } else if method == "selftest.capture_status" {
+        return selftest_capture_status(app)
     } else if method == "workspace.save" {
         let v = need_vault(app)?
         let mut ws = vault.parse_workspace(params)?
@@ -1494,7 +1979,12 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
 
 /// Answers one message from the page: the text of the answer. Text that is not a request, or has
 /// no usable `method`, gets an `error` answer (with `"id": null` when there is no id to echo).
-pub fn handle(app: App, text: str) -> str {
+pub fn handle(app: App, text: str) -> str => handle_from(app, text, false)
+
+/// Like `handle`, for a request of the capture window (`capture` true) which has its own methods.
+pub fn handle_capture(app: App, text: str) -> str => handle_from(app, text, true)
+
+fn handle_from(app: App, text: str, capture: bool) -> str {
     let doc = json.parse(text) or |e| {
         return error_response("null", "the message is not JSON: {e}")
     }
@@ -1505,16 +1995,21 @@ pub fn handle(app: App, text: str) -> str {
     )
     let params = doc.get("params") or json.Value.map(Map[str, json.Value]())
     if params.is_null() {
-        return handle_with(app, id_json, method, json.Value.map(Map[str, json.Value]()))
+        return handle_with(app, id_json, method, json.Value.map(Map[str, json.Value]()), capture)
     }
     if params.kind() != "map" {
         return error_response(id_json, "`params` must be an object")
     }
-    return handle_with(app, id_json, method, params)
+    return handle_with(app, id_json, method, params, capture)
 }
 
-fn handle_with(app: App, id_json: str, method: str, params: json.Value) -> str {
-    let result = route(app, method, params) or |e| {
+fn handle_with(app: App, id_json: str, method: str, params: json.Value, capture: bool) -> str {
+    let routed = if capture {
+        route_capture(app, method, params)
+    } else {
+        route(app, method, params)
+    }
+    let result = routed or |e| {
         return error_response(id_json, "{e}")
     }
     let body = result.to_json() or |e| {

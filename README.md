@@ -52,8 +52,10 @@ is in the palette, and Settings > Hotkeys lists every command that has a key.
 
 ## How it fits together
 
-- `shell/` is a Rust binding crate (tao window + wry WebView, the native folder dialog from `rfd`, and
-  the file watcher from `notify`). The window lives on its own thread. Colibri never blocks on it:
+- `shell/` is a Rust binding crate (tao windows + wry WebViews, the native folder dialog from `rfd`, the
+  file watcher from `notify`, the tray from `tray-icon`, the global hotkey from `global-hotkey`). The windows (the
+  main one and the quick-capture one) share one event loop on a thread of their own, each with a queue of its own
+  (`poll` / `poll_capture`), and what the system does arrives with `poll_native`. Colibri never blocks on it:
   `Window.poll()` returns the next message from the page, `Window.send(json)` pushes one to the page.
   `shell.pick_folder(title)` shows the folder dialog on a worker thread, so Colibri's other
   coroutines keep running while it is open. `Watcher.start(folder)` watches the open vault on a
@@ -83,6 +85,79 @@ The UI folder and the sample vault are taken from the package folder (`os.progra
 | `--vault=PATH` | open this vault at start |
 | `--ui=DIR` | use another UI folder (default `./ui`) |
 | `--selftest` | run the self-test (below) |
+| `--open="<vault>\|<note>"` | open that note of that vault (starts Quartz, or goes to the one that is running) |
+| `--new-note` | a new note in the open vault |
+| `--capture` | the quick-capture window |
+| `--selftest-instance` | the self-test that waits for a second launch's `--open` (`tools/instance-check.sh`) |
+
+## Windows integration
+
+Quartz lives in the notification area, takes a note from anywhere, and looks like the rest of Windows. Everything
+below is optional and off or harmless where the system has no place for it (a Linux desktop without a tray, a hotkey
+another program owns): a line is logged, the app goes on.
+
+Settings keys (under `settings` in `config.json` in the config folder, or Settings in the app): `theme` (`dark`, `light`, `system`), `use_windows_accent`, `close_to_tray`, `capture_hotkey` (empty disables the hotkey), `capture_target` (a note of the vault, default `Inbox.md`), `capture_format` (`plain`, `list`, `timestamped`).
+
+- **Tray icon** (the Quartz crystal). The menu: *Quick capture*, *Open Quartz*, *New note*, *Quit*. A left click
+  shows and focuses the main window. **Settings > Capture and tray > Close to tray** (off by default) makes the window's
+  close button hide it instead of quitting while the tray icon exists; *Quit* in the tray menu really quits. The
+  palette has *Hide window to tray*.
+- **Quick capture**: the global hotkey (default `Ctrl+Alt+Space`, change it under Settings > Capture and tray by
+  pressing the keys you want; it needs Ctrl, Alt or Win; an error says so when another program owns the keys, and the old
+  hotkey keeps working) opens a small always-on-top window, centred on the monitor of the mouse, with no taskbar entry.
+  Type; **Enter** saves and closes, **Shift+Enter** is a new line, **Esc** cancels, and losing focus only hides it
+  (what you typed is still there next time). A capture is **appended** to the capture note (setting, default
+  `Inbox.md` in the vault's top folder, made when missing) as `- text (2026-12-05 14:07)`; the format setting
+  chooses a plain line, a list item or the list item with the time. It is written like any save: the file is never
+  overwritten when it changed meanwhile (the append starts again from the new text), the open tab shows the new line at
+  once, and it works while the main window is hidden in the tray. With no vault open the window says so and offers to
+  open the last one. *Quick capture* is also in the palette.
+- **Taskbar jump list**: right-click Quartz on the taskbar: the tasks *New note* and *Quick capture*, and *Recent
+  notes* (the last 8 opened notes of the open vault). Each entry starts Quartz with `--new-note`, `--capture` or
+  `--open="<vault>|<note>"`.
+- **One instance**: a second launch hands its arguments to the running Quartz and ends (a launch with no arguments
+  only brings the window forward), so a jump-list click opens the note in a tab of the window you already have.
+  The first Quartz listens on a loopback port and writes it, with a random token, to `instance.json` in the config
+  folder; a lock file left by a crash is found dead and replaced. The process also has the AppUserModelID
+  `Santiago.Quartz`, so the taskbar groups and pins it as one app.
+- **Theme**: Settings > Appearance > Theme has *System*: the page follows Windows' light or dark mode while it runs
+  (`prefers-color-scheme`, and the registry value `AppsUseLightTheme` when the backend can read it), and the native
+  title bar is dark when the theme is (`DwmSetWindowAttribute`, set again whenever the theme changes).
+  **Use Windows accent colour** (off by default) takes the accent colour chosen in Windows settings
+  (`HKCU\Software\Microsoft\Windows\DWM\AccentColor`) for buttons, selections and links; it is moved towards white or black until it
+  reaches a 4.5:1 contrast against the theme's background, separately for the dark and the light theme, and the text on
+  buttons is chosen for the result. Both are looked at again whenever the window gets the focus and every five seconds.
+
+### Making the jump list appear (a Start-menu shortcut)
+
+Windows only shows a jump list for a program that is *running or pinned* under the identity `Santiago.Quartz`.
+Run Quartz once, then right-click its taskbar button and *Pin to taskbar*, or make a Start-menu shortcut for it:
+
+```powershell
+# a shortcut to tools\run.ps1 in the Start menu (the working folder must be the package folder)
+$root = "C:\path\to\quartz"
+$lnk  = Join-Path ([Environment]::GetFolderPath("Programs")) "Quartz.lnk"
+$sh   = New-Object -ComObject WScript.Shell
+$s    = $sh.CreateShortcut($lnk)
+$s.TargetPath       = "powershell.exe"
+$s.Arguments        = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$root\tools\run.ps1`""
+$s.WorkingDirectory = $root
+$s.IconLocation     = "$root\shell\assets\quartz.ico"
+$s.Save()
+# the shortcut carries the identity, so the taskbar button and the jump list belong together
+```
+
+(For a built executable, `colibri build` and point `TargetPath` at the `.exe` instead, with the package folder as
+`WorkingDirectory`.) Then pin that shortcut. The icons are in `shell/assets/` (`quartz-16/32/48/256.png`, `quartz.ico`).
+
+**How a jump-list click restarts Quartz.** The entries start `current_exe()` with the arguments this process was started
+with, up to and including `--`, then the entry's own arguments, in the folder Quartz runs in. Under `colibri run .` the
+executable is the project's *runner* (in the Colibri cache folder), so an entry runs `<runner> run . -- --open=...` in the
+package folder (the log prints it at start: `launch: {"exe": ..., "prefix": [...]}`). That works as long as the runner
+is still in the cache (it is rebuilt when the Rust side or the engine changes) and shows a console window; a built
+executable (`colibri build`) takes the program's arguments directly and does not. The entries' icon is
+`shell/assets/quartz.ico` found from the working folder, else the executable's own. A built `.exe` has no embedded icon yet
+(it would need a resource script); the window and the tray get theirs at run time.
 
 ## Live preview and editing helpers
 
@@ -358,6 +433,7 @@ Headless on Linux: `xvfb-run -a tools/run.sh --selftest`.
 ## Tests
 
 ```
+tools/instance-check.sh           # single instance: a second launch with --open reaches the running one (Linux/macOS; xvfb is started when there is no display)
 colibri test .                    # paths, tree, settings, file operations, own-write logic, the watcher, the link index, search and tags, the code runner and its protocol, vault scripts (headers, hooks, guards, timers on the test clock) and completions, block references, unlinked mentions and the health report
 colibri bindings --check          # shell.cbi is up to date
 node tools/ui-smoke.mjs           # the page against the mock backend in headless Chromium (needs `playwright`); blocks, the console, settings and vault scripts too; screenshots in /tmp/quartz-shots-m7b

@@ -11,6 +11,7 @@ import * as L from "./mock-links.js";
 import * as S from "./mock-search.js";
 import { createMockRunner } from "./mock-code.js";
 import { createMockScripts } from "./mock-scripts.js";
+import { createMockNative, captureLine } from "./mock-native.js";
 
 const SAMPLE = {
   "Welcome.md": "# Welcome to Quartz\n\nQuartz is a small, fast notes app. Your notes are plain **markdown** files in a folder.\n\n- Press `Ctrl+O` to jump to any note\n- Browse the file tree on the left\n- See [[Getting started]] for the basics\n\n> Notes are editable: changes save by themselves.\n",
@@ -47,7 +48,7 @@ export function createMockBackend(deliver) {
   const params = new URLSearchParams(location.search);
   const selftest = params.has("selftest");
   const log = [];
-  const settings = { theme: "dark", font_size: 16, open_last_vault: true, readable_line_length: true, show_line_numbers: false, live_preview: true, update_links_on_rename: true, code_timeout: 5, code_allow_write: true };
+  const settings = { theme: "dark", font_size: 16, open_last_vault: true, readable_line_length: true, show_line_numbers: false, live_preview: true, update_links_on_rename: true, code_timeout: 5, code_allow_write: true, use_windows_accent: false, close_to_tray: false, capture_hotkey: "Ctrl+Alt+Space", capture_target: "Inbox.md", capture_format: "timestamped" };
   const SETTING_KEYS = Object.keys(settings);
   let recent = [
     { path: "/home/user/Notes", name: "Notes", opened_at: 1796400000, exists: true },
@@ -215,6 +216,9 @@ export function createMockBackend(deliver) {
     write(path, text) { files.set(path, { text, mtime: nextMtime() }); emitTreeSoon(); },
   });
   scripts.seed();
+  let captured = 0;
+  const mockHooks = {};
+  const native = createMockNative({ params, settings, deliver, mock: mockHooks });
   const handlers = {
     ...Object.fromEntries(Object.entries(scripts.handlers).map(([k, fn]) => [k, k.startsWith("scripts.") ? (p) => { needVault(); return fn(p); } : fn])),
     "search.query"({ q = "", limit = 0, case: matchCase = false, word = false }) {
@@ -315,7 +319,7 @@ export function createMockBackend(deliver) {
         touchRecent(openVaultPath);
         vault = vaultInfo(openVaultPath);
       }
-      return { version: VERSION, settings: { ...settings }, recent: recent.map((r) => ({ ...r })), vault, selftest: selftest ? { note: "Welcome.md" } : null };
+      return { version: VERSION, settings: { ...settings }, recent: recent.map((r) => ({ ...r })), vault, selftest: selftest ? { note: "Welcome.md", mode: "" } : null, launch: [], native: native.native() };
     },
     "app.pick_folder"() {
       return { path: "/home/user/Picked" };
@@ -454,11 +458,27 @@ export function createMockBackend(deliver) {
     "settings.set"({ key, value }) {
       if (!SETTING_KEYS.includes(key)) throw new Error("Unknown setting: " + key);
       if (typeof value !== typeof settings[key]) throw new Error("Wrong type for setting " + key);
-      if (key === "theme" && value !== "dark" && value !== "light") throw new Error("Invalid theme");
+      value = native.validate(key, value);
       if (key === "code_timeout" && (!Number.isInteger(value) || value < 1 || value > 60)) throw new Error("`code_timeout` must be between 1 and 60 seconds");
       settings[key] = value;
       return { ...settings };
     },
+    ...native.handlers,
+    // The self-test's capture: the real backend opens the capture window and its page types and saves; here the
+    // append happens at once, as an own write (note.changed, and tree.changed for a note that is new).
+    "selftest.capture"({ text }) {
+      needVault();
+      const line = captureLine(text, settings.capture_format);
+      const f = files.get(settings.capture_target);
+      const before = f && f.text ? f.text : "";
+      const next = before === "" ? line + "\n" : before.endsWith("\n") ? before + line + "\n" : before + "\n" + line + "\n";
+      files.set(settings.capture_target, { text: next, mtime: nextMtime() });
+      captured++;
+      emitChanged(settings.capture_target);
+      if (!f) emitTreeSoon();
+      return null;
+    },
+    "selftest.capture_status"() { return { saved: captured, visible: false }; },
     "workspace.save"(ws) {
       needVault();
       workspaces.set(openVaultPath, JSON.parse(JSON.stringify(ws)));
@@ -518,7 +538,7 @@ export function createMockBackend(deliver) {
     },
   };
 
-  const mock = { calls: log, settings, workspaces, selftest: null, handlers, files, folders, trash, outside, text: (p) => (files.get(p) || {}).text };
+  const mock = Object.assign(mockHooks, { calls: log, settings, workspaces, selftest: null, handlers, files, folders, trash, outside, text: (p) => (files.get(p) || {}).text });
   window.__mock = mock;
 
   return function postMessage(text) {

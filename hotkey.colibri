@@ -1,0 +1,144 @@
+// The global hotkey as text: `Ctrl+Alt+Space`. `parse` checks what the settings and the page's key
+// recorder give and `canonical` writes it in the one form that is stored (modifiers in the order Ctrl,
+// Alt, Shift, Win, then the key). The same grammar is in shell/src/hotkey.rs, which turns the stored
+// text into the keys the system registers; both have the same table of tests.
+import str
+
+/// A parsed hotkey.
+pub struct Hotkey {
+    ctrl: bool
+    alt: bool
+    shift: bool
+    win: bool
+    /// The canonical name of the key: `A`, `5`, `F9`, `Space`, `Up`, `Comma`, ...
+    key: str
+}
+
+/// Named keys: the canonical name, then the other spellings that are accepted.
+const NAMED = [
+    ("Space", ["space", "spacebar"]),
+    ("Enter", ["enter", "return"]),
+    ("Tab", ["tab"]),
+    ("Backspace", ["backspace"]),
+    ("Delete", ["delete", "del"]),
+    ("Insert", ["insert", "ins"]),
+    ("Home", ["home"]),
+    ("End", ["end"]),
+    ("PageUp", ["pageup", "pgup"]),
+    ("PageDown", ["pagedown", "pgdn"]),
+    ("Up", ["up", "arrowup"]),
+    ("Down", ["down", "arrowdown"]),
+    ("Left", ["left", "arrowleft"]),
+    ("Right", ["right", "arrowright"]),
+    ("Comma", ["comma", ","]),
+    ("Period", ["period", "."]),
+    ("Slash", ["slash", "/"]),
+    ("Backslash", ["backslash", "\\"]),
+    ("Semicolon", ["semicolon", ";"]),
+    ("Quote", ["quote", "'"]),
+    ("Backquote", ["backquote", "`"]),
+    ("Minus", ["minus", "-"]),
+    ("Equal", ["equal", "="]),
+    ("BracketLeft", ["bracketleft", "["]),
+    ("BracketRight", ["bracketright", "]"]),
+]
+
+/// The canonical name of the key written as `low` (lower case), or none.
+fn canonical_key(low: str) -> str? {
+    if low.len() == 1 {
+        let c = low.chars().to_list()[0]
+        if c.is_ascii() && c.is_alphanumeric() {
+            return some(low.to_upper())
+        }
+    }
+    if low.len() >= 2 && low.starts_with("f") {
+        let digits = low[1..low.len()]
+        if digits.chars().all(fn(c) => c.is_digit()) && !digits.starts_with("0") {
+            let n = str.parse_int(digits) or {
+                return none
+            }
+            if n >= 1 && n <= 24 {
+                return some("F{n}")
+            }
+        }
+    }
+    for (name, spellings) in NAMED {
+        if spellings.contains(low) {
+            return some(name)
+        }
+    }
+    return none
+}
+
+/// Parses `Ctrl+Alt+Space` (any case, spaces around the parts allowed; `Control`, `Option`, `Super`,
+/// `Meta` and `Windows` are accepted for the modifiers). It needs exactly one key and at least one of
+/// Ctrl, Alt or Win: Shift alone, or no modifier, would take over ordinary typing in every program.
+pub fn parse(spec: str) -> Result[Hotkey] {
+    if spec.trim() == "" {
+        return err(error("the hotkey is empty"))
+    }
+    let mut hk = Hotkey { ctrl: false, alt: false, shift: false, win: false, key: "" }
+    for part in spec.split("+") {
+        let token = part.trim()
+        if token == "" {
+            return err(error("`{spec}` has an empty part (a `+` must stand between keys)"))
+        }
+        let low = token.to_lower()
+        if low == "ctrl" || low == "control" {
+            if hk.ctrl {
+                return err(error("`{token}` is given twice"))
+            }
+            hk.ctrl = true
+        } else if low == "alt" || low == "option" {
+            if hk.alt {
+                return err(error("`{token}` is given twice"))
+            }
+            hk.alt = true
+        } else if low == "shift" {
+            if hk.shift {
+                return err(error("`{token}` is given twice"))
+            }
+            hk.shift = true
+        } else if low == "win" || low == "super" || low == "meta" || low == "windows" {
+            if hk.win {
+                return err(error("`{token}` is given twice"))
+            }
+            hk.win = true
+        } else {
+            if hk.key != "" {
+                return err(error("only one key is allowed, `{hk.key}` and `{token}` are two"))
+            }
+            hk.key = canonical_key(low) or {
+                return err(error("`{token}` is not a key a hotkey can use"))
+            }
+        }
+    }
+    if hk.key == "" {
+        return err(error("the hotkey has no key, only modifiers"))
+    }
+    if !(hk.ctrl || hk.alt || hk.win) {
+        return err(error("the hotkey needs Ctrl, Alt or Win (Shift alone would take over typing)"))
+    }
+    return ok(hk)
+}
+
+/// The stored form: `Ctrl+Alt+Shift+Win+Key`.
+pub fn canonical(hk: Hotkey) -> str {
+    let mut out = ""
+    if hk.ctrl {
+        out += "Ctrl+"
+    }
+    if hk.alt {
+        out += "Alt+"
+    }
+    if hk.shift {
+        out += "Shift+"
+    }
+    if hk.win {
+        out += "Win+"
+    }
+    return out + hk.key
+}
+
+/// `parse` and `canonical` in one step: the stored text for what was typed.
+pub fn normalize(spec: str) -> Result[str] => ok(canonical(parse(spec)?))

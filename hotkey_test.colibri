@@ -1,0 +1,55 @@
+import hotkey
+
+/// The message of a refusal ("" when the hotkey was accepted).
+fn why(spec: str) -> str {
+    let _ = hotkey.parse(spec) or |e| {
+        return "{e}"
+    }
+    return ""
+}
+
+fn canon(s: str) -> str => hotkey.normalize(s).expect("a valid hotkey")
+
+test "hotkeys are parsed and written in the canonical form" {
+    assert_eq(canon("Ctrl+Alt+Space"), "Ctrl+Alt+Space")
+    assert_eq(canon("alt+ctrl+SPACE"), "Ctrl+Alt+Space")
+    assert_eq(canon("control + shift + k"), "Ctrl+Shift+K")
+    assert_eq(canon("Win+Shift+f9"), "Shift+Win+F9")
+    assert_eq(canon("Ctrl+Alt+,"), "Ctrl+Alt+Comma")
+    assert_eq(canon("Ctrl+Alt+Left"), "Ctrl+Alt+Left")
+    assert_eq(canon("Ctrl+5"), "Ctrl+5")
+    assert_eq(canon("Ctrl+F24"), "Ctrl+F24")
+    assert_eq(canon("Ctrl+Alt+PgDn"), "Ctrl+Alt+PageDown")
+    assert_eq(canon("Ctrl+Alt+["), "Ctrl+Alt+BracketLeft")
+}
+
+test "what cannot be a global hotkey is refused with a reason" {
+    for bad in [
+        "",
+        " ",
+        "Space",
+        "Shift+A",
+        "Ctrl+Shift",
+        "Ctrl+A+B",
+        "Ctrl+Ctrl+A",
+        "Ctrl++",
+        "Ctrl+Nope",
+        "Ctrl+F0",
+        "Ctrl+F25",
+        "Ctrl+F01",
+        "Ctrl+Esc",
+        "+A",
+    ] {
+        assert(hotkey.parse(bad).is_err(), "`{bad}` should be refused")
+    }
+    assert(why("Ctrl+Nope").contains("Nope"))
+    assert(why("Shift+A").contains("Ctrl, Alt or Win"))
+}
+
+test "the flags are set" {
+    let h = hotkey.parse("Ctrl+Alt+Shift+Win+X").expect("hotkey")
+    assert(h.ctrl && h.alt && h.shift && h.win)
+    assert_eq(h.key, "X")
+    let a = hotkey.parse("Alt+1").expect("hotkey")
+    assert(!a.ctrl && a.alt && !a.shift && !a.win)
+}

@@ -1,0 +1,133 @@
+// What a launch asks for: the command line (`--open`, `--new-note`, `--capture`, `--vault`) as a list of
+// actions, and the message that carries them from a second launch to the running Quartz (single
+// instance, shell/src/instance.rs). The jump list's entries start Quartz with these arguments.
+//
+//   --open="<vault>|<note>"   open that note of that vault (a vault path, a `|`, a vault-relative path)
+//   --new-note                a new note in the open vault
+//   --capture                 the quick-capture window
+//   --vault=PATH              open this vault
+//   (nothing)                 a second launch with no arguments only brings the running window forward
+//
+// The message is one line of JSON: {"v": 1, "actions": [{"kind", "vault", "path"}]}. `kind` is `open`,
+// `new_note`, `capture`, `vault` or `show`.
+import json
+import path
+import vault
+
+/// One thing a launch asks for.
+pub struct Action {
+    kind: str
+    /// The vault (an absolute path) for `open` and `vault`; "" for `open` means the vault that is open.
+    vault: str
+    /// The vault-relative note for `open`.
+    path: str
+}
+
+const KINDS = ["open", "new_note", "capture", "vault", "show"]
+
+fn plain(kind: str) -> Action => Action { kind: kind, vault: "", path: "" }
+
+/// `p` made absolute against `cwd`, with `/` separators.
+fn absolute(p: str, cwd: str) -> str {
+    // A drive path (`C:\Users\me`) is absolute whatever system this runs on.
+    if p.len() >= 3
+        && p[1..2] == ":"
+        && (p[2..3] == "\\" || p[2..3] == "/")
+        && p[0..1].chars().all(fn(c) => c.is_alphabetic() && c.is_ascii()) {
+        return p.replace("\\", "/")
+    }
+    let clean = path.from_native(p)
+    if path.is_absolute(clean) {
+        return path.normalize(clean)
+    }
+    return path.normalize(path.join(path.from_native(cwd), clean))
+}
+
+/// The actions the command line asks for: `open` is the value of `--open`, `vault_arg` that of
+/// `--vault`; `cwd` is where relative paths are taken from. Gives an error for a `--open` that is not
+/// `<vault>|<note>` (or a bare vault-relative note) with a note path that is hidden or climbs out.
+pub fn from_args(
+    open: str?,
+    new_note: bool,
+    capture: bool,
+    vault_arg: str?,
+    cwd: str,
+) -> Result[List[Action]] {
+    let out: List[Action] = []
+    if let some(v) = vault_arg {
+        if v.trim() == "" {
+            return err(error("`--vault` needs a folder"))
+        }
+        out.push(Action { kind: "vault", vault: absolute(v, cwd), path: "" })
+    }
+    if let some(spec) = open {
+        if spec.trim() == "" {
+            return err(error("`--open` needs `<vault>|<note>`"))
+        }
+        let mut vault_path = ""
+        let mut rel = spec
+        if let some((head, tail)) = spec.rsplit_once("|") {
+            if head.trim() == "" {
+                return err(error("`--open` has no vault before the `|`"))
+            }
+            vault_path = absolute(head, cwd)
+            rel = tail
+        }
+        rel = rel.replace("\\", "/")
+        vault.validate_rel(rel).context("`--open` names a bad note path")?
+        for part in rel.split("/") {
+            if part.starts_with(".") {
+                return err(error("`--open` may not name a hidden note: `{rel}`"))
+            }
+        }
+        out.push(Action { kind: "open", vault: vault_path, path: rel })
+    }
+    if new_note {
+        out.push(plain("new_note"))
+    }
+    if capture {
+        out.push(plain("capture"))
+    }
+    return ok(out)
+}
+
+/// The message for the running instance: what to do, or just `show` when there was nothing to ask.
+pub fn message(actions: List[Action]) -> str {
+    let list = if actions.is_empty() { [plain("show")] } else { actions }
+    return json.encode(Message { v: 1, actions: list }) or "{{\"v\":1,\"actions\":[]}}"
+}
+
+struct Message {
+    v: int
+    actions: List[Action]
+}
+
+/// The actions in a message from another launch. Anything that is not such a message, or has an action
+/// of a kind this version does not know, is an error: a forwarded message is input, not trusted.
+pub fn parse_message(text: str) -> Result[List[Action]] {
+    let doc = json.parse(text)?
+    let version = (doc.get("v") or json.Value.null()).as_int() or {
+        return err(error("the message has no version"))
+    }
+    if version != 1 {
+        return err(error("the message is of version {version}, not 1"))
+    }
+    let list = doc.get("actions") or {
+        return err(error("the message has no `actions`"))
+    }
+    let actions = json.decode[List[Action]](list.to_json()?) or |e| {
+        return err(e.context("the actions are malformed"))
+    }
+    for a in actions {
+        if !KINDS.contains(a.kind) {
+            return err(error("unknown action `{a.kind}`"))
+        }
+        if a.kind == "open" {
+            vault.validate_rel(a.path).context("the note path of an `open` action is bad")?
+        }
+        if a.vault != "" && !path.is_absolute(path.from_native(a.vault)) {
+            return err(error("the vault of an action must be an absolute path"))
+        }
+    }
+    return ok(actions)
+}
