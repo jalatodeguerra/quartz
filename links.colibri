@@ -171,7 +171,7 @@ fn normalize_rel(p: str) -> str? {
 // ---- reading a note ----------------------------------------------------------------------------------
 
 /// The byte ranges of the inline code of a line: a run of backticks up to the next run of the same length.
-fn code_spans(s: str) -> List[(int, int)] {
+pub fn code_spans(s: str) -> List[(int, int)] {
     let out: List[(int, int)] = []
     if !s.contains("`") {
         return out
@@ -489,7 +489,7 @@ fn scan_line(s: str, line_no: int, out: List[Link]) {
 
 /// The marker (`` ` `` or `~`), length and rest of a code fence on this line, or ("", 0, ""). Quote
 /// marks in front are allowed; a backtick fence may not have a backtick in its info string.
-fn fence_of(line: str) -> (str, int, str) {
+pub fn fence_of(line: str) -> (str, int, str) {
     let mut t = line.trim_start()
     while t.starts_with(">") {
         t = t[1..t.len()].trim_start()
@@ -511,7 +511,7 @@ fn fence_of(line: str) -> (str, int, str) {
 }
 
 /// Whether `line` closes a fence opened with `mark` x `len`: the same mark at least as long, nothing else.
-fn closes_fence(line: str, mark: str, len: int) -> bool {
+pub fn closes_fence(line: str, mark: str, len: int) -> bool {
     let (m, k, rest) = fence_of(line)
     return m == mark && k >= len && rest.trim() == ""
 }
@@ -978,6 +978,12 @@ pub fn begin_build(idx: Index, root: str) {
 
 /// Reads up to `limit` of the notes still to be read. Returns how many are left.
 pub fn build_step(idx: Index, root: str, limit: int) -> int {
+    return build_step_with(idx, root, limit, fn(p: str, text: str) {})
+}
+
+/// `build_step` that also hands every note it read to `on_read(path, text)`, so that the search index
+/// does not read the files a second time.
+pub fn build_step_with(idx: Index, root: str, limit: int, on_read: fn(str, str)) -> int {
     let mut done = 0
     while idx.cursor < idx.pending.len() && done < limit {
         let p = idx.pending[idx.cursor]
@@ -988,6 +994,7 @@ pub fn build_step(idx: Index, root: str, limit: int) -> int {
             continue
         }
         let _ = put(idx, p, text)
+        on_read(p, text)
     }
     let left = idx.pending.len() - idx.cursor
     if left == 0 && !idx.pending.is_empty() {
@@ -1003,6 +1010,11 @@ pub fn remaining(idx: Index) -> int => idx.pending.len() - idx.cursor
 /// Makes the index match the folder: notes that are gone are forgotten, notes that are new are read.
 /// (A note whose text changed is `put` by the one who saw the change.)
 pub fn reconcile(idx: Index, root: str) -> bool {
+    return reconcile_with(idx, root, fn(p: str, text: str) {})
+}
+
+/// `reconcile` that hands every new note it read to `on_read(path, text)`.
+pub fn reconcile_with(idx: Index, root: str, on_read: fn(str, str)) -> bool {
     let now = list_notes(root)
     let seen = Set[str]()
     let mut changed = false
@@ -1013,6 +1025,7 @@ pub fn reconcile(idx: Index, root: str) -> bool {
                 continue
             }
             let _ = put(idx, p, text)
+            on_read(p, text)
             changed = true
         }
     }

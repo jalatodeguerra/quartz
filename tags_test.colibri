@@ -1,0 +1,80 @@
+// Tags: what counts as a tag in the body and in the front matter.
+import tags
+
+fn found(text: str) -> str => tags.parse(text).join(",")
+
+test "plain and nested tags are found in the body" {
+    assert_eq(found("a #one and #two/sub and #three_x-y"), "one,two/sub,three_x-y")
+    assert_eq(found("#first at the start"), "first")
+    assert_eq(found("line\n#second line\n  #third indented"), "second,third")
+    assert_eq(found("(see #paren) [#bracket] {{#brace}}"), "paren,bracket,brace")
+    assert_eq(found("unicode #café #日本語 #ñandú"), "café,日本語,ñandú")
+}
+
+test "headings, numbers and anchors are not tags" {
+    assert_eq(found("# Heading\n## Another\n### Third #real"), "real")
+    assert_eq(found("#123 and #2024 and #1/2"), "")
+    assert_eq(found("#2024-q1 and #1a and #_"), "2024-q1,1a,_")
+    assert_eq(found("Note#Heading and word#tag and a#b"), "")
+    assert_eq(found("http://example.com/#top and https://x.org/a#b"), "")
+    assert_eq(found("[text](#anchor) and [x](a.md#h)"), "")
+    assert_eq(found("# alone # and ## double"), "")
+    assert_eq(found("##notatag #### nor"), "")
+    assert_eq(found("price #"), "")
+}
+
+test "a tag ends at the first character that cannot be in it" {
+    assert_eq(found("#done. and #next, and #last! and #q? (#p)"), "done,next,last,q,p")
+    assert_eq(found("#a/b/ and #c//d and #e/"), "a/b,c,e")
+    assert_eq(found("#tag#other"), "tag")
+}
+
+test "code, wikilinks and the front matter do not count" {
+    assert_eq(found("`#inline` and #real"), "real")
+    assert_eq(found("```\n#fenced\n```\n#after"), "after")
+    assert_eq(found("~~~\n#tilde\n~~~\n#t2"), "t2")
+    assert_eq(found("```js\n#a\n````\n#b\n"), "b")
+    assert_eq(found("[[Note #not]] and #yes"), "yes")
+    assert_eq(found("[[Note#Heading]] #yes"), "yes")
+}
+
+test "front matter tags: inline list, scalar and block list" {
+    assert_eq(found("---\ntags: [a, b/c, \"d\"]\n---\nbody"), "a,b/c,d")
+    assert_eq(found("---\ntags: x, y\n---\n"), "x,y")
+    assert_eq(found("---\ntags: x y #z\n---\n"), "x,y,z")
+    assert_eq(found("---\ntags:\n  - one\n  - two/deep\n  - '#three'\n---\n"), "one,two/deep,three")
+    assert_eq(found("---\ntitle: T\ntags:\n- a\n\n- b\nother: x\n---\n"), "a,b")
+    assert_eq(found("---\nTags: [Up]\n---\n"), "Up")
+    assert_eq(found("---\ntag: single\n---\n"), "single")
+    assert_eq(found("---\r\ntags: [crlf]\r\n---\r\n"), "crlf")
+}
+
+test "front matter is only read at the very start and when closed" {
+    assert_eq(found("text\n---\ntags: [no]\n---\n"), "")
+    assert_eq(found("---\ntags: [open]\nno closing line"), "")
+    assert_eq(found("---\ntags: [123, ok, a b]\n---\n"), "ok,a,b")
+    assert_eq(found("---\nnested:\n  tags: [deep]\n---\n"), "")
+    assert_eq(found("---\n# a comment #nottag\ntags: [t]\n---\n#body"), "t,body")
+}
+
+test "tags found twice are kept once, whatever their case" {
+    assert_eq(found("#Foo #foo #FOO and #bar"), "Foo,bar")
+    assert_eq(found("---\ntags: [Foo]\n---\n#foo #Baz"), "Foo,Baz")
+}
+
+test "a nested tag stands for its parents too" {
+    assert_eq(tags.expand("a/b/c").join(","), "a,a/b,a/b/c")
+    assert_eq(tags.expand("solo").join(","), "solo")
+}
+
+test "valid tags" {
+    assert(tags.valid("a"))
+    assert(tags.valid("a/b"))
+    assert(tags.valid("2024-x"))
+    assert(!tags.valid("123"))
+    assert(!tags.valid("1/2"))
+    assert(!tags.valid("a b"))
+    assert(!tags.valid(""))
+    assert(!tags.valid("/a"))
+    assert(!tags.valid("a//b"))
+}

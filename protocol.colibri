@@ -12,7 +12,7 @@
 // Methods: app.ready, app.pick_folder, vault.open, vault.close, vault.tree, note.read, note.write,
 // note.create, folder.create, entry.rename, entry.move, entry.trash, entry.reveal, app.open_url, settings.set,
 // workspace.save, recent.remove, links.complete, links.headings, links.resolve, links.backlinks,
-// links.opened, selftest.done and (self-test only) selftest.touch. An unknown
+// links.opened, search.query, tags.list, tags.complete, selftest.done and (self-test only) selftest.touch. An unknown
 // method, a missing or wrong parameter, or a failing handler all end in an `error` answer; nothing
 // here panics on bad input. All paths are vault-relative with `/` (vault.validate_rel), and the
 // ones that change something may not name a hidden entry (a part that starts with `.`).
@@ -57,12 +57,38 @@
 //   links.opened {path}                   -> null        the page opened this note (remembered: the last 50,
 //                                           also in workspace.json as `recent`)
 //
+// The search index (search.colibri) holds the text and the tags of every note. It is fed by the very
+// reads that build the link index (the page's questions wait for the build, as for `links.*`) and follows
+// the same changes: saves, new notes, renames, moves, trashing and the watcher.
+//   search.query {q, limit?, case?, word?} -> {results: [{path, name, score, matches: [{line, text, ranges}],
+//                                            more}], total, took_ms}
+//                                           `q` is words (all must be in the note's text or name, accents and
+//                                           case do not matter), "exact phrases", -exclusions, `path:`,
+//                                           `file:` and `tag:#x` filters (each may be negated with `-`).
+//                                           Notes are ranked by name matches first, then by how often the
+//                                           words occur (`score`); at most `limit` (default and top 200).
+//                                           `matches` are the first 5 lines with a word on them: `line` is
+//                                           1-based, `text` the line without its indentation (cut around
+//                                           the match when long), `ranges` [start, end) offsets in
+//                                           characters (Unicode scalar values) into `text`; `more` is how
+//                                           many matching lines are not listed. `total` counts all notes
+//                                           that match. `case` matches the case, `word` whole words only.
+//   tags.list {}                          -> [{tag, count}]   every tag by name, as first written, without `#`;
+//                                           `a/b` counts for `a` too (a note counts once per tag)
+//   tags.complete {query}                 -> [{tag, count}]   at most 30, best first: the tag itself, then
+//                                           prefixes, then a part after `/`, then contains, then letters in
+//                                           order; most used first within a rank. `query` may start with `#`.
+// Tags are `#tag` and `#parent/child` in the text (not in code, links or headings' `# `) and `tags:` in the
+// front matter (tags.colibri has the rules).
+//
 // Images and other files of the open vault reach the page through the window's own `quartz` protocol:
 // `/vault/<vault-relative path>` (see Window.set_vault_root in shell/), not through these messages.
 //
 // Events, sent when someone else changes the vault (the watcher, see `poll_watcher`):
 //   note.changed {path, text?, mtime}    a .md/.txt file changed; `text` is left out above 5 MB
 //   tree.changed {tree}                  files or folders came, went or moved
+//   search.changed {}                    the text or the tags of some notes changed (the same moments, at most
+//                                        about every 200 ms): the page asks again
 //   links.changed {}                     the link index changed (a note was saved, created, moved or
 //                                        changed by someone else, or the build finished); sent at most
 //                                        about every 200 ms
@@ -73,6 +99,7 @@ import fs
 import fsutil
 import json
 import links
+import search
 import path
 import process
 import shell
@@ -112,10 +139,14 @@ pub class App {
     last_tree: str
     /// Who links to whom (links.colibri).
     index: links.Index
+    /// The text and tags of the notes, for search (search.colibri), fed by the same reads.
+    store: search.Store
     /// The vault folder the index was built from.
     index_root: str
     /// When `links.changed` is due (a clock time), 0 when nothing is waiting.
     links_due: float
+    /// When `search.changed` is due, 0 when nothing is waiting.
+    search_due: float
 }
 
 /// A new app state from the saved config.
@@ -136,8 +167,10 @@ pub fn new_app(selftest: bool) -> App {
         writes: changes.new_own(),
         last_tree: "",
         index: links.new_index(),
+        store: search.new_store(),
         index_root: "",
         links_due: 0.0,
+        search_due: 0.0,
     }
 }
 
@@ -277,9 +310,25 @@ fn links_changed(app: App) {
     }
 }
 
+/// Tells the page, soon, that the text or the tags of some notes changed.
+fn search_changed(app: App) {
+    if app.search_due == 0.0 {
+        app.search_due = time.now() + LINKS_DELAY
+    }
+}
+
+/// Hands what the link index read to the search index.
+fn feed(app: App) -> fn(str, str) {
+    let store = app.store
+    return fn(p: str, text: str) {
+        search.put(store, p, text)
+    }
+}
+
 /// Starts a fresh index for the vault (the notes are read by `index_step`, or at once by `need_index`).
 fn start_index(app: App, v: vault.Vault) {
     app.index = links.new_index()
+    app.store = search.new_store()
     app.index_root = path.from_native(v.path)
     if let some(ws) = vault.load_workspace(v) {
         app.index.recent = ws.recent
@@ -292,8 +341,9 @@ pub fn index_step(app: App) {
     if links.remaining(app.index) == 0 {
         return
     }
-    if links.build_step(app.index, app.index_root, BUILD_STEP) == 0 {
+    if links.build_step_with(app.index, app.index_root, BUILD_STEP, feed(app)) == 0 {
         links_changed(app)
+        search_changed(app)
     }
 }
 
@@ -301,8 +351,9 @@ pub fn index_step(app: App) {
 fn need_index(app: App) -> Result[links.Index] {
     let _ = need_vault(app)?
     if links.remaining(app.index) > 0 {
-        let _ = links.build_step(app.index, app.index_root, 1000000000)
+        let _ = links.build_step_with(app.index, app.index_root, 1000000000, feed(app))
         links_changed(app)
+        search_changed(app)
     }
     return ok(app.index)
 }
@@ -313,6 +364,10 @@ pub fn poll_links(app: App) {
         app.links_due = 0.0
         push_event(app, "links.changed", "{{}}")
     }
+    if app.search_due > 0.0 && time.now() >= app.search_due {
+        app.search_due = 0.0
+        push_event(app, "search.changed", "{{}}")
+    }
 }
 
 /// The index learns the text of a note the app wrote.
@@ -320,6 +375,8 @@ fn index_put(app: App, rel: str, text: str) {
     if links.put(app.index, rel, text) {
         links_changed(app)
     }
+    search.put(app.store, rel, text)
+    search_changed(app)
 }
 
 /// The result of changing the links after a rename or move.
@@ -363,6 +420,8 @@ fn relink(
         }
     }
     let done = links.apply_moves(idx, moves, texts)
+    search.move_docs(app.store, moves)
+    search_changed(app)
     for r in done {
         let full = path.join(root, r.path)
         fsutil.write_atomic(full, r.text) or |e| {
@@ -372,6 +431,7 @@ fn relink(
             let _ = links.put(idx, r.path, texts[r.old_path])
             continue
         }
+        search.put(app.store, r.path, r.text)
         let info = fs.stat_follow(full) or {
             continue
         }
@@ -436,6 +496,31 @@ fn links_resolve(app: App, params: json.Value) -> Result[json.Value] {
 fn links_backlinks(app: App, params: json.Value) -> Result[json.Value] {
     let idx = need_index(app)?
     return ok(links.backlinks_value(idx, str_param(params, "path")?))
+}
+
+/// search.query {q, limit?, case?, word?}
+fn search_query(app: App, params: json.Value) -> Result[json.Value] {
+    let _ = need_index(app)?
+    let q = opt_str_param(params, "q")? or ""
+    let limit = match params.get("limit") {
+        some(v) => v.as_int() or 0
+        none    => 0
+    }
+    let case = opt_bool_param(params, "case")?
+    let word = opt_bool_param(params, "word")?
+    return ok(search.run(app.store, q, case, word, limit))
+}
+
+/// tags.list
+fn tags_list(app: App) -> Result[json.Value] {
+    let _ = need_index(app)?
+    return ok(search.tag_list(app.store))
+}
+
+/// tags.complete {query}
+fn tags_complete(app: App, params: json.Value) -> Result[json.Value] {
+    let _ = need_index(app)?
+    return ok(search.tag_complete(app.store, opt_str_param(params, "query")? or ""))
 }
 
 /// links.opened
@@ -518,9 +603,12 @@ pub fn apply_batch(app: App, text: str) {
         index_put(app, n.path, text)
     }
     if out.tree_dirty {
-        if links.reconcile(app.index, root) {
+        let kept = app.index
+        if links.reconcile_with(app.index, root, feed(app)) {
             links_changed(app)
+            search_changed(app)
         }
+        let _ = search.retain(app.store, fn(p: str) => links.has(kept, p))
         let now = tree_text(v)
         if now != "" && now != app.last_tree {
             app.last_tree = now
@@ -692,7 +780,9 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         app.current = none
         app.watcher = none
         app.index = links.new_index()
+        app.store = search.new_store()
         app.links_due = 0.0
+        app.search_due = 0.0
         announce_vault_root(app)
         return ok(json.Value.null())
     } else if method == "vault.tree" {
@@ -781,7 +871,9 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         fileops.trash(v, rel)?
         changes.forget_below(app.writes, rel)
         links.remove_under(app.index, rel)
+        search.remove_under(app.store, rel)
         links_changed(app)
+        search_changed(app)
         return with_tree(app, v, [])
     } else if method == "entry.reveal" {
         let v = need_vault(app)?
@@ -818,6 +910,12 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         return links_backlinks(app, params)
     } else if method == "links.opened" {
         return links_opened(app, params)
+    } else if method == "search.query" {
+        return search_query(app, params)
+    } else if method == "tags.list" {
+        return tags_list(app)
+    } else if method == "tags.complete" {
+        return tags_complete(app, params)
     } else if method == "selftest.done" {
         return selftest_done(app, params)
     }
