@@ -10,7 +10,9 @@ if (-not $env:COLIBRI_HOME) { $env:COLIBRI_HOME = Join-Path $root '.engine\home'
 Push-Location $root
 try {
     # `--` so that the program's own flags are not taken for the tool's.
-    & colibri run . -- @args
+    $colibri = Join-Path $root '.engine\bin\colibri.exe'
+    if (-not (Test-Path $colibri)) { throw 'Colibri is not set up: run tools\setup.ps1 first' }
+    & $colibri run . -- @args
     exit $LASTEXITCODE
 } finally {
     Pop-Location

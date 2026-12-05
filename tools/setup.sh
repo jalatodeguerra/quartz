@@ -16,9 +16,10 @@ fi
 git -C "$ENGINE" fetch --quiet origin "$COMMIT" 2> /dev/null || git -C "$ENGINE" fetch --quiet origin
 git -C "$ENGINE" checkout --quiet "$COMMIT"
 
-cargo install --path "$ENGINE/crates/colibri-cli" --locked
+# Installed into .engine/bin, not ~/.cargo/bin, so a colibri you use for other work is left alone.
+cargo install --path "$ENGINE/crates/colibri-cli" --locked --root "$ROOT/.engine"
 
 echo
-echo "Colibri $COMMIT is installed. Before 'colibri run', set:"
-echo "  export COLIBRI_SOURCE=\"$ENGINE\""
+echo "Colibri $COMMIT is installed in .engine/bin. For a shell of your own:"
+echo "  export COLIBRI_SOURCE=\"$ENGINE\" PATH=\"$ROOT/.engine/bin:\$PATH\""
 echo "tools/run.sh does this for you."

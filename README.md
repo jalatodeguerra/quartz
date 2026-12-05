@@ -32,7 +32,7 @@ On Linux you need `libwebkit2gtk-4.1-dev` and `libgtk-3-dev` (and `xvfb` for hea
 ## Set up and run
 
 Colibri is pinned by the commit in `COLIBRI_COMMIT`. The setup script clones it into `.engine/colibri` and
-installs `colibri` from it; the binding crate's `colibri-runtime = "0.1"` is then patched by `colibri` to that
+installs `colibri` into `.engine/bin` (your global `colibri`, if any, is left alone); the binding crate's `colibri-runtime = "0.1"` is then patched by `colibri` to that
 checkout through `COLIBRI_SOURCE`, which `tools/run.ps1` sets.
 
 ```powershell

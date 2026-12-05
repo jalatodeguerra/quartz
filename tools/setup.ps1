@@ -20,8 +20,9 @@ if (-not (Test-Path (Join-Path $engine '.git'))) {
 Run git @('-C', $engine, 'fetch', 'origin')
 Run git @('-C', $engine, 'checkout', '--quiet', $commit)
 
-Run cargo @('install', '--path', (Join-Path $engine 'crates\colibri-cli'), '--locked')
+# Installed into .engine\bin, not ~/.cargo/bin, so a colibri you use for other work is left alone.
+Run cargo @('install', '--path', (Join-Path $engine 'crates\colibri-cli'), '--locked', '--root', (Join-Path $root '.engine'))
 
 Write-Host ''
-Write-Host "Colibri $commit is installed. tools\run.ps1 sets COLIBRI_SOURCE for you; for a shell of your own:"
-Write-Host "  `$env:COLIBRI_SOURCE = '$engine'"
+Write-Host "Colibri $commit is installed in .engine\bin. tools\run.ps1 uses it; for a shell of your own:"
+Write-Host "  `$env:COLIBRI_SOURCE = '$engine'; `$env:PATH = '$(Join-Path $root '.engine\bin');' + `$env:PATH"

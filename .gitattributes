@@ -1,0 +1,5 @@
+# `colibri` writes these with LF and compares them byte for byte; CRLF checkouts would show them as changed.
+*.cbi text eol=lf
+*.colibri text eol=lf
+colibri.rust.lock text eol=lf
+colibri.toml text eol=lf
