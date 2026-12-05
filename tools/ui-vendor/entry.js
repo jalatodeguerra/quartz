@@ -2,7 +2,7 @@
 // (Bundled by build.mjs into ../../ui/vendor/codemirror.js plus lazily loaded language chunks.)
 export { EditorState, EditorSelection, Compartment, Transaction, StateField, StateEffect, Prec, RangeSetBuilder, Facet } from "@codemirror/state";
 export { EditorView, lineNumbers, keymap, drawSelection, Decoration, ViewPlugin, WidgetType } from "@codemirror/view";
-export { history, historyKeymap, defaultKeymap, indentMore, indentLess } from "@codemirror/commands";
+export { history, historyKeymap, defaultKeymap, indentMore, indentLess, insertTab } from "@codemirror/commands";
 export { search, searchKeymap, highlightSelectionMatches } from "@codemirror/search";
 export { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 export {
