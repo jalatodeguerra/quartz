@@ -2153,11 +2153,14 @@ dependencies = [
 name = "quartz-shell"
 version = "0.1.0"
 dependencies = [
+ "colibri-lsp",
  "colibri-runtime",
  "colibri-std",
  "colibri-syntax",
+ "lsp-server",
  "notify",
  "rfd",
+ "serde_json",
  "tao",
  "wry",
 ]
