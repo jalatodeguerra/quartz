@@ -1,27 +1,42 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <title>Quartz</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <style>
-    :root { color-scheme: dark; }
-    body { margin: 0; padding: 24px; background: #1b1d23; color: #d8dae0;
-           font: 14px/1.5 system-ui, "Segoe UI", sans-serif; }
-    h1 { margin: 0 0 16px; font-size: 18px; font-weight: 600; }
-    button { background: #3b6ea5; color: #fff; border: 0; border-radius: 4px;
-             padding: 6px 14px; font: inherit; cursor: pointer; }
-    button:hover { background: #4a80ba; }
-    #ticks { margin: 16px 0 8px; color: #8d93a0; }
-    #log { margin: 0; padding: 12px; background: #14161a; border-radius: 4px;
-           min-height: 160px; font: 12px/1.5 Consolas, monospace; white-space: pre-wrap; }
-  </style>
+  <link rel="stylesheet" href="css/app.css">
 </head>
 <body>
-  <h1>Quartz spike</h1>
-  <button id="ping">Ping</button>
-  <div id="ticks">ticks from Colibri: <span id="tick-count">0</span></div>
-  <pre id="log"></pre>
-  <script src="app.js"></script>
+  <div id="app">
+    <!-- Title bar: the logo on the welcome screen, panel toggles + tabs in a vault -->
+    <header id="titlebar">
+      <div id="title-welcome" class="title-welcome"></div>
+      <div id="title-app" class="title-app" hidden>
+        <div id="title-left" class="title-left"></div>
+        <div id="tabs" class="tabs" role="tablist" aria-label="Open notes"></div>
+        <div class="title-right"></div>
+      </div>
+    </header>
+
+    <section id="welcome" class="welcome" hidden></section>
+
+    <div id="shell" class="shell" hidden>
+      <nav id="ribbon" class="ribbon" aria-label="Ribbon"></nav>
+      <aside id="left" class="panel panel-left" aria-label="Left panel"></aside>
+      <div id="rs-left" class="rs" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Resize left panel, use arrow keys"></div>
+      <main id="main" class="main">
+        <div id="crumbs" class="crumbs"></div>
+        <div id="editor-host" class="editor-host"></div>
+        <div id="note-msg" class="note-msg" hidden></div>
+        <div id="empty" class="note-msg" hidden></div>
+      </main>
+      <div id="rs-right" class="rs" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Resize right panel, use arrow keys"></div>
+      <aside id="right" class="panel panel-right" aria-label="Right panel"></aside>
+    </div>
+
+    <div id="modal-root"></div>
+    <div id="toasts" class="toasts" aria-live="polite"></div>
+  </div>
+  <script type="module" src="js/main.js"></script>
 </body>
 </html>
