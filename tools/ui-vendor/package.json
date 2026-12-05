@@ -1,0 +1,22 @@
+{
+  "name": "quartz-ui-vendor",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Builds ui/vendor/codemirror.js (CodeMirror 6 bundle) and copies the Inter font. Run `npm install && npm run build`.",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@codemirror/lang-markdown": "6.5.3",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.2",
+    "@fontsource/inter": "5.3.0",
+    "@fontsource/jetbrains-mono": "5.3.0",
+    "@lezer/highlight": "1.2.5"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}
