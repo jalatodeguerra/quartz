@@ -1,0 +1,96 @@
+// Quartz spike: opens a window and talks to its page, while other coroutines keep running.
+//
+//   colibri run .                      the window, until it is closed
+//   colibri run . -- --selftest        headless-friendly check: prints SPIKE OK and exits 0
+//   colibri run . -- --ui=some/folder  another UI folder
+//
+// The UI folder is resolved against the current folder (`colibri run .` from the package
+// folder, which `tools/run.ps1` makes sure of), because a Colibri program has no way to ask where
+// its own files are (see the README).
+import args
+import os
+import path
+import protocol
+import shell
+import time
+
+/// How long the self-test may take before it fails.
+const SELFTEST_SECONDS = 15.0
+/// Ticks that must be seen while the window is open for the self-test to pass.
+const SELFTEST_TICKS = 2
+
+/// What the coroutines share. A class, so that all of them see the same fields.
+class State {
+    selftest: bool
+    pings: int = 0
+    ticks: int = 0
+    failed: bool = false
+}
+
+/// Drains the page's messages ~60 times a second and answers them.
+fn pump(win: shell.Window, state: State) {
+    while win.is_open() {
+        while let some(text) = win.poll() {
+            match protocol.decode(text) {
+                .Ready => {
+                    win.send(protocol.hello(state.selftest)) or print("send failed")
+                }
+                .Ping(n) => {
+                    state.pings += 1
+                    win.send(protocol.pong(n, time.now())) or print("send failed")
+                }
+                .Unknown(t) => print("unknown message: {t}")
+            }
+        }
+        wait_real(0.016)
+    }
+}
+
+/// Pushes a tick every second: it only runs because `pump` waits instead of blocking.
+fn ticker(win: shell.Window, state: State) {
+    while win.is_open() {
+        wait_real(1.0)
+        if win.is_open() {
+            state.ticks += 1
+            win.send(protocol.tick(state.ticks)) or print("send failed")
+        }
+    }
+}
+
+/// Ends the self-test: closes the window as soon as it passed, or after the time limit.
+fn judge(win: shell.Window, state: State) {
+    let start = time.now()
+    while win.is_open() {
+        if state.pings >= 1 && state.ticks >= SELFTEST_TICKS {
+            print("SPIKE OK (pings {state.pings}, ticks {state.ticks})")
+            win.close()
+            return
+        }
+        if time.now() - start > SELFTEST_SECONDS {
+            print("SPIKE FAILED (pings {state.pings}, ticks {state.ticks})")
+            state.failed = true
+            win.close()
+            return
+        }
+        wait_real(0.05)
+    }
+}
+
+fn main() -> Result[()] {
+    let selftest = args.flag("selftest")
+    let ui = args.value("ui") or path.join(os.cwd()?, "ui")
+    let win = shell.Window.open("Quartz", ui, 900, 600)?
+    let state = State { selftest: selftest }
+
+    let p = go pump(win, state)
+    let t = go ticker(win, state)
+    if selftest {
+        (go judge(win, state)).join()
+    }
+    p.join()
+    t.join()
+    if state.failed {
+        os.exit(1)
+    }
+    return ok(())
+}

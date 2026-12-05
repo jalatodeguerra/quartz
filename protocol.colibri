@@ -1,0 +1,55 @@
+// The messages between the page and Colibri, and what Colibri answers.
+// Pure code (no window, no clock): everything here is covered by tests.colibri.
+import json
+
+/// A message from the page, decoded.
+pub enum Incoming {
+    Ready
+    Ping(n: int)
+    Unknown(text: str)
+}
+
+/// `{"type":"hello","selftest":...}`: the answer to `ready`.
+struct Hello {
+    @rename("type") kind: str
+    selftest: bool
+}
+
+/// `{"type":"pong","n":...,"at":...}`: the answer to `ping`.
+struct Pong {
+    @rename("type") kind: str
+    n: int
+    at: float
+}
+
+/// `{"type":"tick","count":...}`: pushed by Colibri on its own.
+struct Tick {
+    @rename("type") kind: str
+    count: int
+}
+
+/// Reads the text of a message from the page. Anything that is not a message that Colibri
+/// knows is `Unknown`, with the text kept for the log.
+pub fn decode(text: str) -> Incoming {
+    let doc = json.parse(text) or {
+        return .Unknown(text: text)
+    }
+    let kind = (doc.get("type") or json.Value.null()).as_str() or ""
+    if kind == "ready" {
+        return .Ready
+    }
+    if kind == "ping" {
+        let n = (doc.get("n") or json.Value.null()).as_int() or {
+            return .Unknown(text: text)
+        }
+        return .Ping(n: n)
+    }
+    return .Unknown(text: text)
+}
+
+pub fn hello(selftest: bool) -> str => json.encode(Hello { kind: "hello", selftest: selftest })
+    or ""
+
+pub fn pong(n: int, at: float) -> str => json.encode(Pong { kind: "pong", n: n, at: at }) or ""
+
+pub fn tick(count: int) -> str => json.encode(Tick { kind: "tick", count: count }) or ""
