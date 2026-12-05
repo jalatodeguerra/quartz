@@ -378,7 +378,17 @@ test "links.backlinks, resolve, headings and complete answer from the index" {
 test "links methods need an open vault" {
     let (app, dir) = fresh(false)
     defer fs.remove_tree(dir).expect("cleanup")
-    for m in ["links.complete", "links.headings", "links.resolve", "links.backlinks"] {
+    for m in [
+        "links.complete",
+        "links.headings",
+        "links.resolve",
+        "links.backlinks",
+        "links.blocks",
+        "links.ensure_block",
+        "links.unlinked",
+        "links.link_mention",
+        "vault.health",
+    ] {
         let a = call(app, request(1, m, r#"{"path":"a.md","target":"a","query":"a"}"#))
         assert(field(a, "error").as_str().expect("an error").contains("no vault"), m)
     }
@@ -936,4 +946,179 @@ test "repl.eval keeps state, repl.reset forgets, a vault change resets" {
             .get("error")
             .is_some(),
     )
+}
+
+// ---- block references, unlinked mentions and the health report -------------------------------------------
+
+fn mentions_vault(app: protocol.App, dir: str) -> str {
+    let root = path.join(dir, "M")
+    put(
+        root,
+        "Quartz.md",
+        "---\naliases: [QZ]\n---\n# Quartz\nThe first paragraph about it.\n\nSecond paragraph\nstill second.\n",
+    )
+    put(root, "A.md", "I like quartz here.\nAnd [[Quartz]] is linked.\n")
+    put(root, "B.md", "QZ is short.\n")
+    put(root, "pic.png", "x")
+    put(root, "Broken.md", "to [[Nowhere]]")
+    protocol.open_vault(app, root).expect("open")
+    return root
+}
+
+fn ok_of(a: json.Value) -> json.Value {
+    assert(a.get("error").is_none(), "{a.to_json().expect("json")}")
+    return field(a, "ok")
+}
+
+test "links.blocks lists the paragraphs of a note or of a given text" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let _ = mentions_vault(app, dir)
+    let r = ok_of(call(app, request(1, "links.blocks", r#"{"target":"Quartz","from":"A.md"}"#)))
+    assert_eq(field(r, "path").as_str(), some("Quartz.md"))
+    let blocks = field(r, "blocks").as_list().expect("blocks")
+    assert_eq(blocks.len(), 2)
+    assert_eq(field(blocks[0], "text").as_str(), some("The first paragraph about it."))
+    assert_eq(field(blocks[0], "start").as_int(), some(5))
+    assert_eq(field(blocks[1], "start").as_int(), some(7))
+    assert_eq(field(blocks[1], "end").as_int(), some(8))
+    assert_eq(field(blocks[1], "id").as_str(), some(""))
+    let t = ok_of(call(app, request(2, "links.blocks", params_of([("text", s("one ^a1\n\ntwo"))]))))
+    assert(field(t, "path").is_null())
+    assert_eq(field(t, "blocks").as_list().expect("blocks").len(), 2)
+    let none_found = ok_of(call(app, request(3, "links.blocks", r#"{"target":"Nothing"}"#)))
+    assert(field(none_found, "path").is_null())
+}
+
+test "links.ensure_block writes an id into the note, as an own write the page hears about" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = mentions_vault(app, dir)
+    app.events = []
+    let r = ok_of(
+        call(
+            app,
+            request(1, "links.ensure_block", r#"{"path":"Quartz.md","start":7,"id":"abc123"}"#),
+        ),
+    )
+    assert_eq(field(r, "id").as_str(), some("abc123"))
+    assert_eq(field(r, "created").as_bool(), some(true))
+    assert_eq(
+        read(root, "Quartz.md"),
+        "---\naliases: [QZ]\n---\n# Quartz\nThe first paragraph about it.\n\nSecond paragraph\nstill second. ^abc123\n",
+    )
+    let changed = app.events.filter(fn(e) => e.contains("note.changed"))
+    assert_eq(changed.len(), 1)
+    assert(changed[0].contains("still second. ^abc123"))
+    // The index knows the id, so a link to it is not broken; asking again keeps the id and writes nothing.
+    put(root, "C.md", "see [[Quartz#^abc123]]")
+    let again = ok_of(
+        call(
+            app,
+            request(2, "links.ensure_block", r#"{"path":"Quartz.md","start":7,"id":"zzz999"}"#),
+        ),
+    )
+    assert_eq(field(again, "id").as_str(), some("abc123"))
+    assert_eq(field(again, "created").as_bool(), some(false))
+    let generated = ok_of(
+        call(app, request(3, "links.ensure_block", r#"{"path":"Quartz.md","start":5}"#)),
+    )
+    assert_eq(field(generated, "id").as_str().expect("id").len(), 6)
+    assert(
+        read(root, "Quartz.md").contains(
+            "about it. ^" + field(generated, "id").as_str().expect("id"),
+        ),
+    )
+    assert(
+        call(app, request(4, "links.ensure_block", r#"{"path":"Quartz.md","start":2}"#))
+            .get("error")
+            .is_some(),
+    )
+    assert(
+        call(app, request(5, "links.ensure_block", r#"{"path":".hidden/x.md","start":1}"#))
+            .get("error")
+            .is_some(),
+    )
+}
+
+test "links.unlinked and links.link_mention: the list, the link, and a changed file" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = mentions_vault(app, dir)
+    let u = ok_of(call(app, request(1, "links.unlinked", r#"{"path":"Quartz.md"}"#)))
+    let list = field(u, "mentions").as_list().expect("mentions")
+    assert_eq(list.map(fn(m) => field(m, "path").as_str().expect("p")).join(","), "A.md,B.md")
+    let a = list[0]
+    let mtime = field(a, "mtime").as_float().expect("mtime")
+    app.events = []
+    let ask = params_of(
+        [
+            ("path", s("Quartz.md")),
+            ("source", s("A.md")),
+            ("line", json.Value.int(1)),
+            ("n", json.Value.int(0)),
+            ("text", s("quartz")),
+            ("mtime", json.Value.float(mtime)),
+        ],
+    )
+    // The file changes behind our back: nothing is written.
+    let before = read(root, "A.md")
+    fs.write(path.join(root, "A.md"), before + "edited elsewhere\n").expect("write")
+    let stale = ok_of(call(app, request(2, "links.link_mention", ask)))
+    assert_eq(field(stale, "conflict").as_bool(), some(true))
+    assert_eq(read(root, "A.md"), before + "edited elsewhere\n")
+    // Asked again with what is on disk now, it is linked, and the page is told.
+    let u2 = ok_of(call(app, request(3, "links.unlinked", r#"{"path":"Quartz.md"}"#)))
+    let fresh_mtime = field(field(u2, "mentions").as_list().expect("list")[0], "mtime")
+        .as_float()
+        .expect("mtime")
+    let ask2 = params_of(
+        [
+            ("path", s("Quartz.md")),
+            ("source", s("A.md")),
+            ("line", json.Value.int(1)),
+            ("n", json.Value.int(0)),
+            ("text", s("quartz")),
+            ("mtime", json.Value.float(fresh_mtime)),
+        ],
+    )
+    let done = ok_of(call(app, request(4, "links.link_mention", ask2)))
+    assert_eq(field(done, "linked").as_bool(), some(true))
+    assert_eq(
+        read(root, "A.md"),
+        "I like [[Quartz|quartz]] here.\nAnd [[Quartz]] is linked.\nedited elsewhere\n",
+    )
+    assert_eq(app.events.filter(fn(e) => e.contains("note.changed")).len(), 1)
+    // The same mention is gone now.
+    let gone = ok_of(call(app, request(5, "links.link_mention", ask2)))
+    assert_eq(field(gone, "conflict").as_bool(), some(true))
+    let b = ok_of(call(app, request(6, "links.backlinks", r#"{"path":"Quartz.md"}"#)))
+    assert_eq(field(b, "backlinks").as_list().expect("list").len(), 1)
+    let u3 = ok_of(call(app, request(7, "links.unlinked", r#"{"path":"Quartz.md"}"#)))
+    assert_eq(
+        field(u3, "mentions")
+            .as_list()
+            .expect("list")
+            .map(fn(m) => field(m, "path").as_str().expect("p"))
+            .join(","),
+        "B.md",
+    )
+}
+
+test "vault.health answers from the open vault" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let _root = mentions_vault(app, dir)
+    let h = ok_of(call(app, request(1, "vault.health", "{{}}")))
+    assert_eq(field(field(h, "counts"), "broken").as_int(), some(1))
+    assert_eq(field(field(h, "counts"), "attachments").as_int(), some(1))
+    assert_eq(
+        field(field(h, "attachments").as_list().expect("list")[0], "path").as_str(),
+        some("pic.png"),
+    )
+    // Trashing the file through the usual call clears it.
+    let t = call(app, request(2, "entry.trash", r#"{"path":"pic.png"}"#))
+    assert(t.get("error").is_none())
+    let h2 = ok_of(call(app, request(3, "vault.health", "{{}}")))
+    assert_eq(field(field(h2, "counts"), "attachments").as_int(), some(0))
 }

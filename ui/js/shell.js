@@ -6,6 +6,7 @@ import { toggleLeft, toggleRight, registerToggles } from "./panels.js";
 import { setPane } from "./tree.js";
 import { focusSearch } from "./search.js";
 import { openSettings } from "./settings.js";
+import { openHealth } from "./health.js";
 import { goBack, goForward, canBack, canForward } from "./history.js";
 
 export function initShell() {
@@ -36,6 +37,7 @@ export function initShell() {
   paneButtons();
 
   document.getElementById("ribbon").replaceChildren(
+    el("button.ic.ic-36", { id: "open-health", "aria-label": "Vault health", title: "Vault health", onclick: () => openHealth(), html: icon("health", 18) }),
     el("div.spacer"),
     el("button.ic.ic-36", { id: "open-settings", "aria-label": "Settings", title: "Settings (Ctrl+,)", onclick: () => openSettings(), html: icon("settings", 19) }),
   );

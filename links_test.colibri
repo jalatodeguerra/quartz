@@ -668,3 +668,104 @@ fn incoming_total(idx: links.Index) -> int {
     }
     return total
 }
+
+// ---- block ids and block references --------------------------------------------------------------------
+
+test "block ids are read at the end of a line, and only there" {
+    let p = links.parse(
+        "first paragraph ^abc123\n\n- item one ^item-2\n- item two\n\n^lonely\n\nnot an id a^b\nnor this ^\nmid ^word here\n\n# Heading ^nope\n\n```\ncode ^incode\n```\n",
+    )
+    assert_eq(p.blocks.map(fn(b) => "{b.id}@{b.line}").join(","), "abc123@1,item-2@3,lonely@6")
+    assert_eq(links.block_id_in("text ^x1  "), "x1")
+    assert_eq(links.block_id_in("^only"), "only")
+    assert_eq(links.block_id_in("a^b"), "")
+    assert_eq(links.block_id_in("a ^b c"), "")
+    assert_eq(links.block_id_in("a ^b!"), "")
+}
+
+test "a link to a block keeps its id in the heading part" {
+    let p = links.parse("see [[Note#^abc123]] and [[Note#^x1|the block]] and [[Note#Part]]")
+    assert_eq(p.links.len(), 3)
+    assert_eq(links.block_of(p.links[0]), "abc123")
+    assert_eq(links.block_of(p.links[1]), "x1")
+    assert_eq(p.links[1].alias, "the block")
+    assert_eq(links.block_of(p.links[2]), "")
+}
+
+test "the blocks of a note: paragraphs, list items and quotes, with their ids" {
+    let text = "---\ntitle: x\n---\n# Title\n\nFirst line of a paragraph\nsecond line ^para1\n\n- item one\n- [ ] task two ^task2\n  continued\n1. numbered\n\n> a quote\n> goes on\n\n| a | b |\n| - | - |\n\n```\ncode\n```\n\nlast one\n\n^later"
+    let b = links.blocks_of(text)
+    assert_eq(
+        b.map(fn(x) => "{x.start}-{x.end}:{x.id}:{x.text}").join("|"),
+        "6-7:para1:First line of a paragraph|9-9::item one|10-11:task2:task two|12-12::numbered|14-15::a quote|24-24:later:last one",
+    )
+}
+
+test "a block label is cut to 80 characters" {
+    let long = "word ".repeat(40)
+    let b = links.blocks_of(long)
+    assert_eq(b.len(), 1)
+    assert(b[0].text.chars().count() <= 81)
+    assert(b[0].text.ends_with("…"))
+}
+
+test "identify_block appends an id to the last line of the block, once" {
+    let text = "para one\nand more\n\nsecond\n"
+    let first = links.identify_block(text, 1, "abc123").expect("a block")
+    assert(first.created)
+    assert_eq(first.id, "abc123")
+    assert_eq(first.text, "para one\nand more ^abc123\n\nsecond\n")
+    let again = links.identify_block(first.text, 1, "other").expect("a block")
+    assert(!again.created)
+    assert_eq(again.id, "abc123")
+    assert_eq(again.text, first.text)
+    assert(links.identify_block(text, 2, "x").is_none())
+    assert(links.identify_block(text, 3, "x").is_none())
+    // The id is read back by the index.
+    let idx = index_of([("N.md", first.text)])
+    assert(links.has_block(idx, "N.md", "abc123"))
+    assert(!links.has_block(idx, "N.md", "zzz"))
+}
+
+test "identify_block makes an id when none is wanted or the wanted one is taken or malformed" {
+    let text = "one ^dup\n\ntwo\n\nthree"
+    let a = links.identify_block(text, 3, "").expect("a block")
+    assert(a.created)
+    assert_eq(a.id.len(), 6)
+    assert(a.id.chars().to_list().all(fn(c) => c.is_alphanumeric()))
+    let b = links.identify_block(text, 3, "dup").expect("a block")
+    assert(b.id != "dup")
+    let c = links.identify_block(text, 5, "bad id!").expect("a block")
+    assert(c.id != "bad id!")
+    assert(links.block_id_in(c.text.split("\n")[4]) == c.id)
+}
+
+test "identify_block keeps a CRLF note's line endings" {
+    let out = links.identify_block("one\r\n\r\ntwo\r\n", 1, "q1").expect("a block")
+    assert_eq(out.text, "one ^q1\r\n\r\ntwo\r\n")
+}
+
+test "a rename keeps the block id of a link, and a moved note keeps its blocks" {
+    let (idx, out) = rewrite(
+        [
+            ("Old.md", "a para ^p1"),
+            ("A.md", "x [[Old#^p1]] [[Old#^p1|the para]] [[Old#Head]] ![[Old#^p1]]"),
+            ("Sub/B.md", "[Old](../Old.md#^p1)"),
+        ],
+        [("Old.md", "New.md")],
+    )
+    assert_eq(out["A.md"], "x [[New#^p1]] [[New#^p1|the para]] [[New#Head]] ![[New#^p1]]")
+    assert_eq(out["Sub/B.md"], "[Old](../New.md#^p1)")
+    assert(links.has_block(idx, "New.md", "p1"))
+}
+
+test "files that are linked or embedded are recorded apart from the note links" {
+    let p = links.parse(
+        "![[pic.png]] [[doc.pdf|a doc]] ![alt](Attachments/a%20b.jpg) [x](https://e.org/z.png) [n](Other.md) [[Note]]",
+    )
+    assert_eq(p.links.map(fn(l) => l.target).join(","), "Other.md,Note")
+    assert_eq(
+        p.files.map(fn(f) => f.kind + ":" + f.target).join(","),
+        "wiki:pic.png,wiki:doc.pdf,md:Attachments/a b.jpg",
+    )
+}

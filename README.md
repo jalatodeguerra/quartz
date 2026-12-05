@@ -16,6 +16,11 @@ Colibri is the backend; the page in `ui/` is the front end.
   helpers, folding, an outline.
 - **Links**: `[[wikilinks]]` with completion, backlinks and outgoing links, links rewritten on rename or move,
   back and forward.
+- **Hover preview**: rest the pointer on a link to a note (or Ctrl+hover for an instant one) to read the note in a
+  small popover, drawn like the editor.
+- **Block references**: `[[Note#^id]]`, with `[[Note#^` listing the paragraphs of a note.
+- **Unlinked mentions**: plain-text mentions of a note's name or aliases, each with a *Link* button.
+- **Vault health**: a report of broken links, orphan notes, unused attachments, empty notes and duplicate names.
 - **Search**: full-text search of the whole vault (`Ctrl+Shift+F`) with phrases, exclusions and `path:`, `file:`,
   `tag:` filters; results by note with the matching lines.
 - **Tags**: `#tag`, `#nested/tags` and front matter `tags:`; pills in the note, `#` completion, a tag tree with counts.
@@ -133,6 +138,28 @@ below do).
   path, markdown links get the new relative path (URL-encoded); the relative links of a moved note are fixed too.
   Unsaved notes are saved first, the rewritten files are written atomically, and open notes reload.
 
+- **Hover preview** (`ui/js/hover.js`): after about 400 ms on a `[[wikilink]]` or a markdown link to a note (live
+  preview or source mode, the backlinks pane, search results), at once with Ctrl held, a popover shows the note as
+  read-only CodeMirror with the editor's own rendering, at most 420x320 and scrollable, opened at the `#Heading`
+  (or showing only the paragraph of a `^id`). It stays while the pointer is on it or the link (with a short
+  grace), closes on Esc, a click elsewhere or scrolling; links inside it preview one level deeper; the title opens
+  the note. A link to a missing note says "Note doesn't exist yet. Ctrl+click to create." It uses `note.read` and
+  `links.resolve`.
+- **Block references**: a `^id` (letters, digits, `-`) at the end of a paragraph, list item or quote line names that
+  block; the index keeps them per note. `[[Note#^id]]` links to it (Ctrl+click opens the note at the block, hover
+  shows the paragraph, rename keeps `#^id`). `[[Note#^` lists the paragraphs (first ~80 characters); accepting one
+  without an id appends a generated ` ^abc123` to it (in the open note by an edit, in another through
+  `links.ensure_block`, an own write with an mtime check) and inserts the link. Protocol: `links.blocks`
+  (`{target, from}` or `{text}`), `links.ensure_block` (`{path, start, id?}`).
+- **Unlinked mentions** (`health.colibri`, `links.unlinked {path}`): notes that contain the name or a front matter
+  `aliases:` entry of the open note as a whole word (case-insensitive) outside links, code and headings, answered
+  from the search store. *Link* (`links.link_mention {path, source, line, n, text, mtime}`) turns it into `[[Name]]`
+  or `[[Name|text as written]]`; a note that changed meanwhile (mtime) is left alone and the list reloads.
+- **Vault health** (`vault.health {}`, command *Vault health* and the heartbeat button in the ribbon): broken links
+  (with line; *Create note*), orphan notes (Daily notes can be left out), unused attachments (*Move to trash*),
+  empty notes and duplicate note names. 5,000 notes take about 0.1 s each for `links.unlinked` and `vault.health`
+  (`colibri test health_test.colibri --filter thousand --nocapture`).
+
 ## Search, tags and the palette
 
 - **Search** (`Ctrl+Shift+F`, or the search button in the title bar) shows the search pane in the left panel. The
@@ -239,11 +266,11 @@ Guard rails, so that a script cannot run away with the app:
   (so it can't change scripts).
 
 Two examples are in `sample-vault/.colibri/scripts/`: `word-count.colibri` (on `note.opened` and `note.saved`: counts the words of the
-note and shows "N words" in the status bar) and `daily-note.colibri` (in the palette: makes `Daily/<today>.md` when it is missing
+note and shows progress toward a 500-word goal, "N / 500 words", in the status bar) and `daily-note.colibri` (in the palette: makes `Daily/<today>.md` when it is missing
 and opens it). Their sources are the best documentation. A short version of the first one (it counts runs of text between spaces, the real one between any white space):
 
 ```colibri
-// @name Word count
+// @name Word count goal
 // @on note.opened
 // @on note.saved
 
@@ -256,7 +283,7 @@ fn main() -> Result[()] {
         return ok(())
     }
     let text = vault.read(note)?
-    app.status("{text.split(" ").len()} words")
+    app.status("{text.split(" ").len()} / 500 words")
     return ok(())
 }
 ```
@@ -332,7 +359,7 @@ Headless on Linux: `xvfb-run -a tools/run.sh --selftest`.
 ## Tests
 
 ```
-colibri test .                    # paths, tree, settings, file operations, own-write logic, the watcher, the link index, search and tags, the code runner and its protocol, vault scripts (headers, hooks, guards, timers on the test clock) and completions
+colibri test .                    # paths, tree, settings, file operations, own-write logic, the watcher, the link index, search and tags, the code runner and its protocol, vault scripts (headers, hooks, guards, timers on the test clock) and completions, block references, unlinked mentions and the health report
 colibri bindings --check          # shell.cbi is up to date
 node tools/ui-smoke.mjs           # the page against the mock backend in headless Chromium (needs `playwright`); blocks, the console, settings and vault scripts too; screenshots in /tmp/quartz-shots-m7b
 ```

@@ -35,3 +35,43 @@ export function findHeading(st, wanted) {
   const part = list.find((h) => h.text.toLowerCase().includes(want));
   return part ? part.from : null;
 }
+
+const BLOCK_END = /(?:^|[ \t])\^([\p{L}\p{N}-]+)[ \t]*$/u;
+
+/** The id at the end of a line of text (`some words ^abc123`), or "". */
+export function blockIdOf(line) {
+  const m = BLOCK_END.exec(line);
+  return m ? m[1] : "";
+}
+
+/**
+ * Where the block `id` is in `text`: { start, end } (1-based lines of its paragraph or list item) or null.
+ * An id alone on its line belongs to the block before it.
+ */
+export function findBlockLines(text, id) {
+  const lines = text.split("\n");
+  const at = lines.findIndex((l) => blockIdOf(l) === id);
+  if (at < 0) return null;
+  let end = at;
+  if (lines[at].trim() === "^" + id) {
+    end = at - 1;
+    while (end >= 0 && lines[end].trim() === "") end--;
+    if (end < 0) return null;
+  }
+  let start = end;
+  const isItem = (l) => /^\s*([-*+]|\d+[.)])\s/.test(l);
+  const isQuote = (l) => /^\s*>/.test(l);
+  while (start > 0) {
+    const prev = lines[start - 1];
+    if (prev.trim() === "" || /^\s{0,3}#{1,6}(\s|$)/.test(prev) || /^\s*(```|~~~)/.test(prev)) break;
+    if (isItem(lines[start]) || isQuote(prev) !== isQuote(lines[end])) break;
+    start--;
+  }
+  return { start: start + 1, end: end + 1 };
+}
+
+/** The position of the start of the block `id` in a state, or null. */
+export function findBlock(st, id) {
+  const range = findBlockLines(st.doc.toString(), id);
+  return range ? st.doc.line(Math.min(range.start, st.doc.lines)).from : null;
+}

@@ -79,15 +79,19 @@ export function initPanels() {
   initOutline(outline);
   const mentions = el("div.backlinks", { id: "backlinks", "aria-label": "Linked mentions" });
   const outgoing = el("div.outgoing", { id: "outgoing", "aria-label": "Outgoing links" });
+  const unlinked = el("div.unlinked", { id: "unlinked", "aria-label": "Unlinked mentions" });
   const mentionsCount = el("span.count", { id: "backlinks-count" });
+  const unlinkedCount = el("span.count", { id: "unlinked-count" });
   const outgoingCount = el("span.count", { id: "outgoing-count" });
-  initBacklinks(mentions, outgoing, mentionsCount, outgoingCount);
+  initBacklinks(mentions, outgoing, mentionsCount, outgoingCount, unlinked, unlinkedCount);
   const consoleBody = el("div.console", { id: "console", "aria-label": "Colibri console" });
   initConsole(consoleBody);
   const outlineBody = el("div.panel-body", { id: "right-outline" },
     outline,
     el("div.right-section", {}, el("span.section-title", {}, "Linked mentions ", mentionsCount)),
     mentions,
+    el("div.right-section", {}, el("span.section-title", {}, "Unlinked mentions ", unlinkedCount)),
+    unlinked,
     el("div.right-section", {}, el("span.section-title", {}, "Outgoing links ", outgoingCount)),
     outgoing,
   );

@@ -11,6 +11,7 @@ import { runCursorBlock, runSelection, cursorInBlock, selectedSource } from "./c
 import { showConsole, clearConsole } from "./console.js";
 import { goBack, goForward, canBack, canForward } from "./history.js";
 import { openSettings, setSetting } from "./settings.js";
+import { openHealth } from "./health.js";
 import { openSwitcher } from "./switcher.js";
 import { openPalette } from "./palette.js";
 import { focusSearch, showTags } from "./search.js";
@@ -58,6 +59,7 @@ export function registerBuiltinCommands({ pickVault, leaveVault }) {
   def({ id: "toggle-preview", name: "Toggle live preview", group: "View", keys: "Ctrl+E", desc: "Switch between live preview and source mode.", run: () => setSetting("live_preview", state.settings.live_preview === false) });
   def({ id: "toggle-theme", name: "Toggle theme", group: "View", desc: "Switch between the dark and the light theme.", run: () => setSetting("theme", state.settings.theme === "light" ? "dark" : "light") });
   def({ id: "settings", name: "Open settings", group: "App", keys: "Ctrl+,", desc: "Appearance, editor and files.", global: true, inModal: true, run: () => openSettings() });
+  def({ id: "vault-health", name: "Vault health", group: "App", desc: "Broken links, orphan notes, unused attachments, empty notes and duplicate names.", run: () => openHealth() });
   def({ id: "open-vault", name: "Open vault…", group: "App", desc: "Open another folder as a vault.", run: () => pickVault() });
   def({ id: "close-vault", name: "Close vault", group: "App", desc: "Close this vault and go back to the start screen.", run: () => leaveVault() });
 

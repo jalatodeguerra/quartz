@@ -1,5 +1,5 @@
-// @name Word count
-// @description Shows the number of words of the open note in the status bar.
+// @name Word count goal
+// @description Shows progress toward a 500-word goal for the open note in the status bar.
 // @on note.opened
 // @on note.saved
 
@@ -27,6 +27,6 @@ fn main() -> Result[()] {
         return ok(())
     }
     let words = count_words(vault.read(note)?)
-    app.status("{words} words")
+    app.status("{words} / 500 words")
     return ok(())
 }

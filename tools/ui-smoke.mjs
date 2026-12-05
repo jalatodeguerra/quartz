@@ -5,6 +5,9 @@
 // back/forward and renaming with link updates, and search, tags and the command palette (milestone 6).
 // milestone 7: runnable colibri blocks (Run/Stop, Ctrl+Enter, selection), the console and its settings.
 // milestone 7, part 2: vault scripts (the pane, hooks, the palette, the editor tab), completions in blocks, and Tab.
+// v2 batch A: hover previews of links (also in the backlinks pane and the search results), block references
+// ([[Note#^id]] completion, the id written into the target, the preview of just that paragraph), unlinked mentions
+// with their Link button, and the vault health report.
 // Any console error fails the run.
 import { createRequire } from "node:module";
 import { createServer } from "node:http";
@@ -17,6 +20,7 @@ const { chromium } = require("playwright");
 
 const ui = resolve(dirname(fileURLToPath(import.meta.url)), "../ui");
 const shots = "/tmp/quartz-shots-m7b";
+const shotsV2 = "/tmp/quartz-shots-v2a";
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".txt": "text/plain", ".png": "image/png" };
 
 const server = createServer(async (req, res) => {
@@ -36,6 +40,7 @@ await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const base = `http://127.0.0.1:${server.address().port}/`;
 
 await mkdir(shots, { recursive: true });
+await mkdir(shotsV2, { recursive: true });
 const browser = await chromium.launch();
 const errors = [];
 let step = "start";
@@ -933,7 +938,7 @@ try {
   await openTree5("Welcome.md");
   await p5.waitForSelector("#backlinks .bl-card");
   check((await p5.locator("#right").isVisible()), "the right panel is open");
-  check((await p5.locator("#right .section-title", { hasText: "Linked mentions" }).count()) === 1, "a Linked mentions header");
+  check((await p5.locator("#right .section-title", { hasText: /^Linked mentions/ }).count()) === 1, "a Linked mentions header");
   check((await p5.locator("#right .section-title", { hasText: "Outgoing links" }).count()) === 1, "an Outgoing links header");
   const cardNames = await p5.locator("#backlinks .bl-card .bl-name").allInnerTexts();
   check(JSON.stringify(cardNames) === JSON.stringify(["Formatting", "Getting started", "Inbox"]), "Linked mentions: " + cardNames);
@@ -1612,7 +1617,7 @@ try {
   check((await p8.locator("#script-list .sc-row").count()) === 2, "two sample scripts are listed");
   const wcRow = p8.locator('#script-list .sc-row[data-id="word-count"]');
   const dnRow = p8.locator('#script-list .sc-row[data-id="daily-note"]');
-  check((await wcRow.locator(".sc-name").innerText()) === "Word count", "the name comes from @name");
+  check((await wcRow.locator(".sc-name").innerText()) === "Word count goal", "the name comes from @name");
   const hookBadges = await wcRow.locator(".sc-badge.hook").allInnerTexts();
   check(hookBadges.join(",") === "note.opened,note.saved", "hook badges: " + hookBadges);
   check((await dnRow.locator(".sc-badge.pal").innerText()) === "palette", "the daily note has a palette badge");
@@ -1694,9 +1699,9 @@ try {
   await p8.waitForSelector('.tab.active[data-path="Welcome.md"]');
   const words = (t) => (t.match(/\S+/g) || []).length;
   const welcome = await p8.evaluate(() => window.__mock.text("Welcome.md"));
-  await p8.waitForFunction((w) => document.querySelector(".statusbar .sb-script")?.textContent.includes(w), `${words(welcome)} words`);
+  await p8.waitForFunction((w) => document.querySelector(".statusbar .sb-script")?.textContent.includes(w), `${words(welcome)} / 500 words`);
   await p8.evaluate(async () => (await import("/js/editor.js")).insertText(" one two three four five"));
-  await p8.waitForFunction((w) => document.querySelector(".statusbar .sb-script")?.textContent.includes(w), `${words(welcome) + 5} words`, { timeout: 8000 });
+  await p8.waitForFunction((w) => document.querySelector(".statusbar .sb-script")?.textContent.includes(w), `${words(welcome) + 5} / 500 words`, { timeout: 8000 });
   const hooks = await p8.evaluate(() => window.__mock.calls.filter((c) => c.method === "scripts.list").length);
   check(hooks >= 1, "the page loaded the scripts");
 
@@ -1769,6 +1774,337 @@ try {
   d1 = await doc8();
   check(d1 !== d0, "Tab in a code block inserts an indent: " + JSON.stringify(d1));
   await p8.context().close();
+
+  // ---- v2 batch A: hover previews, block references, unlinked mentions, vault health ---------------------------
+  const p9 = await newPage("?vault=1");
+  await p9.waitForSelector('#left .tnode[data-path="Welcome.md"]');
+  const mock9 = (fn, arg) => p9.evaluate(fn, arg);
+  const doc9 = () => p9.evaluate(async () => (await import("/js/editor.js")).currentText());
+  const file9 = (path) => p9.evaluate((p) => window.__mock.files.get(p)?.text, path);
+  const open9 = async (path) => {
+    await p9.evaluate(async (p) => (await import("/js/tabs.js")).openFile(p), path);
+    await p9.waitForSelector(`.tab.active[data-path="${path}"]`);
+    await p9.waitForFunction((p) => document.querySelector(".cm-content") && window.__mock.files.has(p), path);
+    await p9.waitForTimeout(250);
+  };
+  const view9 = (fn, arg) => p9.evaluate(async ({ src, arg }) => {
+    const v = (await import("/js/editor.js")).shownView();
+    return new Function("v", "arg", "return (" + src + ")(v, arg)")(v, arg);
+  }, { src: fn.toString(), arg });
+  // A long Roadmap, so that "#Milestones" is far below the top of the note.
+  await p9.evaluate(() => {
+    const filler = Array.from({ length: 40 }, (_, i) => `Filler paragraph number ${i + 1} so the heading is far down.\n`).join("\n");
+    window.__mock.outside.write("Projects/Quartz/Roadmap.md", `# Roadmap\n\n${filler}\n## Milestones\n\n1. Spike\n2. App shell\n3. Editing\n4. Links and backlinks\n`);
+  });
+  await open9("Welcome.md");
+  await p9.waitForFunction(() => document.querySelectorAll(".cm-wikilink").length >= 1);
+
+  step = "hover: a link shows the note after a moment, and closes on leaving";
+  const link = p9.locator(".cm-wikilink", { hasText: "Getting started" });
+  const lbox = await link.boundingBox();
+  await p9.mouse.move(lbox.x + 8, lbox.y + lbox.height / 2);
+  await p9.waitForTimeout(150);
+  check((await p9.locator(".hover-pop").count()) === 0, "no popover before the delay");
+  await p9.waitForSelector(".hover-pop", { timeout: 2000 });
+  check((await p9.locator(".hover-pop").count()) === 1, "one popover");
+  await p9.waitForSelector(".hover-pop .cm-content");
+  const popText = await p9.locator(".hover-pop .cm-content").innerText();
+  check(popText.includes("Open a folder as a vault") && popText.includes("Getting started"), "the popover shows the target note: " + popText.slice(0, 60));
+  check((await p9.locator(".hover-pop .cm-h1").count()) === 1 && !popText.includes("# Getting started"), "it is rendered like the editor (live preview, no raw markup)");
+  check((await p9.locator(".hover-pop .cm-content").getAttribute("contenteditable")) === "false", "the preview is read-only");
+  check((await p9.locator(".hover-title").innerText()).includes("Getting started"), "the title names the note");
+  const pb = await p9.locator(".hover-pop").boundingBox();
+  check(pb.width <= 421 && pb.height <= 321, `the popover is at most 420x320 (${pb.width}x${pb.height})`);
+  check(pb.y >= lbox.y + lbox.height - 1, "it opens below the link");
+  await p9.screenshot({ path: `${shotsV2}/hover.png` });
+
+  step = "hover: a grace period lets the pointer reach the popover";
+  await p9.mouse.move(lbox.x + 8, lbox.y + lbox.height + 3, { steps: 2 });
+  await p9.mouse.move(pb.x + 40, pb.y + 14, { steps: 4 });
+  await p9.waitForTimeout(500);
+  check((await p9.locator(".hover-pop").count()) === 1, "the popover stays when the pointer moved onto it");
+  await p9.mouse.move(pb.x + pb.width / 2, pb.y + 60);
+  await p9.mouse.move(700, 700, { steps: 3 });
+  await p9.waitForTimeout(100);
+  check((await p9.locator(".hover-pop").count()) === 1, "it does not close the instant the pointer leaves");
+  await p9.waitForFunction(() => !document.querySelector(".hover-pop"), null, { timeout: 2000 });
+
+  step = "hover: Ctrl shows it at once; Esc and a click elsewhere close it";
+  await p9.keyboard.down("Control");
+  await p9.mouse.move(lbox.x + 10, lbox.y + lbox.height / 2);
+  await p9.waitForSelector(".hover-pop", { timeout: 300 });
+  await p9.keyboard.up("Control");
+  await p9.keyboard.press("Escape");
+  await p9.waitForFunction(() => !document.querySelector(".hover-pop"));
+  await p9.mouse.move(700, 700);
+  await p9.mouse.move(lbox.x + 30, lbox.y + lbox.height / 2);
+  await p9.waitForSelector(".hover-pop");
+  await p9.mouse.click(900, 600);
+  await p9.waitForFunction(() => !document.querySelector(".hover-pop"));
+
+  step = "hover: links inside the popover preview too, scrolled to the heading";
+  await p9.mouse.move(lbox.x + 12, lbox.y + lbox.height / 2);
+  await p9.waitForSelector('.hover-pop[data-level="0"] .cm-wikilink');
+  const inner = p9.locator('.hover-pop[data-level="0"] .cm-wikilink', { hasText: "the roadmap" });
+  const ibox = await inner.boundingBox();
+  await p9.mouse.move(ibox.x + 6, ibox.y + ibox.height / 2, { steps: 3 });
+  await p9.waitForSelector('.hover-pop[data-level="1"] .cm-content', { timeout: 2000 });
+  check((await p9.locator(".hover-pop").count()) === 2, "a second popover opens (one nesting level)");
+  check((await p9.locator('.hover-pop[data-level="1"] .hover-where').innerText()).includes("Milestones"), "its title names the heading");
+  await p9.waitForTimeout(300);
+  const scrolled = await p9.evaluate(() => document.querySelector('.hover-pop[data-level="1"] .cm-scroller').scrollTop);
+  check(scrolled > 200, "the roadmap preview is scrolled down to #Milestones (scrollTop " + scrolled + ")");
+  const hb = await p9.locator('.hover-pop[data-level="1"] .cm-h2', { hasText: "Milestones" }).boundingBox();
+  const body1 = await p9.locator('.hover-pop[data-level="1"] .hover-body').boundingBox();
+  check(hb.y >= body1.y - 2 && hb.y < body1.y + body1.height, `the heading is in view in the preview (it cannot go higher: the note ends below it) (${hb.y} in ${body1.y})`);
+  check((await p9.locator('.hover-pop[data-level="0"]').count()) === 1, "the first popover stays while the second one is on");
+  const nested = p9.locator('.hover-pop[data-level="1"] .cm-wikilink');
+  check((await nested.count()) === 0, "the roadmap note has no links (no third level to test)");
+  await p9.keyboard.press("Escape");
+  await p9.waitForFunction(() => !document.querySelector(".hover-pop"));
+
+  step = "hover: clicking the title opens the note";
+  await p9.mouse.move(lbox.x + 12, lbox.y + lbox.height / 2);
+  await p9.waitForSelector(".hover-title");
+  await p9.locator(".hover-title").click();
+  await p9.waitForSelector('.tab.active[data-path="Getting started.md"]');
+  await p9.waitForFunction(() => !document.querySelector(".hover-pop"));
+  // ... and a link in the popover opens its note.
+  await open9("Welcome.md");
+  await p9.mouse.move(lbox.x + 12, lbox.y + lbox.height / 2);
+  await p9.waitForSelector('.hover-pop[data-level="0"] .cm-wikilink');
+  await p9.locator('.hover-pop[data-level="0"] .cm-wikilink', { hasText: "Welcome" }).click();
+  await p9.waitForSelector('.tab.active[data-path="Welcome.md"]');
+  await p9.waitForFunction(() => !document.querySelector(".hover-pop"));
+
+  step = "hover: a link to a note that does not exist says so";
+  await open9("Formatting.md");
+  await p9.waitForSelector(".cm-wikilink-missing");
+  await p9.evaluate(() => document.querySelector(".cm-scroller").scrollTop = 0);
+  const miss = await p9.locator(".cm-wikilink-missing").first().boundingBox();
+  await p9.mouse.move(miss.x + 6, miss.y + miss.height / 2);
+  await p9.waitForSelector(".hover-pop.missing", { timeout: 2000 });
+  check((await p9.locator(".hover-pop .hover-missing").innerText()) === "Note doesn't exist yet. Ctrl+click to create.", "the unresolved message");
+  await p9.keyboard.press("Escape");
+
+  step = "hover: also in source mode, and in the backlinks pane and the search results";
+  await p9.evaluate(async () => (await import("/js/settings.js")).setSetting("live_preview", false));
+  await p9.waitForSelector(".cm-editor.cm-source");
+  await open9("Welcome.md");
+  await p9.evaluate(() => document.querySelector(".cm-scroller").scrollTop = 0);
+  const src = p9.locator("[data-wiki]", { hasText: "Getting started" }).first();
+  const sbox = await src.boundingBox();
+  await p9.mouse.move(sbox.x + 20, sbox.y + sbox.height / 2);
+  await p9.waitForSelector(".hover-pop .cm-content", { timeout: 2000 });
+  check((await p9.locator(".hover-pop .cm-content").innerText()).includes("Open a folder as a vault"), "the source mode link previews its note");
+  await p9.keyboard.press("Escape");
+  await p9.evaluate(async () => (await import("/js/settings.js")).setSetting("live_preview", true));
+  await p9.waitForSelector(".cm-editor.cm-live");
+  await p9.evaluate(async () => { (await import("/js/panels.js")).toggleRight(true); });
+  await p9.waitForSelector("#backlinks .bl-card");
+  const bl = p9.locator('#backlinks .bl-card[data-path="Getting started.md"] .bl-title');
+  const blb = await bl.boundingBox();
+  await p9.mouse.move(blb.x + 20, blb.y + blb.height / 2);
+  await p9.waitForSelector(".hover-pop .cm-content", { timeout: 2000 });
+  check((await p9.locator(".hover-pop .hover-title").innerText()).includes("Getting started"), "hovering a linked mention previews that note");
+  await p9.keyboard.press("Escape");
+  await p9.evaluate(async () => (await import("/js/search.js")).searchFor("basics"));
+  await p9.waitForSelector(".sr-card .sr-title");
+  const srt = await p9.locator(".sr-card .sr-title").first().boundingBox();
+  await p9.mouse.move(srt.x + 20, srt.y + srt.height / 2);
+  await p9.waitForSelector(".hover-pop .cm-content", { timeout: 2000 });
+  check((await p9.locator(".hover-pop .hover-title").innerText()).includes("Welcome"), "hovering a search result previews that note");
+  await p9.keyboard.press("Escape");
+  await p9.mouse.move(900, 700);
+
+  // ---- block references -------------------------------------------------------------------------------------
+  step = "blocks: [[Note#^ lists the paragraphs of that note";
+  await p9.evaluate(() => window.__mock.outside.write("Blocks.md", "# Blocks\n\nFirst paragraph here, about apples.\n\nSecond paragraph with text ^second1\n\n- a list item about pears\n\nA paragraph that\nspans two lines.\n"));
+  await open9("Welcome.md");
+  await p9.locator(".cm-content").click();
+  await p9.keyboard.press("Control+End");
+  await p9.keyboard.type("\n\nBlock: [[Blocks#^");
+  await p9.waitForSelector(".cm-tooltip-autocomplete.cm-menu-block");
+  const blockOpts = await p9.locator(".cm-tooltip-autocomplete li").allInnerTexts();
+  check(blockOpts.length === 4, "four paragraphs are offered: " + JSON.stringify(blockOpts));
+  check(blockOpts.some((o) => o.includes("First paragraph here, about apples.")) && blockOpts.some((o) => o.includes("^second1")) && blockOpts.some((o) => o.includes("a list item about pears")) && blockOpts.some((o) => o.includes("A paragraph that")), "the paragraphs, list item and multi-line paragraph with their ids: " + JSON.stringify(blockOpts));
+  await p9.screenshot({ path: `${shotsV2}/block-complete.png` });
+  await p9.keyboard.type("apples");
+  await p9.waitForFunction(() => document.querySelectorAll(".cm-tooltip-autocomplete li").length === 1);
+
+  step = "blocks: accepting writes the link and appends an id to the paragraph in the target note";
+  await p9.keyboard.press("Enter");
+  await p9.waitForFunction(() => /\[\[Blocks#\^[a-z0-9]{6}\]\]/.test(document.querySelector(".cm-content").innerText) || true);
+  const welcome9 = await doc9();
+  const m = /\[\[Blocks#\^([a-z0-9]{6})\]\]/.exec(welcome9);
+  check(!!m, "the link with a generated id was inserted: " + JSON.stringify(welcome9.slice(-40)));
+  const blockId = m[1];
+  await p9.waitForFunction((id) => window.__mock.files.get("Blocks.md").text.includes("apples. ^" + id), blockId);
+  check((await file9("Blocks.md")) === `# Blocks\n\nFirst paragraph here, about apples. ^${blockId}\n\nSecond paragraph with text ^second1\n\n- a list item about pears\n\nA paragraph that\nspans two lines.\n`, "the target note got ' ^id' at the end of that paragraph: " + JSON.stringify(await file9("Blocks.md")));
+  check((await mockCalls(p9, "links.ensure_block")).length === 1, "the backend was asked once (links.ensure_block)");
+  await p9.keyboard.type("\nAgain: [[Blocks#^");
+  await p9.waitForSelector(".cm-tooltip-autocomplete.cm-menu-block");
+  await p9.keyboard.type("second");
+  await p9.waitForFunction(() => document.querySelectorAll(".cm-tooltip-autocomplete li").length === 1);
+  await p9.keyboard.press("Enter");
+  check((await doc9()).includes("Again: [[Blocks#^second1]]"), "a paragraph that has an id keeps it: " + JSON.stringify((await doc9()).slice(-30)));
+  check((await mockCalls(p9, "links.ensure_block")).length === 1, "and the target note is not written again");
+  await p9.keyboard.press("Escape");
+
+  step = "blocks: the hover preview shows just that paragraph; Ctrl+click opens at the block";
+  await p9.evaluate(() => document.querySelector(".cm-scroller").scrollTop = 1e6);
+  await p9.keyboard.press("Control+Home");
+  await p9.keyboard.press("Control+End");
+  await p9.waitForTimeout(300);
+  await p9.keyboard.press("Control+Home");
+  await p9.waitForTimeout(200);
+  const blockLink = p9.locator(".cm-wikilink", { hasText: "Blocks" }).first();
+  await blockLink.scrollIntoViewIfNeeded();
+  const bbox = await blockLink.boundingBox();
+  await p9.mouse.move(bbox.x + 8, bbox.y + bbox.height / 2);
+  await p9.waitForSelector(".hover-pop .cm-content", { timeout: 2000 });
+  const hoverPara = await p9.locator(".hover-pop .cm-content").innerText();
+  check(hoverPara.trim() === "First paragraph here, about apples.", "only the paragraph is shown, without its id: " + JSON.stringify(hoverPara));
+  check((await p9.locator(".hover-pop .hover-where").innerText()) === "^" + blockId, "the title names the block");
+  await p9.keyboard.press("Escape");
+  await blockLink.click({ modifiers: ["Control"] });
+  await p9.waitForSelector('.tab.active[data-path="Blocks.md"]');
+  await p9.waitForTimeout(300);
+  check((await view9((v) => v.state.doc.lineAt(v.state.selection.main.head).text)).startsWith("First paragraph here"), "Ctrl+click opened the note with the cursor on the block");
+
+  step = "blocks: a block of this very note gets its id in this note";
+  await p9.locator(".cm-content").click();
+  await p9.keyboard.press("Control+End");
+  await p9.keyboard.type("\nSee [[#^");
+  await p9.waitForSelector(".cm-tooltip-autocomplete.cm-menu-block");
+  await p9.keyboard.type("pears");
+  await p9.waitForFunction(() => document.querySelectorAll(".cm-tooltip-autocomplete li").length === 1);
+  await p9.keyboard.press("Enter");
+  const here = await doc9();
+  const hm = /See \[\[#\^([a-z0-9]{6})\]\]/.exec(here);
+  check(!!hm && here.includes(`- a list item about pears ^${hm[1]}`), "the id was written at the item, in this note: " + JSON.stringify(here.slice(-90)));
+  check((await mockCalls(p9, "links.ensure_block")).length === 1, "no backend write for the open note");
+  await p9.keyboard.press("Escape");
+
+  step = "blocks: renaming the note keeps #^id in the links";
+  await p9.waitForTimeout(1200); // the autosave
+  await p9.evaluate(async () => { const f = await import("/js/fileops.js"); await f.doRename("Blocks.md", "Blocks renamed"); });
+  await p9.waitForFunction((id) => window.__mock.files.get("Welcome.md").text.includes(`[[Blocks renamed#^${id}]]`), blockId, { timeout: 3000 });
+  check((await file9("Welcome.md")).includes("[[Blocks renamed#^second1]]"), "both block links were rewritten, ids kept");
+
+  // ---- unlinked mentions ------------------------------------------------------------------------------------
+  step = "unlinked: the pane lists plain-text mentions of the open note";
+  await p9.evaluate(() => {
+    window.__mock.outside.write("Mentions.md", "---\ntitle: x\n---\n# Roadmap thoughts\nThe roadmap is long.\nSee `roadmap` in code and [[Roadmap]] linked and [the roadmap](https://example.com/roadmap).\nA RoadMap in odd case, and a Brainstorm here.\n");
+    window.__mock.outside.write("Projects/Quartz/Ideas.md", "---\naliases: [Brainstorm]\n---\n# Ideas\n\n- Graph view\n");
+  });
+  await open9("Projects/Quartz/Roadmap.md");
+  await p9.waitForSelector("#unlinked .bl-card");
+  const ulNames = await p9.locator("#unlinked .bl-card .bl-name").allInnerTexts();
+  check(JSON.stringify(ulNames) === JSON.stringify(["Inbox", "Mentions"]), "notes that mention the Roadmap in plain text: " + JSON.stringify(ulNames));
+  check((await p9.locator("#right .section-title", { hasText: /^Unlinked mentions/ }).count()) === 1, "an Unlinked mentions header");
+  check((await p9.locator("#unlinked-count").innerText()) === "2", "the header counts the notes");
+  const mentionsCard = p9.locator('#unlinked .bl-card[data-path="Mentions.md"]');
+  const ctxTexts = await mentionsCard.locator(".bl-ctx").allInnerTexts();
+  check(ctxTexts.length === 2 && ctxTexts[0] === "The roadmap is long." && ctxTexts[1].startsWith("A RoadMap in odd case"), "only the two real mentions of Mentions.md (not the heading, the code, the links): " + JSON.stringify(ctxTexts));
+  check((await mentionsCard.locator(".bl-ctx mark").first().innerText()) === "roadmap", "the mention is marked");
+  check((await mentionsCard.locator(".ul-link").count()) === 2, "each mention has a Link button");
+  await p9.screenshot({ path: `${shotsV2}/unlinked.png` });
+
+  step = "unlinked: Link turns the mention into [[Name]] or [[Name|as written]]";
+  await mentionsCard.locator(".ul-link").nth(1).click();
+  await p9.waitForFunction(() => window.__mock.files.get("Mentions.md").text.includes("[[Roadmap|RoadMap]]"));
+  check((await file9("Mentions.md")).includes("A [[Roadmap|RoadMap]] in odd case"), "case differs: the text as written is the alias: " + JSON.stringify(await file9("Mentions.md")));
+  await p9.waitForFunction(() => document.querySelectorAll('#unlinked .bl-card[data-path="Mentions.md"] .ul-link').length === 1);
+  const inbox = p9.locator('#unlinked .bl-card[data-path="Inbox.md"]');
+  await inbox.locator(".ul-link").click();
+  await p9.waitForFunction(() => window.__mock.files.get("Inbox.md").text.includes("Read the [[Roadmap|roadmap]]"));
+  await p9.waitForFunction(() => document.querySelectorAll("#unlinked .bl-card").length === 1);
+  await mentionsCard.locator(".ul-link").click();
+  await p9.waitForFunction(() => window.__mock.files.get("Mentions.md").text.includes("The [[Roadmap|roadmap]] is long."));
+  await p9.waitForFunction(() => document.querySelectorAll("#unlinked .bl-card").length === 0);
+  check((await p9.locator("#unlinked .panel-empty").innerText()).includes("No other note mentions"), "the list is empty when all are linked");
+  await p9.waitForFunction(() => document.querySelectorAll("#backlinks .bl-card").length >= 3);
+  check((await p9.locator('#backlinks .bl-card[data-path="Inbox.md"]').count()) === 1, "Inbox is a linked mention now");
+
+  step = "unlinked: a note that changed since the list was made is not touched";
+  await open9("Projects/Quartz/Ideas.md");
+  await p9.waitForSelector('#unlinked .bl-card[data-path="Mentions.md"]');
+  const stale = p9.locator('#unlinked .bl-card[data-path="Mentions.md"] .ul-link');
+  check((await stale.count()) === 1, "an alias from the front matter finds a mention (Brainstorm)");
+  await p9.evaluate(() => window.__mock.outside.write("Mentions.md", "Rewritten: a brainstorm is now different here.\n", { silent: true }));
+  const beforeMention = await file9("Mentions.md");
+  await stale.click();
+  await p9.waitForSelector(".toast.warn");
+  check((await file9("Mentions.md")) === beforeMention, "nothing was written over the changed note");
+  check((await p9.locator(".toast.warn").first().innerText()).includes("changed"), "the user is told: " + (await p9.locator(".toast.warn").first().innerText()));
+  await p9.waitForFunction(() => document.querySelector('#unlinked .bl-card[data-path="Mentions.md"] .bl-ctx')?.innerText.startsWith("Rewritten"));
+  await stale.click();
+  await p9.waitForFunction(() => window.__mock.files.get("Mentions.md").text.includes("a [[Ideas|brainstorm]] is now"));
+
+  // ---- vault health -----------------------------------------------------------------------------------------
+  step = "health: the report has its sections";
+  await p9.evaluate(() => {
+    window.__mock.outside.write("Empty.md", "");
+    window.__mock.outside.write("Archive/Overview.md", "# Archive overview\n");
+    window.__mock.outside.write("Lonely.md", "No links in or out.\n");
+    window.__mock.outside.write("Linker.md", "Look at [[Nowhere]] and [[Blocks renamed#^nothere]].\n");
+  });
+  await p9.waitForTimeout(300);
+  await p9.locator("#open-health").click();
+  await p9.waitForSelector('.dialog[aria-label="Vault health"] .hl-section');
+  await p9.waitForFunction(() => document.querySelectorAll(".hl-section").length === 5);
+  const titles = await p9.locator(".hl-section h3").allInnerTexts();
+  check(titles.map((t) => t.replace(/ · \d+$/, "").toLowerCase()).join("|") === "broken links|orphan notes|unused attachments|empty notes|duplicate note names", "sections: " + titles);
+  const section = (id) => p9.locator(`.hl-section[data-section="${id}"]`);
+  const brokenRows = await section("broken").locator(".hl-item .hl-label").allInnerTexts();
+  check(brokenRows.includes("[[Quick capture]]") && brokenRows.includes("[[Nowhere]]") && brokenRows.includes("[[Blocks renamed#^nothere]]"), "broken links: " + JSON.stringify(brokenRows));
+  const quick = section("broken").locator(".hl-item", { hasText: "[[Quick capture]]" });
+  check((await quick.locator(".hl-detail").innerText()).includes("in Formatting") && (await quick.locator(".hl-detail").innerText()).includes("line 3"), "source note and line: " + (await quick.locator(".hl-detail").innerText()));
+  check((await section("broken").locator(".hl-item", { hasText: "nothere" }).locator(".hl-btn").innerText()) === "Open", "a missing paragraph can be opened, not created");
+  const orphanRows = await section("orphans").locator(".hl-label").allInnerTexts();
+  check(orphanRows.includes("Lonely") && !orphanRows.some((r) => /^2026-12/.test(r)), "orphans without the Daily notes: " + JSON.stringify(orphanRows));
+  await section("orphans").locator("#health-daily").check();
+  const withDaily = await section("orphans").locator(".hl-label").allInnerTexts();
+  check(withDaily.includes("2026-12-03") && withDaily.length === orphanRows.length + 2, "the toggle brings the Daily notes in: " + JSON.stringify(withDaily));
+  await section("orphans").locator("#health-daily").uncheck();
+  const unused = await section("attachments").locator(".hl-label").allInnerTexts();
+  check(JSON.stringify(unused) === JSON.stringify(["logo.png"]), "unused attachments (quartz.png is embedded): " + JSON.stringify(unused));
+  check((await section("empty").locator(".hl-label").allInnerTexts()).join() === "Empty", "empty notes: " + (await section("empty").locator(".hl-label").allInnerTexts()));
+  const dupText = await section("duplicates").innerText();
+  check(dupText.includes("Overview") && dupText.includes("Projects/Overview.md") && dupText.includes("Archive/Overview.md"), "duplicate names list both paths: " + dupText.slice(0, 120));
+  check((await p9.locator("#health-summary").innerText()).includes("things to look at"), "summary: " + (await p9.locator("#health-summary").innerText()));
+  await p9.evaluate(() => document.querySelectorAll(".toast").forEach((t) => t.remove()));
+  await p9.screenshot({ path: `${shotsV2}/health.png` });
+
+  step = "health: Create note, Move to trash (with confirmation), and opening at the line";
+  await quick.locator(".hl-btn").click();
+  await p9.waitForFunction(() => window.__mock.files.has("Quick capture.md"));
+  await p9.waitForFunction(() => ![...document.querySelectorAll('.hl-section[data-section="broken"] .hl-label')].some((e) => e.textContent === "[[Quick capture]]"));
+  const logo = section("attachments").locator(".hl-item", { hasText: "logo.png" });
+  await logo.locator(".hl-btn").click();
+  check((await logo.locator(".hl-btn").allInnerTexts()).join() === "Cancel,Move to trash", "a second click is needed: " + (await logo.locator(".hl-btn").allInnerTexts()));
+  await logo.locator(".hl-btn", { hasText: "Cancel" }).click();
+  check((await section("attachments").locator(".hl-item .hl-btn").allInnerTexts()).join() === "Move to trash", "Cancel goes back");
+  check(await p9.evaluate(() => window.__mock.files.has("logo.png")), "nothing was trashed yet");
+  await section("attachments").locator(".hl-item .hl-btn").click();
+  await section("attachments").locator(".hl-btn.danger").click();
+  await p9.waitForFunction(() => !window.__mock.files.has("logo.png") && [...window.__mock.trash.keys()].some((k) => k.endsWith("logo.png")));
+  await p9.waitForFunction(() => document.querySelector('.hl-section[data-section="attachments"] .hl-none'));
+  check((await section("attachments").locator("h3").innerText()).endsWith("· 0"), "the attachment section is empty now");
+  await section("broken").locator(".hl-item", { hasText: "[[Nowhere]]" }).locator(".hl-text").click();
+  await p9.waitForSelector('.tab.active[data-path="Linker.md"]');
+  check((await p9.locator(".overlay").count()) === 0, "the dialog closed");
+  check((await view9((v) => v.state.doc.lineAt(v.state.selection.main.head).number)) === 1, "the note opened at the line of the broken link");
+
+  step = "health: the palette command and Esc";
+  await p9.keyboard.press("Control+p");
+  await p9.keyboard.type("vault health");
+  await p9.keyboard.press("Enter");
+  await p9.waitForSelector('.dialog[aria-label="Vault health"]');
+  await p9.keyboard.press("Escape");
+  await p9.waitForSelector(".overlay", { state: "detached" });
+  await p9.context().close();
 
   step = "selftest flow";
   const page2 = await newPage("?selftest");

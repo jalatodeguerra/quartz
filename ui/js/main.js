@@ -19,6 +19,7 @@ import { initWorkspace, restore, setEnabled, flush } from "./workspace.js";
 import { runSelftest } from "./selftest.js";
 import { initHistory, goBack, goForward } from "./history.js";
 import { loadScripts, startScripts } from "./scripts.js";
+import { initHover } from "./hover.js";
 
 function showScreen(name) {
   const app = name === "app";
@@ -123,6 +124,7 @@ async function boot() {
   initTree();
   initFileOps();
   initEditor(openSwitcher);
+  initHover();
   initWelcome();
   initWorkspace();
   setNewTabHandler(openSwitcher);

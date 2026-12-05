@@ -1,0 +1,337 @@
+// Unlinked mentions and the vault health report.
+import fs
+import health
+import json
+import links
+import path
+import search
+import time
+
+fn field(v: json.Value, key: str) -> json.Value => v.get(key) or json.Value.null()
+
+fn put_file(root: str, rel: str, text: str) {
+    let file = path.join(root, rel)
+    fs.create_dir(path.parent(file) or ".").expect("folder")
+    fs.write(file, text).expect("write")
+}
+
+/// An index and a store over the notes (no disk).
+fn world(notes: List[(str, str)]) -> (links.Index, search.Store) {
+    let idx = links.new_index()
+    let st = search.new_store()
+    for (p, text) in notes {
+        let _ = links.put(idx, p, text)
+        search.put(st, p, text)
+    }
+    return (idx, st)
+}
+
+/// An index and a store read from a folder, the way the app builds them.
+fn world_of(root: str) -> (links.Index, search.Store) {
+    let idx = links.new_index()
+    let st = search.new_store()
+    links.begin_build(idx, root)
+    let _ = links.build_step_with(
+        idx,
+        root,
+        1000000000,
+        fn(p: str, text: str) { search.put(st, p, text) },
+    )
+    return (idx, st)
+}
+
+fn mention_lines(text: str, names: List[str]) -> str {
+    return health.mentions_in(text, names).map(fn(m) => "{m.line}.{m.n}:{m.matched}").join(",")
+}
+
+// ---- unlinked mentions ---------------------------------------------------------------------------------
+
+test "a mention is a whole word, in any case" {
+    assert_eq(
+        mention_lines(
+            "Quartz is nice. quartz, QUARTZ! Quartzite and aquartz and Quartz_x",
+            ["Quartz"],
+        ),
+        "1.0:Quartz,1.1:quartz,1.2:QUARTZ",
+    )
+    assert_eq(
+        mention_lines("a Quartz b\nQuartz at the start\nat the end Quartz", ["Quartz"]),
+        "1.0:Quartz,2.0:Quartz,3.0:Quartz",
+    )
+    assert_eq(
+        mention_lines("my quartz-app and (quartz) and \"Quartz\"", ["Quartz"]),
+        "1.0:quartz,1.1:quartz,1.2:Quartz",
+    )
+    assert_eq(mention_lines("Quartz1 1Quartz", ["Quartz"]), "")
+}
+
+test "a mention is not looked for in links, code, headings and the front matter" {
+    let text = "---\ntitle: Quartz\naliases: [Quartz]\n---\n# Quartz heading\nplain Quartz one\n[[Quartz]] and [[Quartz|the Quartz]] and ![[Quartz]]\n[Quartz](Quartz.md) and [see](https://quartz.example/Quartz) and https://example.org/quartz/x\n`Quartz` and ``a Quartz b`` and Quartz two\n```\nQuartz in a fence\n```\n~~~\nQuartz in a tilde fence\n~~~\nQuartz three\n## Another Quartz\n    #not a heading Quartz four"
+    assert_eq(mention_lines(text, ["Quartz"]), "6.0:Quartz,9.0:Quartz,16.0:Quartz,18.0:Quartz")
+}
+
+test "aliases of the front matter are names too" {
+    assert_eq(health.aliases_of("---\naliases: [Quartz app, QZ]\n---\n").join("|"), "Quartz app|QZ")
+    assert_eq(
+        health.aliases_of("---\naliases: \"One\", 'Two three'\n---\n").join("|"),
+        "One|Two three",
+    )
+    assert_eq(
+        health
+            .aliases_of("---\nalias:\n  - First\n  - \"Second one\"\ntags: [x]\n---\ntext")
+            .join("|"),
+        "First|Second one",
+    )
+    assert_eq(health.aliases_of("no front matter\naliases: [A]").len(), 0)
+    assert_eq(health.aliases_of("---\ntags: [a]\n---\naliases: [A]").len(), 0)
+    // The longer name wins where two overlap.
+    assert_eq(mention_lines("the Quartz app is here", ["Quartz", "Quartz app"]), "1.0:Quartz app")
+    assert_eq(
+        mention_lines("QZ and quartz and the quartz APP", ["Quartz", "Quartz app", "QZ"]),
+        "1.0:QZ,1.1:quartz,1.2:quartz APP",
+    )
+}
+
+test "links.unlinked lists the notes that mention a note by name or alias" {
+    let root = fs.make_temp_dir("quartz-test-").expect("temp")
+    defer fs.remove_tree(root).expect("cleanup")
+    put_file(
+        root,
+        "Projects/Quartz.md",
+        "---\naliases: [QZ app]\n---\n# Quartz\nThe note itself says Quartz.",
+    )
+    put_file(root, "A.md", "I like quartz a lot.\nAnd QZ app too, and the quartz again.")
+    put_file(root, "B.md", "Already linked: [[Quartz]] but also Quartz plain here.")
+    put_file(
+        root,
+        "C.md",
+        "# Quartz\n`Quartz` only in code, [Quartz](Projects/Quartz.md) in a link",
+    )
+    put_file(root, "D.md", "Quartzite is a rock.")
+    let (idx, st) = world_of(root)
+    let v = health.unlinked_value(idx, st, root, "Projects/Quartz.md")
+    let list = field(v, "mentions").as_list().expect("a list")
+    assert_eq(list.map(fn(m) => field(m, "path").as_str().expect("path")).join(","), "A.md,B.md")
+    let a = list[0]
+    assert_eq(field(a, "count").as_int(), some(3))
+    assert(field(a, "mtime").as_float().expect("mtime") > 0.0)
+    let ctx = field(a, "contexts").as_list().expect("contexts")
+    assert_eq(field(ctx[0], "line").as_int(), some(1))
+    assert_eq(field(ctx[0], "matched").as_str(), some("quartz"))
+    assert_eq(field(ctx[0], "text").as_str(), some("I like quartz a lot."))
+    assert_eq(field(ctx[0], "from").as_int(), some(7))
+    assert_eq(field(ctx[0], "to").as_int(), some(13))
+    assert_eq(field(ctx[1], "matched").as_str(), some("QZ app"))
+    assert_eq(field(ctx[2], "n").as_int(), some(1))
+    assert_eq(field(v, "names").as_list().expect("names").len(), 2)
+}
+
+test "a mention is turned into a link: the name, or the name with the text as written" {
+    let (idx, st) = world(
+        [
+            ("Quartz.md", "---\naliases: [QZ]\n---\nbody"),
+            ("A.md", "I like quartz and Quartz.\nQZ is short, QZ again.\n## Quartz\nlast Quartz"),
+        ],
+    )
+    let text = "I like quartz and Quartz.\nQZ is short, QZ again.\n## Quartz\nlast Quartz"
+    let first = health.link_in_text(idx, st, "Quartz.md", text, 1, 0, "quartz")
+    assert(first.done)
+    assert_eq(
+        first.text,
+        "I like [[Quartz|quartz]] and Quartz.\nQZ is short, QZ again.\n## Quartz\nlast Quartz",
+    )
+    let second = health.link_in_text(idx, st, "Quartz.md", text, 1, 1, "Quartz")
+    assert_eq(
+        second.text,
+        "I like quartz and [[Quartz]].\nQZ is short, QZ again.\n## Quartz\nlast Quartz",
+    )
+    let alias = health.link_in_text(idx, st, "Quartz.md", text, 2, 1, "QZ")
+    assert_eq(
+        alias.text,
+        "I like quartz and Quartz.\nQZ is short, [[Quartz|QZ]] again.\n## Quartz\nlast Quartz",
+    )
+    // The heading line is not a mention, so the 3rd line has none; the 4th has one.
+    assert(!health.link_in_text(idx, st, "Quartz.md", text, 3, 0, "Quartz").done)
+    assert(health.link_in_text(idx, st, "Quartz.md", text, 4, 0, "Quartz").done)
+    // A mention that is not what the page saw (the text changed) is not linked.
+    assert(!health.link_in_text(idx, st, "Quartz.md", text, 1, 0, "Quartz").done)
+    assert(!health.link_in_text(idx, st, "Quartz.md", text, 9, 0, "Quartz").done)
+}
+
+test "a mention of a note whose name is shared links with enough of its path" {
+    let (idx, st) = world([("a/Same.md", "x"), ("b/Same.md", "y"), ("N.md", "about same here")])
+    let made = health.link_in_text(idx, st, "b/Same.md", "about same here", 1, 0, "same")
+    assert_eq(made.text, "about [[b/Same|same]] here")
+    assert_eq(links.resolve(idx, "b/Same", "N.md"), "b/Same.md")
+}
+
+// ---- the health report -------------------------------------------------------------------------------
+
+fn health_of(root: str) -> json.Value {
+    let (idx, st) = world_of(root)
+    return health.health_value(idx, st, root)
+}
+
+fn paths_of(v: json.Value, key: str) -> str {
+    return (field(v, key).as_list().expect("a list"))
+        .map(fn(e) => field(e, "path").as_str().expect("a path"))
+        .join(",")
+}
+
+fn count_of(v: json.Value, key: str) -> int {
+    return field(field(v, "counts"), key).as_int().expect("a count")
+}
+
+test "the health report on a small vault" {
+    let root = fs.make_temp_dir("quartz-test-").expect("temp")
+    defer fs.remove_tree(root).expect("cleanup")
+    put_file(
+        root,
+        "Hub.md",
+        "# Hub\n[[Spoke]] [[Missing note]] ![[used.png]] [x](Attachments/used%20too.pdf)\nblock ref [[Spoke#^nope]] and good [[Spoke#^yes]]\n",
+    )
+    put_file(root, "Spoke.md", "back to [[Hub]] ^yes\n")
+    put_file(root, "Lonely.md", "I link to nothing and nothing links to me.\n")
+    put_file(root, "Daily/2025-01-01.md", "A day.\n")
+    put_file(root, "Self.md", "only [[Self]] and [[Missing note]]\n")
+    put_file(root, "Blank.md", "  \n\n")
+    put_file(root, "Zero.md", "")
+    put_file(root, "a/Same.md", "x [[Hub]]")
+    put_file(root, "b/Same.md", "y [[Hub]]")
+    put_file(root, "used.png", "png")
+    put_file(root, "Attachments/used too.pdf", "pdf")
+    put_file(root, "Attachments/unused.png", "12345")
+    put_file(root, "notes.txt", "text")
+    put_file(root, ".hidden/x.png", "hidden")
+    let v = health_of(root)
+    assert_eq(count_of(v, "broken"), 3)
+    let broken = field(v, "broken").as_list().expect("broken")
+    assert_eq(
+        broken
+            .map(
+                fn(b) => field(b, "path").as_str().expect("p") +
+                    ":" +
+                    "{field(b, "line").as_int().expect("l")}" +
+                    ":" +
+                    field(b, "target").as_str().expect("t") +
+                    ":" +
+                    field(b, "kind").as_str().expect("k"),
+            )
+            .join(","),
+        "Hub.md:2:Missing note:note,Hub.md:3:Spoke:block,Self.md:1:Missing note:note",
+    )
+    assert_eq(field(broken[0], "create").as_bool(), some(true))
+    assert_eq(field(broken[1], "create").as_bool(), some(false))
+    // Hub links to Spoke and is linked back, Self only links to itself and to nothing real.
+    assert_eq(paths_of(v, "orphans"), "Blank.md,Daily/2025-01-01.md,Lonely.md,Self.md,Zero.md")
+    let daily = (field(v, "orphans").as_list().expect("o")).filter(
+        fn(o) => field(o, "daily").as_bool() == some(true),
+    )
+    assert_eq(daily.len(), 1)
+    assert_eq(paths_of(v, "attachments"), "Attachments/unused.png,notes.txt")
+    assert_eq(field(field(v, "attachments").as_list().expect("a")[0], "size").as_int(), some(5))
+    assert_eq(paths_of(v, "empty"), "Blank.md,Zero.md")
+    let dups = field(v, "duplicates").as_list().expect("d")
+    assert_eq(dups.len(), 1)
+    assert_eq(field(dups[0], "name").as_str(), some("Same"))
+    assert_eq(
+        field(dups[0], "paths")
+            .as_list()
+            .expect("paths")
+            .map(fn(p) => p.as_str().expect("s"))
+            .join(","),
+        "a/Same.md,b/Same.md",
+    )
+    assert_eq(count_of(v, "duplicates"), 1)
+    assert_eq(field(v, "notes").as_int(), some(9))
+    assert_eq(field(v, "files").as_int(), some(4))
+}
+
+test "a vault with nothing wrong has an empty report" {
+    let root = fs.make_temp_dir("quartz-test-").expect("temp")
+    defer fs.remove_tree(root).expect("cleanup")
+    put_file(root, "A.md", "to [[B]] ![[p.png]]")
+    put_file(root, "B.md", "to [[A]]")
+    put_file(root, "p.png", "x")
+    let v = health_of(root)
+    for key in ["broken", "orphans", "attachments", "empty", "duplicates"] {
+        assert_eq(count_of(v, key), 0)
+        assert_eq(field(v, key).as_list().expect("a list").len(), 0)
+    }
+}
+
+test "an embedded file counts as used by name, by path ending and by relative path" {
+    let root = fs.make_temp_dir("quartz-test-").expect("temp")
+    defer fs.remove_tree(root).expect("cleanup")
+    put_file(
+        root,
+        "Notes/N.md",
+        "![[one.png]] ![[img/two.png]] ![](../files/three.png) [four](four.pdf) [[Z.md]]",
+    )
+    put_file(root, "Z.md", "z")
+    for f in [
+        "a/b/one.png",
+        "x/img/two.png",
+        "files/three.png",
+        "Notes/four.pdf",
+        "other/two.png",
+        "five.png",
+    ] {
+        put_file(root, f, "x")
+    }
+    let v = health_of(root)
+    assert_eq(paths_of(v, "attachments"), "five.png,other/two.png")
+}
+
+// ---- how fast ---------------------------------------------------------------------------------------
+
+test "five thousand notes: links.unlinked and vault.health are quick" {
+    let root = fs.make_temp_dir("quartz-test-").expect("temp")
+    defer fs.remove_tree(root).expect("cleanup")
+    let n = 5000
+    for i in 0..n {
+        let b = StrBuilder()
+        b.push(
+            "# Note {i}\n\nSome text about topic {i % 50} that goes on for a while, with a few words.\n",
+        )
+        b.push(
+            "See [[Note {(i + 1) % n}]] and [[Note {(i * 7) % n}|seven]] and [link](../f{(i + 3) % 20}/Note {(i + 3) % n}.md).\n\n",
+        )
+        b.push(
+            "## Details\n\n- point one with [[Note {(i + 11) % n}#Details]]\n- point two\n- `[[not a link]]`\n\n",
+        )
+        b.push("```\n[[code]]\n```\n\n")
+        b.push(
+            "Another paragraph mentioning [[Missing {i % 30}]] and ![[pic{i % 9}.png]] and more text so that the note is not tiny. ".repeat(
+                3,
+            ),
+        )
+        if i % 10 == 0 {
+            b.push(
+                "\nAs the Zebra Crossing note says, zebra crossing is a mention. And zebra crossing again.\n",
+            )
+        }
+        put_file(root, "f{i % 20}/Note {i}.md", b.to_str())
+    }
+    put_file(root, "Zebra Crossing.md", "---\naliases: [zebras]\n---\n# Zebra Crossing\n")
+    for k in 0..40 {
+        put_file(root, "Attachments/file {k}.png", "x")
+    }
+    let (idx, st) = world_of(root)
+    assert_eq(idx.notes.len(), n + 1)
+    let t0 = time.now()
+    let u = health.unlinked_value(idx, st, root, "Zebra Crossing.md")
+    let t1 = time.now()
+    let h = health.health_value(idx, st, root)
+    let t2 = time.now()
+    let found = field(u, "total").as_int().expect("total")
+    print(
+        "links.unlinked on {n} notes: {t1 - t0:.3} s ({found} notes with mentions), vault.health: {t2 - t1:.3} s ({count_of(h, "broken")} broken, {count_of(h, "orphans")} orphans, {count_of(h, "attachments")} unused files)",
+    )
+    assert_eq(found, 500)
+    assert_eq(field(u, "mentions").as_list().expect("list").len(), 200)
+    assert_eq(count_of(h, "attachments"), 40)
+    assert(count_of(h, "broken") > n)
+    assert((t1 - t0) < 10.0)
+    assert((t2 - t1) < 20.0)
+}
