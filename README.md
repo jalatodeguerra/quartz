@@ -62,7 +62,9 @@ is in the palette, and Settings > Hotkeys lists every command that has a key.
   `changes.colibri` decides which watcher reports are news; `links.colibri` is the link index (who links
   to whom, completion, rewriting links on rename); `search.colibri` holds the text and tags of the notes for
   full-text search (`tags.colibri` reads the tags); `fsutil.colibri` writes files atomically
-  (`<name>.quartz-tmp`, then rename).
+  (`<name>.quartz-tmp`, then rename); `scripts.colibri` is the vault scripts engine (headers, hooks,
+  timers, guards, the log; pure Colibri, with its own tests). The Rust side also runs the Colibri
+  language server in-process (`shell/src/complete.rs`) for completions.
 - `ui/` is the page, served to the WebView from disk through a `quartz` protocol.
 - `sample-vault/` is a small vault for trying the app and for the self-test.
 
@@ -165,7 +167,7 @@ prints `= 42 : int`; definitions stay until you press Reset or close the vault. 
 Every run gets a fresh Colibri `Vm` on a thread of its own (the console keeps one for its session):
 
 - Sandbox: the std modules that are pure computation (`math`, `json`, `regex`, `str`, `collections`, ...) and a
-  `vault` module. No file system, processes, environment, or network (no capabilities are granted).
+  `vault` module (and `event` and `app`, see Vault scripts). No file system, processes, environment, or network (no capabilities are granted).
 - `vault` (write `import vault` first): `vault.read(path) -> Result[str]`, `vault.write(path, text) -> Result[()]`
   (atomic; creates folders), `vault.list(folder) -> Result[List[str]]` (the `.md` notes below a folder, recursively, as paths relative to the
   vault, sorted; dot folders hidden; `vault.list("") or []` is the usual form), `vault.exists(path) -> bool`, `vault.root() -> str` (the
@@ -178,6 +180,92 @@ Every run gets a fresh Colibri `Vm` on a thread of its own (the console keeps on
 
 Building the shell needs the Colibri crates `colibri-std` and `colibri-syntax` by path, so `.engine/colibri` must be a
 real checkout (what `tools/setup.*` makes), not a symlink, and `COLIBRI_SOURCE` must point at it (`tools/run.*` does).
+
+## Vault scripts
+
+A vault can have scripts: Colibri programs in `<vault>/.colibri/scripts/*.colibri` that Quartz runs for you, from the
+command palette, a hotkey, a hook (something you did in the app) or a timer. They run in the same sandbox as the blocks
+in notes (a fresh `Vm` per run, the same limits and timeout, `vault` and nothing else of your computer).
+Open the **Scripts** pane with the `>_` button of the title bar (or "Show scripts" in the palette): it lists the scripts
+with a badge for each trigger, a switch (off: only Run now works; kept in `<vault>/.colibri/scripts.json`), Run now
+(the triangle), when the script last ran and how it went, and the **Output** log (the last 500 runs, with what they printed
+and their errors; Clear empties it). **New script** asks for a name, writes a template and opens it in a tab; **Open scripts
+folder** shows the folder in the file manager. The files are hidden like every dot folder, but they open in the editor
+(from the pane, with the highlighting and completion of Colibri) and are read again when they change, whether you save
+them in Quartz or in another editor.
+
+A script starts with a header of `//` comment lines:
+
+```colibri
+// @name Word count
+// @description Shows the number of words of the open note in the status bar.
+// @palette
+// @hotkey Ctrl+Alt+W
+// @on note.saved
+// @on note.opened
+// @every 10m
+```
+
+| directive | meaning |
+|---|---|
+| `@name` | the name shown (default: the file name) |
+| `@description` | one line, shown as a tooltip and in the palette |
+| `@palette` | a command "Script: <name>" in the palette |
+| `@hotkey` | a key such as `Ctrl+Alt+W` or `F9`; needs `Ctrl` or `Alt` (or is an F-key). A key that a command of the app, the editor or another script already has is not bound, and the pane says so |
+| `@on <hook>` | `app.start` (once the vault is on screen), `note.opened`, `note.saved`, `note.created`, `note.renamed`, `note.deleted` |
+| `@every <n>s\|m\|h` | a timer; at least 10 s (a smaller one is raised to 10 s and the pane notes it) |
+
+A script is a program like a block: top-level statements run, then `fn main()` is called. Besides `vault` it can `import`:
+
+- `event`: `event.name() -> str` (what started the run: a hook name, `timer`, `palette`, `hotkey` or `manual`),
+  `event.path() -> str?` (the note the event is about: the saved, opened, created, renamed or deleted note, or the note on
+  screen for a manual, palette or hotkey run) and `event.old_path() -> str?` (the old path for `note.renamed`).
+- `app`: `app.notify(text)` (a message in the corner of the window), `app.status(text)` (text in the status bar, until
+  the script sets another; empty clears it) and `app.open(path)` (opens a note of the vault). At most 50 calls per run.
+- `vault.today() -> str`: today's date as `YYYY-MM-DD`, where you are.
+
+Blocks in notes and the console know `event` and `app` too (`event.name()` is `block` or `console`).
+
+Guard rails, so that a script cannot run away with the app:
+
+- Hooks fire for what **you** do in the app (save, create, rename or move, delete, open), never for what scripts write
+  (a script that saves a note does not trigger `note.saved`) and not for changes made by other programs. Renaming or deleting a folder fires
+  the hook for each note in it, up to 50.
+- A script runs once at a time. A hook that arrives while it runs waits (only the latest waits); a timer that comes
+  due is skipped and logged as skipped; Run now says it is already running.
+- For one script, hook and note there is at most one run every 2 seconds; the events in between are merged into one run
+  that follows.
+- Every run has the timeout of Settings > Colibri, and `vault.write` follows "Allow vault writes". A script can't write into dot folders
+  (so it can't change scripts).
+
+Two examples are in `sample-vault/.colibri/scripts/`: `word-count.colibri` (on `note.opened` and `note.saved`: counts the words of the
+note and shows "N words" in the status bar) and `daily-note.colibri` (in the palette: makes `Daily/<today>.md` when it is missing
+and opens it). Their sources are the best documentation. A short version of the first one (it counts runs of text between spaces, the real one between any white space):
+
+```colibri
+// @name Word count
+// @on note.opened
+// @on note.saved
+
+import app
+import event
+import vault
+
+fn main() -> Result[()] {
+    let note = event.path() or {
+        return ok(())
+    }
+    let text = vault.read(note)?
+    app.status("{text.split(" ").len()} words")
+    return ok(())
+}
+```
+
+**Completion.** Inside `colibri` blocks and in script files, the editor asks the Colibri language server (running inside the app)
+what fits at the cursor: `vault.` offers `read`, `write`, ..., `event.` and `app.` their functions, and so do the
+standard modules, your own functions and variables. It opens as you type a word or a `.`, and with `Ctrl+Space`. Compile errors
+are underlined in red (a moment after you stop typing). The protocol's `code.complete {source, offset}` and
+`code.diagnose {source}` are documented at the top of `protocol.colibri`.
 
 ## Editing, saving and outside changes
 
@@ -199,7 +287,8 @@ real checkout (what `tools/setup.*` makes), not a symlink, and `COLIBRI_SOURCE` 
 - Settings and the recent vaults: `config.json` in the config folder: `QUARTZ_CONFIG_DIR` if set,
   else `%APPDATA%\Quartz` on Windows, else `$XDG_CONFIG_HOME/quartz` or `~/.config/quartz`.
 - Per vault: `<vault>/.colibri/` (created when a vault is opened), with `workspace.json` (open tabs,
-  panel sizes). Add it to the vault's ignore list if the vault is under version control.
+  panel sizes), `scripts.json` (which scripts are switched off) and `scripts/` (your scripts). Add it to the vault's
+  ignore list if the vault is under version control (or just `workspace.json`, to keep the scripts).
 
 ## Prerequisites
 
@@ -230,7 +319,7 @@ On Linux or macOS: `tools/setup.sh`, then `tools/run.sh`.
 
 Copies `sample-vault/` (or the `--vault=` folder) to a temporary folder, opens that copy with a
 throw-away config folder, lets the page drive the app (tree, tabs, panels, settings, quick switcher,
-editing, links and back/forward, search, tags and the command palette, Colibri blocks and the console, file operations, an outside change through the self-test-only `selftest.touch`), and prints
+editing, links and back/forward, search, tags and the command palette, Colibri blocks and the console, vault scripts (the word count follows a save, the daily note is made and opened, `code.complete` offers `read` after `vault.`), file operations, an outside change through the self-test-only `selftest.touch`), and prints
 `QUARTZ OK` and exits 0. The copy is deleted at the end; the original is never touched. Anything else
 prints `QUARTZ FAILED: reason` and exits 1 (also when the page does not report within 30 s):
 
@@ -243,9 +332,9 @@ Headless on Linux: `xvfb-run -a tools/run.sh --selftest`.
 ## Tests
 
 ```
-colibri test .                    # paths, tree, settings, file operations, own-write logic, the watcher, the link index, search and tags, the code runner and its protocol
+colibri test .                    # paths, tree, settings, file operations, own-write logic, the watcher, the link index, search and tags, the code runner and its protocol, vault scripts (headers, hooks, guards, timers on the test clock) and completions
 colibri bindings --check          # shell.cbi is up to date
-node tools/ui-smoke.mjs           # the page against the mock backend in headless Chromium (needs `playwright`); blocks, the console and settings too; screenshots in /tmp/quartz-shots-m7
+node tools/ui-smoke.mjs           # the page against the mock backend in headless Chromium (needs `playwright`); blocks, the console, settings and vault scripts too; screenshots in /tmp/quartz-shots-m7b
 ```
 
 The page's CodeMirror bundle (`ui/vendor/`) is built from `tools/ui-vendor/`: `cd tools/ui-vendor && npm install && npm run build`.

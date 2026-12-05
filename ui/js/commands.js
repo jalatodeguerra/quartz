@@ -3,6 +3,7 @@
 // run(). The palette lists them, Settings lists their hotkeys, and the keyboard handler runs them.
 //
 //   defineCommand({ id, name, group, keys: "Ctrl+Shift+F", desc, run, when?, global?, inModal?, passive?, hidden? })
+//   run({ via })  says how it was started: "palette" or "hotkey" (most commands ignore it).
 //
 //   keys     "Ctrl+O", "Ctrl+Shift+L", "F2", "Alt+Left"; Ctrl also matches Cmd so the page works on a Mac.
 //   when     () => bool: the command is offered (and run) only then.
@@ -34,6 +35,11 @@ export function parseKeys(keys) {
 export function defineCommand(cmd) {
   if (registry.has(cmd.id)) throw new Error("command defined twice: " + cmd.id);
   registry.set(cmd.id, { group: "App", desc: "", ...cmd, spec: parseKeys(cmd.keys) });
+}
+
+/** Removes every command whose id starts with `prefix` (the commands of vault scripts come and go). */
+export function removeCommands(prefix) {
+  for (const id of [...registry.keys()]) if (id.startsWith(prefix)) registry.delete(id);
 }
 
 export function getCommand(id) {
@@ -73,7 +79,7 @@ export function runCommand(id) {
   const c = registry.get(id);
   if (!c || (c.when && !c.when())) return false;
   noteUsed(id);
-  const out = c.run();
+  const out = c.run({ via: "palette" });
   if (out && typeof out.catch === "function") out.catch((e) => console.error("command " + id + " failed", e));
   return true;
 }

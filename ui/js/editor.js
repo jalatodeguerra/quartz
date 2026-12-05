@@ -9,7 +9,7 @@ import {
   EditorState, EditorView, Compartment, Transaction, keymap, history, historyKeymap, defaultKeymap, search, searchKeymap,
   lineNumbers, syntaxHighlighting, ensureSyntaxTree, StateField, StateEffect, Decoration, foldable, foldedRanges, foldEffect, unfoldEffect,
 } from "../vendor/codemirror.js";
-import { state, on, emit, fileTitle, dirName, baseName, setTree } from "./state.js";
+import { state, on, emit, fileTitle, dirName, baseName, setTree, scriptStatusText } from "./state.js";
 import { request, onEvent } from "./backend.js";
 import { el, toast } from "./dom.js";
 import { icon, fileIcon, fileKind, isPreviewable } from "./icons.js";
@@ -23,6 +23,7 @@ import { linkClicks, tagClicks, linkMenuItems } from "./links.js";
 import { findHeading } from "./headings.js";
 import { codeStyle, previewProse, sourceProse } from "./highlight.js";
 import { codeBlocks, setCodeHost } from "./code-blocks.js";
+import { isColibriFile, codeFileSupport, blockDiagnostics } from "./colibri-complete.js";
 
 const SAVE_DELAY_MS = 800;
 
@@ -58,6 +59,24 @@ const lineNumberExt = () => (state.settings.show_line_numbers ? lineNumbers() : 
 
 function makeEntry(path, text, mtime) {
   const entry = { path, st: null, mtime, diskText: text, dirty: false, rev: 0, timer: null, chain: Promise.resolve(), status: "Saved", scroll: 0 };
+  if (isColibriFile(path)) {
+    // A script: Colibri source, edited as code (highlighting, completions from the language server, squiggles for errors).
+    entry.st = EditorState.create({
+      doc: text,
+      extensions: [
+        history(),
+        keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap]),
+        search({ top: true }),
+        ...codeFileSupport(),
+        flashField,
+        syntaxHighlighting(codeStyle),
+        theme,
+        EditorView.updateListener.of((u) => onUpdate(entry, u)),
+        EditorView.domEventHandlers({ contextmenu: (e) => { openEditorMenu(e); return true; } }),
+      ],
+    });
+    return entry;
+  }
   entry.st = EditorState.create({
     doc: text,
     extensions: [
@@ -71,6 +90,7 @@ function makeEntry(path, text, mtime) {
       linkClicks,
       tagClicks,
       codeBlocks,
+      blockDiagnostics,
       flashField,
       syntaxHighlighting(codeStyle),
       previewSlot.of(previewExt()),
@@ -388,6 +408,7 @@ export function initEditor(openSwitcher) {
   on("tabs", prune);
   on("settings", applySettings);
   on("dirty", renderStatus);
+  on("scriptstatus", renderStatus);
   on("tree", () => { renderStatus(); refreshView(); });
   on("vault", () => { docs.clear(); closing.clear(); shown = null; });
   onEvent("note.changed", (data) => { onNoteChanged(data); });
@@ -512,10 +533,13 @@ function renderStatus() {
   else if (label.startsWith("Save failed") || label.startsWith("Conflict")) kind = "error";
   else if (label === "Saving…") kind = "busy";
   if (!bits.save) {
-    bits = { save: el("span.sb-save", {}, el("span.dot"), el("span.sb-label")), mode: el("span.sb-mode"), words: el("span.sb-words"), pos: el("span.sb-pos"), enc: el("span", {}, "UTF-8") };
-    bar.replaceChildren(bits.save, bits.mode, bits.words, bits.pos, bits.enc);
+    bits = { script: el("span.sb-script", { id: "sb-script", title: "From your scripts (app.status)" }), save: el("span.sb-save", {}, el("span.dot"), el("span.sb-label")), mode: el("span.sb-mode"), words: el("span.sb-words"), pos: el("span.sb-pos"), enc: el("span", {}, "UTF-8") };
+    bar.replaceChildren(bits.script, bits.save, bits.mode, bits.words, bits.pos, bits.enc);
   }
-  bits.mode.textContent = state.settings.live_preview !== false ? "Live preview" : "Source mode";
+  const fromScripts = scriptStatusText();
+  bits.script.textContent = fromScripts;
+  bits.script.hidden = !fromScripts;
+  bits.mode.textContent = isColibriFile(shown.path) ? "Colibri" : state.settings.live_preview !== false ? "Live preview" : "Source mode";
   bits.save.className = "sb-save " + kind;
   bits.save.title = label === "Reloaded from disk" ? "Changed on disk and reloaded" : label;
   bits.save.querySelector(".sb-label").textContent = label;

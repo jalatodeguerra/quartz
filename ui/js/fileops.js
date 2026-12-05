@@ -64,7 +64,9 @@ const isFolder = (path) => state.files.get(path)?.kind === "folder";
 
 /** The folder a new note goes into by default: the active note's folder, or the vault root. */
 export function defaultFolder() {
-  return state.active ? dirName(state.active) : "";
+  // A script lives in a hidden folder, where notes can't go: the vault's root then.
+  const dir = state.active ? dirName(state.active) : "";
+  return dir.split("/").some((part) => part.startsWith(".")) ? "" : dir;
 }
 
 export async function createNote(folder = defaultFolder(), { rename = true } = {}) {

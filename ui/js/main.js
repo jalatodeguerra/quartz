@@ -18,6 +18,7 @@ import { registerBuiltinCommands } from "./builtin-commands.js";
 import { initWorkspace, restore, setEnabled, flush } from "./workspace.js";
 import { runSelftest } from "./selftest.js";
 import { initHistory, goBack, goForward } from "./history.js";
+import { loadScripts, startScripts } from "./scripts.js";
 
 function showScreen(name) {
   const app = name === "app";
@@ -32,6 +33,7 @@ async function enterVault(vault) {
   state.vault = { path: vault.path, name: vault.name };
   emit("vault");
   setTree(vault.tree);
+  await loadScripts(); // before the tabs: a script may be open in one
   restore(vault.workspace);
   // Keep the welcome list in step with what the backend did (vault moved to the front of recent).
   state.recent = [{ path: vault.path, name: vault.name, opened_at: Date.now() / 1000, exists: true }, ...state.recent.filter((r) => r.path !== vault.path)].slice(0, 10);
@@ -42,6 +44,7 @@ async function enterVault(vault) {
   emit("active");
   showScreen("app");
   setEnabled(true);
+  startScripts(); // the app.start scripts, now that the vault is on screen
 }
 
 async function openVault(path) {
@@ -82,7 +85,7 @@ function onKeydown(e) {
   if (cmd.id === "rename" && isMenuOpen()) return;
   if (isMenuOpen()) closeMenu();
   e.preventDefault();
-  if (!cmd.when || cmd.when()) cmd.run();
+  if (!cmd.when || cmd.when()) cmd.run({ via: "hotkey" });
 }
 
 async function pickVault() {
@@ -106,7 +109,7 @@ function onNavKey(e) {
 
 async function boot() {
   await backend.init();
-  const ready = await backend.request("app.ready", {});
+  const ready = await backend.request("app.ready", { tz: -new Date().getTimezoneOffset() * 60 });
   state.version = ready.version;
   state.settings = ready.settings;
   state.recent = ready.recent;

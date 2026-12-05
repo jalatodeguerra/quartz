@@ -13,7 +13,8 @@ export function initShell() {
   leftBtn.addEventListener("click", () => toggleLeft());
   const filesBtn = el("button.ic.ic-30.gap", { id: "pane-files-btn", "aria-label": "Files", title: "Files", html: icon("files"), onclick: () => setPane("files") });
   const searchBtn = el("button.ic.ic-30", { id: "pane-search-btn", "aria-label": "Search all notes", title: "Search (Ctrl+Shift+F)", html: icon("search"), onclick: () => focusSearch() });
-  document.getElementById("title-left").replaceChildren(leftBtn, filesBtn, searchBtn);
+  const scriptsBtn = el("button.ic.ic-30", { id: "pane-scripts-btn", "aria-label": "Scripts", title: "Scripts", html: icon("script"), onclick: () => (state.leftOpen && state.pane === "scripts" ? toggleLeft(false) : setPane("scripts")) });
+  document.getElementById("title-left").replaceChildren(leftBtn, filesBtn, searchBtn, scriptsBtn);
 
   const backBtn = el("button.ic.nav-btn", { id: "nav-back", "aria-label": "Back, Alt+Left", title: "Back (Alt+←)", html: icon("back", 15, "", 2), onclick: () => goBack() });
   const fwdBtn = el("button.ic.nav-btn", { id: "nav-forward", "aria-label": "Forward, Alt+Right", title: "Forward (Alt+→)", html: icon("forward", 15, "", 2), onclick: () => goForward() });
@@ -29,6 +30,7 @@ export function initShell() {
   const paneButtons = () => {
     filesBtn.setAttribute("aria-pressed", String(state.leftOpen && state.pane === "files"));
     searchBtn.setAttribute("aria-pressed", String(state.leftOpen && state.pane === "search"));
+    scriptsBtn.setAttribute("aria-pressed", String(state.leftOpen && state.pane === "scripts"));
   };
   on("layout", paneButtons);
   paneButtons();
