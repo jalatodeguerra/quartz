@@ -1,9 +1,7 @@
 // Saving, creating, renaming, moving and trashing, on a throw-away vault.
 import fileops
 import fs
-import os
 import path
-import process
 import vault
 
 fn scratch() -> str => fs.make_temp_dir("quartz-test-").expect("a temp folder")
@@ -18,16 +16,8 @@ fn read(root: str, rel: str) -> str => fs.read(path.join(root, rel)).expect("rea
 
 fn open(root: str) -> vault.Vault => vault.open(root).expect("open")
 
-/// Makes a symbolic link where `ln` exists (not on Windows).
-fn process_ln(target: str, link: str) -> bool {
-    if os.platform() == "windows" {
-        return false
-    }
-    let r = process.run("ln", ["-s", target, link]) or {
-        return false
-    }
-    return r.status == 0
-}
+/// Makes a symbolic link where the system lets this program (Windows may not).
+fn make_link(target: str, link: str) -> bool => fs.symlink(target, link).is_ok()
 
 fn message(e: Result[str]) -> str {
     return match e {
@@ -336,7 +326,7 @@ test "links that lead out of the vault are refused" {
     put(outside, "secret.md", "S")
     let v = open(root)
     // No portable way to make a link from Colibri: skip where `ln` is missing.
-    let made = process_ln(path.join(outside, ""), path.join(root, "Link"))
+    let made = make_link(path.join(outside, ""), path.join(root, "Link"))
     if made {
         assert(fileops.write_note(v, "Link/new.md", "x", 0.0).is_err())
         assert(fileops.write_note(v, "Link/secret.md", "x", 1.0).is_err())

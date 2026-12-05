@@ -23,23 +23,3 @@ pub fn write_atomic(file: str, text: str) -> Result[()] {
     }
     return ok(())
 }
-
-/// Copies the folder `from` to `to` with everything in it (files and folders; links are skipped).
-/// Names that start with `.` are left out. `to` is created when it is missing.
-pub fn copy_tree(from: str, to: str) -> Result[()] {
-    fs.create_dir(to)?
-    for name in fs.list(from)? {
-        if name.starts_with(".") {
-            continue
-        }
-        let src = path.join(from, name)
-        let dst = path.join(to, name)
-        let info = fs.stat(src)?
-        if info.kind == "dir" {
-            copy_tree(src, dst)?
-        } else if info.kind == "file" {
-            fs.copy(src, dst)?
-        }
-    }
-    return ok(())
-}

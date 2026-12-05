@@ -86,9 +86,9 @@ pub fn parse_interval(text: str) -> Result[int] {
     } else {
         return err(error("`@every {t}`: the unit must be s, m or h (30s, 10m, 2h)"))
     }
-    let n = str.parse_int(digits) or {
-        return err(error("`@every {t}`: `{digits}` is not a whole number"))
-    }
+    let n = str.parse_int(digits) or return err(
+        error("`@every {t}`: `{digits}` is not a whole number"),
+    )
     if n <= 0 {
         return err(error("`@every {t}`: the interval must be more than zero"))
     }
@@ -161,9 +161,7 @@ pub fn normalize_hotkey(text: str) -> Result[str] {
 
 fn is_function_key(key: str) -> bool {
     let rest = key[1..key.len()]
-    let n = str.parse_int(rest) or {
-        return false
-    }
+    let n = str.parse_int(rest) or return false
     return n >= 1 && n <= 12
 }
 
@@ -460,12 +458,8 @@ pub fn close(e: Engine) {
 /// The ids of the scripts switched off, from `<vault>/.colibri/scripts.json` (`{"disabled": ["id"]}`).
 pub fn load_state(root: str) -> Map[str, bool] {
     let off = Map[str, bool]()
-    let text = fs.read(path.join(root, STATE_FILE)) or {
-        return off
-    }
-    let doc = json.parse(text) or {
-        return off
-    }
+    let text = fs.read(path.join(root, STATE_FILE)) or return off
+    let doc = json.parse(text) or return off
     let list = (doc.get("disabled") or json.Value.null()).as_list() or []
     for item in list {
         if let some(id) = item.as_str() {
@@ -496,9 +490,7 @@ pub fn find(e: Engine, id: str) -> Script? {
 
 /// Switches a script on or off (kept in `scripts.json`). A script that is switched on starts its timer afresh.
 pub fn set_enabled(e: Engine, id: str, on: bool, now: float) -> Result[()] {
-    let s = find(e, id) or {
-        return err(error("there is no script `{id}`"))
-    }
+    let s = find(e, id) or return err(error("there is no script `{id}`"))
     let before = e.disabled
     if on {
         e.disabled.remove(id)
@@ -535,16 +527,12 @@ struct Found {
 fn list_files(e: Engine) -> List[Found] {
     let dir = dir_of(e)
     let out: List[Found] = []
-    let names = fs.list(dir) or {
-        return out
-    }
+    let names = fs.list(dir) or return out
     for name in names.sorted() {
         if name.starts_with(".") || !name.ends_with(".colibri") {
             continue
         }
-        let info = fs.stat_follow(path.join(dir, name)) or {
-            continue
-        }
+        let info = fs.stat_follow(path.join(dir, name)) or continue
         if info.kind != "file" {
             continue
         }
@@ -574,9 +562,7 @@ pub fn scan(e: Engine, now: float) -> bool {
     e.due = Map[str, float]()
     for f in files {
         let id = f.name[0..f.name.len() - ".colibri".len()]
-        let source = fs.read(path.join(dir_of(e), f.name)) or {
-            continue
-        }
+        let source = fs.read(path.join(dir_of(e), f.name)) or continue
         let header = parse_header(source, id)
         e.sources[id] = source
         e.scripts.push(
@@ -687,9 +673,7 @@ pub fn tick(e: Engine, now: float) -> List[Launch] {
             continue
         }
         e.waiting.remove(key)
-        let s = find(e, w.script) or {
-            continue
-        }
+        let s = find(e, w.script) or continue
         if !is_enabled(e, s.id) {
             continue
         }
@@ -701,9 +685,7 @@ pub fn tick(e: Engine, now: float) -> List[Launch] {
         if s.header.every <= 0 || !is_enabled(e, s.id) {
             continue
         }
-        let t = e.due.get(s.id) or {
-            continue
-        }
+        let t = e.due.get(s.id) or continue
         if t > now {
             continue
         }
@@ -738,9 +720,7 @@ pub fn tick(e: Engine, now: float) -> List[Launch] {
 /// "hotkey"; `note` is the note in view). A script that is switched off may be run by hand. An error when
 /// the script does not exist or is still running.
 pub fn run_now(e: Engine, id: str, trigger: str, note: str, now: float) -> Result[Launch] {
-    let s = find(e, id) or {
-        return err(error("there is no script `{id}`"))
-    }
+    let s = find(e, id) or return err(error("there is no script `{id}`"))
     if e.running.contains_key(id) {
         return err(error("`{s.header.name}` is still running"))
     }
@@ -822,9 +802,7 @@ pub fn finish(
     error_text: str,
     now: float,
 ) -> LogEntry? {
-    let id = owner_of(e, run_id) or {
-        return none
-    }
+    let id = owner_of(e, run_id) or return none
     let a = e.running[id]
     e.running.remove(id)
     let mut name = id
@@ -905,9 +883,7 @@ pub fn new_script(e: Engine, name: str, now: float) -> Result[Script] {
     e.sig = ""
     let _ = scan(e, now)
     return ok(
-        find(e, id) or {
-            return err(error("the new script was not found"))
-        },
+        find(e, id) or return err(error("the new script was not found")),
     )
 }
 

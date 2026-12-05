@@ -4,3 +4,4 @@ target/
 shell/Cargo.lock
 sample-vault/.colibri/*
 !sample-vault/.colibri/scripts/
+shell/.cargo/

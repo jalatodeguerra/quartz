@@ -75,9 +75,7 @@ pub fn aliases_of(text: str) -> List[str] {
         if line.starts_with(" ") || line.starts_with("\t") {
             continue
         }
-        let kv = line.split_once(":") or {
-            continue
-        }
+        let kv = line.split_once(":") or continue
         let (key, rest) = kv
         let k = key.trim().to_lower()
         if k != "aliases" && k != "alias" {
@@ -158,40 +156,27 @@ fn blocked_ranges(s: str) -> List[(int, int)] {
     let n = s.len()
     let mut from = 0
     while from < n {
-        let a = s[from..n].find("[[") or {
-            break
-        }
-        let open = from + a
-        let close = s[open + 2..n].find("]]") or {
-            break
-        }
-        let end = open + 2 + close + 2
+        let open = s.find_from("[[", from) or break
+        let close = s.find_from("]]", open + 2) or break
+        let end = close + 2
         out.push((open, end))
         from = end
     }
     from = 0
     while from < n {
-        let c = s[from..n].find("](") or {
-            break
-        }
-        let at = from + c
+        let at = s.find_from("](", from) or break
         let open = s[0..at].rfind("[") or {
             from = at + 2
             continue
         }
-        let close = s[at + 2..n].find(")") or {
-            break
-        }
-        let end = at + 2 + close + 1
+        let close = s.find_from(")", at + 2) or break
+        let end = close + 1
         out.push((open, end))
         from = end
     }
     from = 0
     while from < n {
-        let u = s[from..n].find("://") or {
-            break
-        }
-        let at = from + u
+        let at = s.find_from("://", from) or break
         let head = s[0..at]
         let begin = (head.rfind(" ") or -1) + 1
         let tail = s[at..n]
@@ -289,10 +274,7 @@ fn line_mentions(s: str, names: List[str], line_no: int) -> List[Mention] {
         }
         let mut pos = 0
         while pos < lower.len() {
-            let f = lower[pos..lower.len()].find(nl) or {
-                break
-            }
-            let at = pos + f
+            let at = lower.find_from(nl, pos) or break
             let end = at + nl.len()
             pos = end
             if is_whole_word(lower, at, end) {
@@ -487,9 +469,7 @@ pub fn link_in_text(
             hit = some(m)
         }
     }
-    let m = hit or {
-        return none_found
-    }
+    let m = hit or return none_found
     if m.matched != matched {
         return none_found
     }
@@ -515,23 +495,17 @@ fn walk_files(abs: str, rel: str, out: List[(str, int)], depth: int) {
     if depth > 40 {
         return
     }
-    let names = fs.list(abs) or {
-        return
-    }
+    let names = fs.list(abs) or return
     for name in names {
         if name.starts_with(".") {
             continue
         }
         let full = path.join(abs, name)
-        let info = fs.stat(full) or {
-            continue
-        }
+        let info = fs.stat(full) or continue
         let mut kind = info.kind
         let mut size = info.size
         if kind == "symlink" {
-            let target = fs.stat_follow(full) or {
-                continue
-            }
+            let target = fs.stat_follow(full) or continue
             kind = if target.kind == "file" { "file" } else { "" }
             size = target.size
         }
@@ -658,9 +632,7 @@ pub fn health_value(idx: links.Index, st: search.Store, root: str) -> json.Value
     let empty: List[json.Value] = []
     let mut empty_total = 0
     for p in paths {
-        let d = st.docs.get(p) or {
-            continue
-        }
+        let d = st.docs.get(p) or continue
         if d.size == 0 || (d.text != "" && d.text.trim() == "") {
             empty_total += 1
             if empty.len() < MAX_LIST {

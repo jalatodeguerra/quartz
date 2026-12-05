@@ -45,9 +45,7 @@ pub fn forget_below(o: Own, rel: str) {
 
 /// Whether `mtime` is the time remembered for `rel`.
 pub fn is_known(o: Own, rel: str, mtime: float) -> bool {
-    let seen = o.mtimes.get(rel) or {
-        return false
-    }
+    let seen = o.mtimes.get(rel) or return false
     return (seen - mtime).abs() < SAME_TIME
 }
 
@@ -61,13 +59,9 @@ pub fn is_note(rel: str) -> bool {
 /// folder (after a rename or a move: the files are the app's own doing).
 pub fn remember_tree(o: Own, root: str, rel: str) {
     let full = path.join(root, rel)
-    let info = fs.stat(full) or {
-        return
-    }
+    let info = fs.stat(full) or return
     if info.kind == "dir" {
-        let below = fs.walk(full) or {
-            return
-        }
+        let below = fs.walk(full) or return
         for sub in below {
             let child = rel + "/" + sub
             if is_note(child) {
@@ -92,14 +86,12 @@ pub struct Change {
 /// Reads a batch of the watcher.
 pub fn parse_batch(text: str) -> Result[List[Change]] {
     let doc = json.parse(text)?
-    let items = doc.as_list() or {
-        return err(error("a watcher batch must be a list"))
-    }
+    let items = doc.as_list() or return err(error("a watcher batch must be a list"))
     let out: List[Change] = []
     for item in items {
-        let p = (item.get("path") or json.Value.null()).as_str() or {
-            return err(error("a change has no `path`"))
-        }
+        let p = (item.get("path") or json.Value.null()).as_str() or return err(
+            error("a change has no `path`"),
+        )
         let structural = (item.get("structural") or json.Value.null()).as_bool() or false
         out.push(Change { path: p, structural: structural })
     }

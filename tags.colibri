@@ -40,15 +40,10 @@ fn skip_spans(s: str) -> List[(int, int)] {
     let n = s.len()
     let mut pos = 0
     while pos < n {
-        let a = s[pos..n].find("[[") or {
-            break
-        }
-        let open = pos + a
-        let b = s[open + 2..n].find("]]") or {
-            break
-        }
-        out.push((open, open + 2 + b + 2))
-        pos = open + 2 + b + 2
+        let open = s.find_from("[[", pos) or break
+        let close = s.find_from("]]", open + 2) or break
+        out.push((open, close + 2))
+        pos = close + 2
     }
     return out
 }
@@ -71,10 +66,7 @@ fn scan_line(s: str, out: List[str]) {
     let n = s.len()
     let mut from = 0
     while from < n {
-        let i = s[from..n].find("#") or {
-            break
-        }
-        let at = from + i
+        let at = s.find_from("#", from) or break
         let cover = cover_end(spans, at)
         if cover >= 0 {
             from = cover
@@ -160,9 +152,7 @@ fn front_tags(lines: List[str], end: int, out: List[str]) {
         if line.starts_with(" ") || line.starts_with("\t") {
             continue
         }
-        let kv = line.split_once(":") or {
-            continue
-        }
+        let kv = line.split_once(":") or continue
         let (key, rest) = kv
         let k = key.trim().to_lower()
         if k != "tags" && k != "tag" {
@@ -237,11 +227,9 @@ pub fn expand(tag: str) -> List[str] {
     let out: List[str] = []
     let mut at = 0
     while at < tag.len() {
-        let i = tag[at..tag.len()].find("/") or {
-            break
-        }
-        out.push(tag[0..at + i])
-        at = at + i + 1
+        let i = tag.find_from("/", at) or break
+        out.push(tag[0..i])
+        at = i + 1
     }
     out.push(tag)
     return out
