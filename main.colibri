@@ -39,6 +39,8 @@ fn pump(win: shell.Window, app: protocol.App) {
             win.send(protocol.handle(app, text)) or print("send failed")
         }
         protocol.poll_watcher(app)
+        protocol.index_step(app)
+        protocol.poll_links(app)
         while !app.events.is_empty() {
             win.send(app.events.remove(0)) or print("send failed")
         }

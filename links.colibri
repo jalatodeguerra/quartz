@@ -1,0 +1,1465 @@
+// The link index: which note links to which, kept in memory. It is built when a vault opens (every
+// .md note is read once) and updated note by note afterwards; nothing in here touches the disk
+// except `build_step` and `list_notes`, so the tests drive it with plain text.
+//
+// What counts as a link (outside fenced code blocks and `inline code`):
+//   [[Target]]  [[Target|alias]]  [[Target#Heading]]  [[Target#Heading|alias]]  ![[embed]]
+//   [text](relative/path.md)  [text](<a path.md>)  ![text](note.md)     (URL-decoded, relative to the note)
+// Links to other kinds of file (pictures, PDFs, web addresses) are not note links and are left out.
+//
+// How a target is resolved, like Obsidian: a target without a folder is the note of that name (the
+// file name without `.md`, case does not matter); when several notes have the name the one in the
+// note's own folder wins, then the one with the shortest path. A target with a folder
+// (`Projects/Overview`) is that path in the vault, or else the note whose path ends with it. Links
+// that find nothing stay in the index as unresolved.
+import fs
+import json
+import path
+import str
+import url
+
+/// How many recently opened notes are remembered.
+pub const MAX_RECENT = 50
+
+/// Contexts (the line around a link) are cut to about this many characters.
+const MAX_CONTEXT = 160
+
+/// How many contexts one note shows in `backlinks`.
+const MAX_CONTEXTS = 20
+
+/// How many suggestions `complete` gives.
+pub const MAX_COMPLETE = 30
+
+/// Extensions of files that are not notes: `[[photo.png]]` is not a link to a note.
+const FILE_EXTS = [
+    "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "svg", "ico", "pdf", "mp3", "wav", "ogg",
+    "m4a", "mp4", "webm", "mov", "mkv", "zip", "txt", "csv", "json",
+]
+
+pub struct Heading {
+    level: int
+    text: str
+    line: int
+}
+
+/// One link in a note. `target` is the note part as written (`Projects/Overview`, `Ideas.md`, or the
+/// decoded relative path of a markdown link); `heading` and `alias` are what followed `#` and `|`
+/// (the text of a markdown link). `tstart`..`tend` is where `target` stands in its line (bytes, in the
+/// text as written, so a rewrite replaces exactly that). `key` is the lower case name used to find
+/// the links that a new or removed note can change. `resolved` is the path of the note it finds, or "".
+pub class Link {
+    kind: str
+    embed: bool
+    target: str
+    heading: str
+    alias: str
+    line: int
+    tstart: int
+    tend: int
+    key: str
+    ctx: str
+    /// The whole link as written, and the target part of it as written.
+    raw: str
+    written: str
+    resolved: str
+}
+
+pub struct Parsed {
+    links: List[Link]
+    headings: List[Heading]
+}
+
+pub class Note {
+    path: str
+    /// The file name without `.md`.
+    name: str
+    /// `name` in lower case.
+    key: str
+    /// The path without `.md`, in lower case.
+    lpath: str
+    links: List[Link]
+    headings: List[Heading]
+    /// The links and where they stand, as text: two notes with the same `sig` link alike.
+    sig: str
+}
+
+pub class Index {
+    notes: Map[str, Note]
+    /// lower case name -> paths of the notes with it
+    by_name: Map[str, List[str]]
+    /// lower case path (with `.md`) -> path
+    by_lpath: Map[str, str]
+    /// path of a note -> the notes that link to it (not itself)
+    incoming: Map[str, Set[str]]
+    /// lower case name -> the notes that have a link with that name
+    mentions: Map[str, Set[str]]
+    /// Paths opened last, the newest first.
+    recent: List[str]
+    /// Notes still to be read by `build_step`.
+    pending: List[str]
+    cursor: int
+    /// Counts every change, so the page can tell nothing changed.
+    revision: int
+}
+
+pub fn new_index() -> Index {
+    return Index {
+        notes: Map[str, Note](),
+        by_name: Map[str, List[str]](),
+        by_lpath: Map[str, str](),
+        incoming: Map[str, Set[str]](),
+        mentions: Map[str, Set[str]](),
+        recent: [],
+        pending: [],
+        cursor: 0,
+        revision: 0,
+    }
+}
+
+// ---- paths -------------------------------------------------------------------------------------------
+
+fn is_md(p: str) -> bool => p.to_lower().ends_with(".md")
+
+fn dir_of(p: str) -> str {
+    return match p.rfind("/") {
+        some(i) => p[0..i]
+        none    => ""
+    }
+}
+
+fn file_of(p: str) -> str {
+    return match p.rfind("/") {
+        some(i) => p[i + 1..p.len()]
+        none    => p
+    }
+}
+
+/// `x.md` -> `x` (the ending in any case), anything else unchanged.
+fn no_md(p: str) -> str {
+    if is_md(p) {
+        return p[0..p.len() - 3]
+    }
+    return p
+}
+
+fn join_rel(dir: str, name: str) -> str {
+    if dir == "" {
+        return name
+    }
+    return dir + "/" + name
+}
+
+/// `a/./b/../c` -> `a/c`; none when it climbs above the top.
+fn normalize_rel(p: str) -> str? {
+    let out: List[str] = []
+    for part in p.split("/") {
+        if part == "" || part == "." {
+            continue
+        }
+        if part == ".." {
+            if out.is_empty() {
+                return none
+            }
+            out.pop()
+        } else {
+            out.push(part)
+        }
+    }
+    return some(out.join("/"))
+}
+
+// ---- reading a note ----------------------------------------------------------------------------------
+
+/// The byte ranges of the inline code of a line: a run of backticks up to the next run of the same length.
+fn code_spans(s: str) -> List[(int, int)] {
+    let out: List[(int, int)] = []
+    if !s.contains("`") {
+        return out
+    }
+    let n = s.len()
+    let mut pos = 0
+    while pos < n {
+        let a = s[pos..n].find("`") or {
+            break
+        }
+        let open = pos + a
+        let run = tick_run(s, open)
+        let mut search = open + run
+        let mut close = -1
+        while search < n {
+            let b = s[search..n].find("`") or {
+                break
+            }
+            let at = search + b
+            let len2 = tick_run(s, at)
+            if len2 == run {
+                close = at
+                break
+            }
+            search = at + len2
+        }
+        if close >= 0 {
+            out.push((open, close + run))
+            pos = close + run
+        } else {
+            pos = open + run
+        }
+    }
+    return out
+}
+
+/// How many backticks are in a row from `at`.
+fn tick_run(s: str, at: int) -> int {
+    let mut k = 1
+    while s[at + k..s.len()].starts_with("`") {
+        k += 1
+    }
+    return k
+}
+
+/// The end of the code span that covers `p`, or -1.
+fn span_end(spans: List[(int, int)], p: int) -> int {
+    for (a, b) in spans {
+        if p >= a && p < b {
+            return b
+        }
+    }
+    return -1
+}
+
+/// The line, shortened around the link (`start`..`end`) to about MAX_CONTEXT characters.
+fn context_of(s: str, start: int, end: int) -> str {
+    let t = s.trim()
+    if t.len() <= MAX_CONTEXT {
+        return t
+    }
+    let lead = s.len() - s.trim_start().len()
+    let cs = s[0..start].chars().count() - s[0..lead].chars().count()
+    let cl = s[start..end].chars().count()
+    let chars = t.chars().to_list()
+    let mut from = (cs - 40).max(0)
+    if cs + cl > from + MAX_CONTEXT {
+        from = (cs + cl - MAX_CONTEXT).max(0).min(cs)
+    }
+    let to = (from + MAX_CONTEXT).min(chars.len())
+    let b = StrBuilder()
+    if from > 0 {
+        b.push("…")
+    }
+    for i in from..to {
+        b.push_char(chars[i])
+    }
+    if to < chars.len() {
+        b.push("…")
+    }
+    return b.to_str()
+}
+
+fn has_file_ext(page: str) -> bool {
+    let name = file_of(page)
+    let dot = name.rfind(".") or {
+        return false
+    }
+    return FILE_EXTS.contains(name[dot + 1..name.len()].to_lower())
+}
+
+fn make_link(
+    kind: str,
+    embed: bool,
+    target: str,
+    heading: str,
+    alias: str,
+    line: int,
+    tstart: int,
+    tend: int,
+    s: str,
+    start: int,
+    end: int,
+) -> Link {
+    let key = if target == "" { "" } else { no_md(file_of(target)).to_lower() }
+    return Link {
+        kind: kind,
+        embed: embed,
+        target: target,
+        heading: heading,
+        alias: alias,
+        line: line,
+        tstart: tstart,
+        tend: tend,
+        key: key,
+        ctx: context_of(s, start, end),
+        raw: s[start..end],
+        written: s[tstart..tend],
+        resolved: "",
+    }
+}
+
+/// The `[[...]]` that starts at `at`; adds the link when it is one. Returns where to go on from.
+fn scan_wiki(s: str, at: int, line_no: int, out: List[Link]) -> int {
+    let n = s.len()
+    let embed = s[0..at].ends_with("!")
+    let start = if embed { at - 1 } else { at }
+    let inner_from = at + 2
+    let close = s[inner_from..n].find("]]") or {
+        return at + 1
+    }
+    let inner = s[inner_from..inner_from + close]
+    if inner == "" || inner.len() > 300 || inner.contains("[") || inner.contains("]") {
+        return at + 1
+    }
+    let end = inner_from + close + 2
+    let mut tpart = inner
+    let mut alias = ""
+    if let some(b) = inner.find("|") {
+        alias = inner[b + 1..inner.len()].trim()
+        tpart = inner[0..b]
+        if tpart.ends_with("\\") {
+            tpart = tpart[0..tpart.len() - 1]
+        }
+    }
+    let mut page = tpart
+    let mut heading = ""
+    if let some(h) = tpart.find("#") {
+        heading = tpart[h + 1..tpart.len()].trim()
+        page = tpart[0..h]
+    }
+    let trimmed = page.trim()
+    if trimmed == "" && heading == "" {
+        return end
+    }
+    if has_file_ext(trimmed) {
+        return end
+    }
+    let lead = page.len() - page.trim_start().len()
+    let tstart = inner_from + lead
+    out.push(
+        make_link(
+            "wiki",
+            embed,
+            trimmed,
+            heading,
+            alias,
+            line_no,
+            tstart,
+            tstart + trimmed.len(),
+            s,
+            start,
+            end,
+        ),
+    )
+    return end
+}
+
+fn count_of(s: str, sub: str) -> int => s.split(sub).len() - 1
+
+/// Whether `p` starts with a scheme (`https:`, `mailto:`) or is a network path.
+fn has_scheme(p: str) -> bool {
+    if p.starts_with("//") {
+        return true
+    }
+    let colon = p.find(":") or {
+        return false
+    }
+    return !p[0..colon].contains("/")
+}
+
+/// The `](` at `c`: a markdown link to a note, or nothing. Returns where to go on from.
+fn scan_md(s: str, c: int, floor: int, line_no: int, out: List[Link]) -> int {
+    let n = s.len()
+    let o = floor + (
+        s[floor..c].rfind("[") or {
+            return c + 2
+        }
+    )
+    if s[o + 1..c].contains("]") {
+        return c + 2
+    }
+    let embed = s[0..o].ends_with("!")
+    let start = if embed { o - 1 } else { o }
+    let after = s[c + 2..n]
+    let mut raw = ""
+    let mut raw_at = c + 2
+    let mut end = 0
+    if after.starts_with("<") {
+        let g = after.find(">") or {
+            return c + 2
+        }
+        let p = after[g + 1..after.len()].find(")") or {
+            return c + 2
+        }
+        raw = after[1..g]
+        raw_at = c + 3
+        end = c + 2 + g + 1 + p + 1
+    } else {
+        let mut p = -1
+        let mut search = 0
+        while search < after.len() {
+            let q = after[search..after.len()].find(")") or {
+                break
+            }
+            let cand = search + q
+            let seg = after[0..cand]
+            if count_of(seg, "(") <= count_of(seg, ")") {
+                p = cand
+                break
+            }
+            search = cand + 1
+        }
+        if p < 0 {
+            return c + 2
+        }
+        let inner = after[0..p]
+        let lead = inner.len() - inner.trim_start().len()
+        let body = inner.trim()
+        // `(path "title")`: the path ends at the first space.
+        raw = match body.find(" ") {
+            some(i) => body[0..i]
+            none    => body
+        }
+        raw_at = c + 2 + lead
+        end = c + 2 + p + 1
+    }
+    let mut rawpath = raw
+    let mut frag = ""
+    if let some(h) = raw.find("#") {
+        rawpath = raw[0..h]
+        frag = raw[h + 1..raw.len()]
+    }
+    let decoded = url.decode(rawpath) or rawpath
+    if decoded == "" || has_scheme(decoded) || !is_md(decoded) {
+        return end
+    }
+    let heading = url.decode(frag) or frag
+    let alias = s[o + 1..c]
+    out.push(
+        make_link(
+            "md",
+            embed,
+            decoded,
+            heading,
+            alias,
+            line_no,
+            raw_at,
+            raw_at + rawpath.len(),
+            s,
+            start,
+            end,
+        ),
+    )
+    return end
+}
+
+/// The links of one line (not inside code).
+fn scan_line(s: str, line_no: int, out: List[Link]) {
+    if !s.contains("[[") && !s.contains("](") {
+        return
+    }
+    let spans = code_spans(s)
+    let n = s.len()
+    let mut from = 0
+    while from < n {
+        let rest = s[from..n]
+        let mut kind = ""
+        let mut at = 0
+        if let some(w) = rest.find("[[") {
+            kind = "w"
+            at = from + w
+        }
+        if let some(m) = rest.find("](") {
+            if kind == "" || from + m < at {
+                kind = "m"
+                at = from + m
+            }
+        }
+        if kind == "" {
+            break
+        }
+        let cover = span_end(spans, at)
+        if cover >= 0 {
+            from = cover
+            continue
+        }
+        if kind == "w" {
+            from = scan_wiki(s, at, line_no, out)
+        } else {
+            from = scan_md(s, at, from, line_no, out)
+        }
+    }
+}
+
+/// The marker (`` ` `` or `~`), length and rest of a code fence on this line, or ("", 0, ""). Quote
+/// marks in front are allowed; a backtick fence may not have a backtick in its info string.
+fn fence_of(line: str) -> (str, int, str) {
+    let mut t = line.trim_start()
+    while t.starts_with(">") {
+        t = t[1..t.len()].trim_start()
+    }
+    for mark in ["`", "~"] {
+        if t.starts_with(mark + mark + mark) {
+            let mut k = 3
+            while t[k..t.len()].starts_with(mark) {
+                k += 1
+            }
+            let rest = t[k..t.len()]
+            if mark == "`" && rest.contains("`") {
+                return ("", 0, "")
+            }
+            return (mark, k, rest)
+        }
+    }
+    return ("", 0, "")
+}
+
+/// Whether `line` closes a fence opened with `mark` x `len`: the same mark at least as long, nothing else.
+fn closes_fence(line: str, mark: str, len: int) -> bool {
+    let (m, k, rest) = fence_of(line)
+    return m == mark && k >= len && rest.trim() == ""
+}
+
+/// Removes link markup and emphasis from the text of a heading.
+fn plain_heading(text: str) -> str {
+    let mut s = text
+    let mut guard = 0
+    while guard < 40 {
+        guard += 1
+        let a = s.find("[[") or {
+            break
+        }
+        let rest = s[a + 2..s.len()]
+        let b = rest.find("]]") or {
+            break
+        }
+        let inner = rest[0..b]
+        let shown = match inner.find("|") {
+            some(i) => inner[i + 1..inner.len()]
+            none    => inner
+        }
+        s = s[0..a] + shown + rest[b + 2..rest.len()]
+    }
+    guard = 0
+    while guard < 40 {
+        guard += 1
+        let c = s.find("](") or {
+            break
+        }
+        let o = s[0..c].rfind("[") or {
+            break
+        }
+        let rest = s[c + 2..s.len()]
+        let p = rest.find(")") or {
+            break
+        }
+        s = s[0..o] + s[o + 1..c] + rest[p + 1..rest.len()]
+    }
+    return s.replace("`", "").replace("*", "").replace("_", "").replace("~", "").trim()
+}
+
+/// `## Title ##` -> (2, "Title"); none when the line is not an ATX heading.
+fn heading_of(line: str) -> (int, str)? {
+    let t = line.trim_start()
+    if !t.starts_with("#") || line.len() - t.len() > 3 {
+        return none
+    }
+    let mut level = 0
+    while level < 7 && t[level..t.len()].starts_with("#") {
+        level += 1
+    }
+    if level > 6 {
+        return none
+    }
+    let rest = t[level..t.len()]
+    if rest != "" && !rest.starts_with(" ") && !rest.starts_with("\t") {
+        return none
+    }
+    let mut text = rest.trim()
+    // The closing `#`s of `## Title ##`.
+    let mut cut = text.len()
+    while cut > 0 && text[0..cut].ends_with("#") {
+        cut -= 1
+    }
+    if cut == 0 {
+        text = ""
+    } else if cut < text.len() && (text[0..cut].ends_with(" ") || text[0..cut].ends_with("\t")) {
+        text = text[0..cut].trim()
+    }
+    return some((level, plain_heading(text)))
+}
+
+/// Reads the links and headings out of a note's text (the links are not resolved yet).
+pub fn parse(text: str) -> Parsed {
+    let links: List[Link] = []
+    let headings: List[Heading] = []
+    let mut mark = ""
+    let mut mark_len = 0
+    let mut n = 0
+    for line in text.split("\n") {
+        n += 1
+        if mark != "" {
+            if closes_fence(line, mark, mark_len) {
+                mark = ""
+            }
+            continue
+        }
+        if line.contains("```") || line.contains("~~~") {
+            let (m, k, _) = fence_of(line)
+            if m != "" {
+                mark = m
+                mark_len = k
+                continue
+            }
+        }
+        if let some((level, title)) = heading_of(line) {
+            headings.push(Heading { level: level, text: title, line: n })
+        }
+        scan_line(line, n, links)
+    }
+    return Parsed { links: links, headings: headings }
+}
+
+// ---- resolving ---------------------------------------------------------------------------------------
+
+/// How many notes have a path that ends with `suffix` (lower case, no `.md`, at a folder boundary).
+fn count_suffix(idx: Index, suffix: str) -> int {
+    let name = no_md(file_of(suffix))
+    let mut n = 0
+    for p in idx.by_name.get(name) or [] {
+        let note = idx.notes.get(p) or {
+            continue
+        }
+        if note.lpath == suffix || note.lpath.ends_with("/" + suffix) {
+            n += 1
+        }
+    }
+    return n
+}
+
+/// The better of two notes with the same name for a link in the folder `dir`: the one in `dir`, then
+/// the shorter path (fewer folders, then fewer characters, then by name).
+fn better(a: str, b: str, dir: str) -> str {
+    let a_here = dir_of(a) == dir
+    let b_here = dir_of(b) == dir
+    if a_here != b_here {
+        return if a_here { a } else { b }
+    }
+    let da = a.split("/").len()
+    let db = b.split("/").len()
+    if da != db {
+        return if da < db { a } else { b }
+    }
+    if a.len() != b.len() {
+        return if a.len() < b.len() { a } else { b }
+    }
+    return if a < b { a } else { b }
+}
+
+/// The note a wikilink target (no heading, no alias) finds from the note `from`, or "".
+pub fn resolve_target(idx: Index, target: str, from: str) -> str {
+    let mut t = target.trim()
+    if t.starts_with("/") {
+        t = t[1..t.len()]
+    }
+    t = no_md(t)
+    if t == "" {
+        return from
+    }
+    let lower = t.to_lower()
+    if lower.contains("/") {
+        if let some(p) = idx.by_lpath.get(lower + ".md") {
+            return p
+        }
+        let mut found = ""
+        for p in idx.by_name.get(file_of(lower)) or [] {
+            let note = idx.notes.get(p) or {
+                continue
+            }
+            if note.lpath.ends_with("/" + lower) {
+                found = if found == "" { p } else { better(found, p, "") }
+            }
+        }
+        return found
+    }
+    let cands = idx.by_name.get(lower) or []
+    if cands.is_empty() {
+        return ""
+    }
+    let dir = dir_of(from)
+    let mut best = cands[0]
+    for c in cands {
+        best = better(best, c, dir)
+    }
+    return best
+}
+
+/// The note a link finds, or "".
+fn resolve_link(idx: Index, link: Link, from: str) -> str {
+    if link.kind == "md" {
+        let rel = if link.target.starts_with("/") {
+            normalize_rel(link.target)
+        } else {
+            normalize_rel(join_rel(dir_of(from), link.target))
+        }
+        let p = rel or {
+            return ""
+        }
+        return idx.by_lpath.get(p.to_lower()) or ""
+    }
+    return resolve_target(idx, link.target, from)
+}
+
+fn incoming_add(idx: Index, target: str, source: str) {
+    let set = idx.incoming.get(target) or {
+        let fresh = Set[str]()
+        idx.incoming[target] = fresh
+        fresh
+    }
+    set.add(source)
+}
+
+fn incoming_remove(idx: Index, target: str, source: str) {
+    let set = idx.incoming.get(target) or {
+        return
+    }
+    let _ = set.remove(source)
+    if set.is_empty() {
+        let _ = idx.incoming.remove(target)
+    }
+}
+
+/// Resolves the links of a note and records them.
+fn register(idx: Index, note: Note) {
+    for l in note.links {
+        l.resolved = resolve_link(idx, l, note.path)
+        if l.resolved != "" && l.resolved != note.path {
+            incoming_add(idx, l.resolved, note.path)
+        }
+        if l.key != "" {
+            let set = idx.mentions.get(l.key) or {
+                let fresh = Set[str]()
+                idx.mentions[l.key] = fresh
+                fresh
+            }
+            set.add(note.path)
+        }
+    }
+}
+
+/// Forgets what the links of a note recorded.
+fn unregister(idx: Index, note: Note) {
+    for l in note.links {
+        if l.resolved != "" && l.resolved != note.path {
+            incoming_remove(idx, l.resolved, note.path)
+        }
+        if l.key != "" {
+            if let some(set) = idx.mentions.get(l.key) {
+                let _ = set.remove(note.path)
+                if set.is_empty() {
+                    let _ = idx.mentions.remove(l.key)
+                }
+            }
+        }
+        l.resolved = ""
+    }
+}
+
+/// A note with the name `key` came or went: the links with that name look again.
+fn re_resolve(idx: Index, key: str) {
+    let set = idx.mentions.get(key) or {
+        return
+    }
+    let sources: List[str] = []
+    for s in set {
+        sources.push(s)
+    }
+    for src in sources {
+        let note = idx.notes.get(src) or {
+            continue
+        }
+        let olds: List[str] = []
+        let mut changed = false
+        for l in note.links {
+            if l.key != key {
+                continue
+            }
+            let r = resolve_link(idx, l, src)
+            if r != l.resolved {
+                olds.push(l.resolved)
+                l.resolved = r
+                changed = true
+            }
+        }
+        if changed {
+            for o in olds {
+                if o != "" && o != src && !note.links.any(fn(x) => x.resolved == o) {
+                    incoming_remove(idx, o, src)
+                }
+            }
+            for l in note.links {
+                if l.resolved != "" && l.resolved != src {
+                    incoming_add(idx, l.resolved, src)
+                }
+            }
+        }
+    }
+}
+
+fn attach(idx: Index, note: Note) {
+    idx.notes[note.path] = note
+    idx.by_lpath[note.path.to_lower()] = note.path
+    let names = idx.by_name.get(note.key) or {
+        let fresh: List[str] = []
+        idx.by_name[note.key] = fresh
+        fresh
+    }
+    names.push(note.path)
+    register(idx, note)
+    re_resolve(idx, note.key)
+}
+
+fn detach(idx: Index, note: Note) {
+    unregister(idx, note)
+    let _ = idx.notes.remove(note.path)
+    let _ = idx.by_lpath.remove(note.path.to_lower())
+    if let some(names) = idx.by_name.get(note.key) {
+        names.retain(fn(p) => p != note.path)
+        if names.is_empty() {
+            let _ = idx.by_name.remove(note.key)
+        }
+    }
+    let _ = idx.incoming.remove(note.path)
+    re_resolve(idx, note.key)
+}
+
+fn new_note(p: str, parsed: Parsed) -> Note {
+    let name = no_md(file_of(p))
+    return Note {
+        path: p,
+        name: name,
+        key: name.to_lower(),
+        lpath: no_md(p).to_lower(),
+        links: parsed.links,
+        headings: parsed.headings,
+        sig: sig_of(parsed.links),
+    }
+}
+
+fn sig_of(list: List[Link]) -> str {
+    return list.map(fn(l) => "{l.line}:{l.raw}").join("\n")
+}
+
+// ---- changing the index ------------------------------------------------------------------------------
+
+/// Adds a note or replaces what the index knows of it. Only `.md` paths are notes. True when that
+/// changed anything about the links (a new note, other links, links on other lines).
+pub fn put(idx: Index, p: str, text: str) -> bool {
+    if !is_md(p) {
+        return false
+    }
+    let parsed = parse(text)
+    if let some(old) = idx.notes.get(p) {
+        let sig = sig_of(parsed.links)
+        unregister(idx, old)
+        old.links = parsed.links
+        old.headings = parsed.headings
+        register(idx, old)
+        let changed = sig != old.sig
+        old.sig = sig
+        if changed {
+            idx.revision += 1
+        }
+        return changed
+    }
+    idx.revision += 1
+    attach(idx, new_note(p, parsed))
+    return true
+}
+
+/// Forgets a note.
+pub fn remove(idx: Index, p: str) {
+    if let some(note) = idx.notes.get(p) {
+        idx.revision += 1
+        detach(idx, note)
+    }
+}
+
+/// Forgets a note, or every note below a folder.
+pub fn remove_under(idx: Index, p: str) {
+    for q in paths_under(idx, p) {
+        remove(idx, q)
+    }
+}
+
+/// `p` itself when it is a note, and every note below it when it is a folder.
+pub fn paths_under(idx: Index, p: str) -> List[str] {
+    let out: List[str] = []
+    for q in idx.notes.keys() {
+        if q == p || q.starts_with(p + "/") {
+            out.push(q)
+        }
+    }
+    return out
+}
+
+pub fn has(idx: Index, p: str) -> bool => idx.notes.contains_key(p)
+
+/// A note or folder moved: `moves` are (old path, new path) of the notes in it. The links of the
+/// moved notes and the links to them look again.
+pub fn move_notes(idx: Index, moves: List[(str, str)]) {
+    if moves.is_empty() {
+        return
+    }
+    idx.revision += 1
+    let moved: List[Note] = []
+    for (from, to) in moves {
+        let note = idx.notes.get(from) or {
+            continue
+        }
+        detach(idx, note)
+        let name = no_md(file_of(to))
+        note.path = to
+        note.name = name
+        note.key = name.to_lower()
+        note.lpath = no_md(to).to_lower()
+        moved.push(note)
+    }
+    for note in moved {
+        attach(idx, note)
+    }
+}
+
+/// The notes of the vault (`.md` files outside dot folders), as vault-relative paths.
+pub fn list_notes(root: str) -> List[str] {
+    let out: List[str] = []
+    walk_notes(root, "", out, 0)
+    return out
+}
+
+fn walk_notes(abs: str, rel: str, out: List[str], depth: int) {
+    if depth > 40 {
+        return
+    }
+    let names = fs.list(abs) or {
+        return
+    }
+    for name in names {
+        if name.starts_with(".") {
+            continue
+        }
+        let full = path.join(abs, name)
+        let info = fs.stat(full) or {
+            continue
+        }
+        let mut kind = info.kind
+        if kind == "symlink" {
+            let target = fs.stat_follow(full) or {
+                continue
+            }
+            kind = if target.kind == "file" { "file" } else { "" }
+        }
+        let child = join_rel(rel, name)
+        if kind == "dir" {
+            walk_notes(full, child, out, depth + 1)
+        } else if kind == "file" && is_md(name) {
+            out.push(child)
+        }
+    }
+}
+
+/// Starts a build: forgets everything and lists the notes to read (`build_step` reads them).
+pub fn begin_build(idx: Index, root: str) {
+    idx.notes = Map[str, Note]()
+    idx.by_name = Map[str, List[str]]()
+    idx.by_lpath = Map[str, str]()
+    idx.incoming = Map[str, Set[str]]()
+    idx.mentions = Map[str, Set[str]]()
+    idx.pending = list_notes(root)
+    idx.cursor = 0
+    idx.revision += 1
+}
+
+/// Reads up to `limit` of the notes still to be read. Returns how many are left.
+pub fn build_step(idx: Index, root: str, limit: int) -> int {
+    let mut done = 0
+    while idx.cursor < idx.pending.len() && done < limit {
+        let p = idx.pending[idx.cursor]
+        idx.cursor += 1
+        done += 1
+        // A note that cannot be read as text is simply not indexed.
+        let text = fs.read(path.join(root, p)) or {
+            continue
+        }
+        let _ = put(idx, p, text)
+    }
+    let left = idx.pending.len() - idx.cursor
+    if left == 0 && !idx.pending.is_empty() {
+        idx.pending = []
+        idx.cursor = 0
+    }
+    return left
+}
+
+/// How many notes are still to be read.
+pub fn remaining(idx: Index) -> int => idx.pending.len() - idx.cursor
+
+/// Makes the index match the folder: notes that are gone are forgotten, notes that are new are read.
+/// (A note whose text changed is `put` by the one who saw the change.)
+pub fn reconcile(idx: Index, root: str) -> bool {
+    let now = list_notes(root)
+    let seen = Set[str]()
+    let mut changed = false
+    for p in now {
+        seen.add(p)
+        if !idx.notes.contains_key(p) {
+            let text = fs.read(path.join(root, p)) or {
+                continue
+            }
+            let _ = put(idx, p, text)
+            changed = true
+        }
+    }
+    for p in idx.notes.keys() {
+        if !seen.contains(p) {
+            remove(idx, p)
+            changed = true
+        }
+    }
+    return changed
+}
+
+/// Remembers that a note was opened (the newest first, once, at most MAX_RECENT).
+pub fn opened(idx: Index, p: str) {
+    idx.recent.retain(fn(q) => q != p)
+    idx.recent.insert(0, p)
+    while idx.recent.len() > MAX_RECENT {
+        idx.recent.pop()
+    }
+}
+
+// ---- asking ------------------------------------------------------------------------------------------
+
+/// Splits what a wikilink holds (`Note#Heading|alias`) into (note, heading).
+pub fn split_target(text: str) -> (str, str) {
+    let mut t = text
+    if let some(b) = t.find("|") {
+        t = t[0..b]
+    }
+    if let some(h) = t.find("#") {
+        return (t[0..h].trim(), t[h + 1..t.len()].trim())
+    }
+    return (t.trim(), "")
+}
+
+/// The note a link target (`Note`, `Note#Heading`, `Folder/Note|alias`) finds from `from`, or "".
+pub fn resolve(idx: Index, target: str, from: str) -> str {
+    let (page, _) = split_target(target)
+    return resolve_target(idx, page, from)
+}
+
+pub fn headings_of(idx: Index, p: str) -> List[Heading] {
+    let note = idx.notes.get(p) or {
+        return []
+    }
+    return note.headings
+}
+
+pub fn incoming_count(idx: Index, p: str) -> int {
+    let set = idx.incoming.get(p) or {
+        return 0
+    }
+    return set.len()
+}
+
+/// The text to write in a link to `p` that stays unambiguous: the name when no other note has it,
+/// else the fewest trailing folders that tell it apart, else the whole path (all without `.md`).
+pub fn shortest_link(idx: Index, p: str) -> str {
+    let name = no_md(file_of(p))
+    if (idx.by_name.get(name.to_lower()) or []).len() <= 1 {
+        return name
+    }
+    let parts = no_md(p).split("/")
+    let mut k = 2
+    while k < parts.len() {
+        let cand = parts[parts.len() - k..parts.len()].join("/")
+        if count_suffix(idx, cand.to_lower()) == 1 {
+            return cand
+        }
+        k += 1
+    }
+    return no_md(p)
+}
+
+pub struct Suggestion {
+    path: str
+    name: str
+    folder: str
+    score: float
+    link: str
+}
+
+/// A fuzzy match of the lower case query `q` in the lower case text `s`: higher is better, -1 when
+/// the letters of `q` do not appear in order.
+fn fuzzy(q: List[char], s: str) -> float {
+    let mut qi = 0
+    let mut score = 0.0
+    let mut prev = -2
+    let mut first = -1
+    let mut last = 0
+    let mut i = 0
+    let mut before = ' '
+    for c in s.chars() {
+        if qi < q.len() && c == q[qi] {
+            score += 1.0
+            if i == prev + 1 {
+                score += 3.0
+            }
+            if i == 0 || !before.is_alphanumeric() {
+                score += 2.0
+            }
+            if first < 0 {
+                first = i
+            }
+            last = i
+            prev = i
+            qi += 1
+        }
+        before = c
+        i += 1
+    }
+    if qi < q.len() {
+        return -1.0
+    }
+    return score - float(last - first) * 0.1
+}
+
+/// Notes for `[[` completion: `query` matched against names and paths, the recently opened and the
+/// much linked ones first. At most MAX_COMPLETE.
+pub fn complete(idx: Index, query: str, from: str) -> List[Suggestion] {
+    let q = query.trim().to_lower()
+    let qc = q.chars().to_list()
+    let rank = Map[str, int]()
+    let mut i = 0
+    for p in idx.recent {
+        rank[p] = i
+        i += 1
+    }
+    let hits: List[Suggestion] = []
+    let here = dir_of(from)
+    let first = if qc.is_empty() { "" } else { "{qc[0]}" }
+    for (p, note) in idx.notes {
+        let mut score = 0.0
+        if q != "" {
+            let mut m = -1.0
+            if note.key.contains(first) {
+                m = fuzzy(qc, note.key)
+            }
+            if m >= 0.0 {
+                score = m + 10.0
+                if note.key == q {
+                    score += 20.0
+                } else if note.key.starts_with(q) {
+                    score += 6.0
+                } else if note.key.contains(q) {
+                    score += 3.0
+                }
+            } else if note.lpath.contains(first) {
+                let pm = fuzzy(qc, note.lpath)
+                if pm < 0.0 {
+                    continue
+                }
+                score = pm
+            } else {
+                continue
+            }
+        }
+        if let some(r) = rank.get(p) {
+            score += float(MAX_RECENT - r) * 0.3
+        }
+        score += float(incoming_count(idx, p).min(20)) * 0.25
+        if dir_of(p) == here {
+            score += 0.1
+        }
+        hits.push(
+            Suggestion { path: p, name: note.name, folder: dir_of(p), score: score, link: "" },
+        )
+    }
+    hits.sort_by_key(fn(s) => (0.0 - s.score, s.name.to_lower(), s.path))
+    let top = if hits.len() > MAX_COMPLETE { hits[0..MAX_COMPLETE] } else { hits }
+    let out: List[Suggestion] = []
+    for s in top {
+        out.push(Suggestion { link: shortest_link(idx, s.path), ..s })
+    }
+    return out
+}
+
+pub fn suggestions_value(list: List[Suggestion]) -> json.Value {
+    return json.Value.list(
+        list.map(
+            fn(s) => obj(
+                [
+                    ("path", json.Value.str(s.path)),
+                    ("name", json.Value.str(s.name)),
+                    ("folder", json.Value.str(s.folder)),
+                    ("score", json.Value.float(s.score)),
+                    ("link", json.Value.str(s.link)),
+                ],
+            ),
+        ),
+    )
+}
+
+pub fn headings_value(list: List[Heading]) -> json.Value {
+    return json.Value.list(
+        list.map(
+            fn(h) => obj(
+                [
+                    ("level", json.Value.int(h.level)),
+                    ("text", json.Value.str(h.text)),
+                    ("line", json.Value.int(h.line)),
+                ],
+            ),
+        ),
+    )
+}
+
+fn obj(entries: List[(str, json.Value)]) -> json.Value {
+    let m = Map[str, json.Value]()
+    for (k, v) in entries {
+        m[k] = v
+    }
+    return json.Value.map(m)
+}
+
+/// `links.backlinks`: who links to `p` (with the lines), and what `p` links to.
+pub fn backlinks_value(idx: Index, p: str) -> json.Value {
+    let back: List[json.Value] = []
+    let sources: List[Note] = []
+    if let some(set) = idx.incoming.get(p) {
+        for s in set {
+            if let some(n) = idx.notes.get(s) {
+                sources.push(n)
+            }
+        }
+    }
+    sources.sort_by_key(fn(n) => (n.key, n.path))
+    for n in sources {
+        let contexts: List[json.Value] = []
+        let mut count = 0
+        for l in n.links {
+            if l.resolved != p {
+                continue
+            }
+            count += 1
+            if contexts.len() < MAX_CONTEXTS {
+                contexts.push(
+                    obj(
+                        [
+                            ("line", json.Value.int(l.line)),
+                            ("text", json.Value.str(l.ctx)),
+                            ("link", json.Value.str(l.raw)),
+                        ],
+                    ),
+                )
+            }
+        }
+        back.push(
+            obj(
+                [
+                    ("path", json.Value.str(n.path)),
+                    ("name", json.Value.str(n.name)),
+                    ("count", json.Value.int(count)),
+                    ("contexts", json.Value.list(contexts)),
+                ],
+            ),
+        )
+    }
+    let out: List[json.Value] = []
+    if let some(note) = idx.notes.get(p) {
+        let seen = Map[str, int]()
+        let order: List[Link] = []
+        for l in note.links {
+            if l.resolved == p {
+                continue
+            }
+            let k = if l.resolved != "" {
+                "p:" + l.resolved
+            } else {
+                "u:" + l.kind + ":" + l.target.to_lower()
+            }
+            if seen.contains_key(k) {
+                seen[k] = seen[k] + 1
+            } else {
+                seen[k] = 1
+                order.push(l)
+            }
+        }
+        for l in order {
+            let k = if l.resolved != "" {
+                "p:" + l.resolved
+            } else {
+                "u:" + l.kind + ":" + l.target.to_lower()
+            }
+            let p_value = if l.resolved != "" {
+                json.Value.str(l.resolved)
+            } else {
+                json.Value.null()
+            }
+            out.push(
+                obj(
+                    [
+                        ("target", json.Value.str(l.target)),
+                        ("path", p_value),
+                        ("count", json.Value.int(seen[k])),
+                    ],
+                ),
+            )
+        }
+    }
+    return obj([("backlinks", json.Value.list(back)), ("outgoing", json.Value.list(out))])
+}
+
+// ---- rewriting links after a rename or move ----------------------------------------------------------
+
+/// A note whose text changed because links in it were rewritten. `old_path` is where the note was in
+/// the index, `path` where it is now.
+pub struct Rewritten {
+    old_path: str
+    path: str
+    text: str
+}
+
+/// A link of a note to rewrite once the index knows the new places.
+struct Job {
+    source: str
+    link: Link
+    to: str
+}
+
+/// The notes that have to be read for `apply_moves`: the moved notes and everyone linking to them.
+pub fn rewrite_sources(idx: Index, moves: List[(str, str)]) -> List[str] {
+    let out: List[str] = []
+    let seen = Set[str]()
+    for (from, _) in moves {
+        if !seen.contains(from) {
+            seen.add(from)
+            out.push(from)
+        }
+        let who = idx.incoming.get(from) or Set[str]()
+        for s in who {
+            if !seen.contains(s) {
+                seen.add(s)
+                out.push(s)
+            }
+        }
+    }
+    return out
+}
+
+/// The path of `to` as seen from the note `from`, `../` as needed.
+fn relative_path(from: str, to: str) -> str {
+    let a = if dir_of(from) == "" { [] } else { dir_of(from).split("/") }
+    let b = to.split("/")
+    let mut c = 0
+    while c < a.len() && c < b.len() - 1 && a[c] == b[c] {
+        c += 1
+    }
+    let parts: List[str] = []
+    for _i in c..a.len() {
+        parts.push("..")
+    }
+    for i in c..b.len() {
+        parts.push(b[i])
+    }
+    return parts.join("/")
+}
+
+/// The text of a path in a markdown link: spaces and the like as `%XX`, and the brackets too.
+fn encode_md_path(p: str) -> str {
+    return url.encode_path(p).replace("(", "%28").replace(")", "%29")
+}
+
+/// What the new target of a link is: the same style as the old one (a name stays a name while it is
+/// unique, a path stays a path). "" when nothing has to change.
+fn new_target(idx: Index, t: Job, new_source: str) -> str {
+    let l = t.link
+    if l.kind == "md" {
+        let rel = if l.target.starts_with("/") {
+            "/" + t.to
+        } else {
+            relative_path(new_source, t.to)
+        }
+        let text = if l.raw.contains("](<") { rel } else { encode_md_path(rel) }
+        return if text == l.written { "" } else { text }
+    }
+    let had_md = is_md(l.target)
+    let mut form = if no_md(l.target).contains("/") {
+        no_md(t.to)
+    } else {
+        shortest_link(idx, t.to)
+    }
+    if had_md {
+        form = form + ".md"
+    }
+    return if form == l.target { "" } else { form }
+}
+
+/// Moves the notes in the index (see `move_notes`) and rewrites the links that pointed at them.
+/// `texts` holds the current text of the notes named by `rewrite_sources` (by old path); a note
+/// that is missing there is not rewritten. Returns the notes whose text changed, already put in the
+/// index under their new path.
+pub fn apply_moves(idx: Index, moves: List[(str, str)], texts: Map[str, str]) -> List[Rewritten] {
+    let map = Map[str, str]()
+    for (from, to) in moves {
+        map[from] = to
+    }
+    // Look at the links while the index still has the old places.
+    let jobs: List[Job] = []
+    let sources: List[str] = []
+    for (src, text) in texts {
+        sources.push(src)
+        let new_src = map.get(src) or src
+        for l in parse(text).links {
+            let target = resolve_link(idx, l, src)
+            if target == "" {
+                continue
+            }
+            let to = map.get(target) or target
+            let relative_moved = l.kind == "md" && new_src != src
+            if (to != target || relative_moved) && l.target != "" {
+                jobs.push(Job { source: src, link: l, to: to })
+            }
+        }
+    }
+    move_notes(idx, moves)
+    let edits = Map[str, List[(int, int, int, str)]]()
+    for t in jobs {
+        let new_src = map.get(t.source) or t.source
+        let text = new_target(idx, t, new_src)
+        if text == "" {
+            continue
+        }
+        let list = edits.get(t.source) or {
+            let fresh: List[(int, int, int, str)] = []
+            edits[t.source] = fresh
+            fresh
+        }
+        list.push((t.link.line, t.link.tstart, t.link.tend, text))
+    }
+    let out: List[Rewritten] = []
+    for src in sources {
+        let list = edits.get(src) or {
+            continue
+        }
+        let text = texts[src]
+        let lines = text.split("\n")
+        // From the end of the note backwards, so the places of the others stay right.
+        list.sort_by_key(fn(e) => (0 - e.0, 0 - e.1))
+        for (line, start, end, rep) in list {
+            let s = lines[line - 1]
+            lines[line - 1] = s[0..start] + rep + s[end..s.len()]
+        }
+        let new_text = lines.join("\n")
+        let new_src = map.get(src) or src
+        let _ = put(idx, new_src, new_text)
+        out.push(Rewritten { old_path: src, path: new_src, text: new_text })
+    }
+    return out
+}

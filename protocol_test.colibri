@@ -4,6 +4,7 @@ import json
 import os
 import path
 import protocol
+import time
 
 /// A fresh app on a scratch config folder, and the folder (to remove).
 fn fresh(selftest: bool) -> (protocol.App, str) {
@@ -251,4 +252,325 @@ test "live_preview is a setting that defaults to on" {
             .get("error")
             .is_some(),
     )
+}
+
+test "update_links_on_rename is a setting that defaults to on" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let r = call(app, request(1, "app.ready", "{{}}"))
+    assert_eq(
+        field(field(field(r, "ok"), "settings"), "update_links_on_rename").as_bool(),
+        some(true),
+    )
+    let off = call(
+        app,
+        request(2, "settings.set", r#"{"key":"update_links_on_rename","value":false}"#),
+    )
+    assert_eq(field(field(off, "ok"), "update_links_on_rename").as_bool(), some(false))
+    assert(!protocol.new_app(false).settings.update_links_on_rename)
+    assert(
+        call(app, request(3, "settings.set", r#"{"key":"update_links_on_rename","value":"no"}"#))
+            .get("error")
+            .is_some(),
+    )
+}
+
+// ---- links -------------------------------------------------------------------------------------------
+
+fn put(root: str, rel: str, text: str) {
+    let file = path.join(root, rel)
+    fs.create_dir(path.parent(file) or ".").expect("folder")
+    fs.write(file, text).expect("write")
+}
+
+fn read(root: str, rel: str) -> str => fs.read(path.join(root, rel)).expect("read")
+
+fn links_vault(app: protocol.App, dir: str) -> str {
+    let root = path.join(dir, "L")
+    put(
+        root,
+        "Welcome.md",
+        "# Welcome\nSee [[Ideas#Part|my ideas]] and [[Projects/Plan]] and [[Missing]].\n",
+    )
+    put(root, "Ideas.md", "# Ideas\n## Part\nback to [[Welcome]]\n")
+    put(root, "Projects/Plan.md", "[w](../Welcome.md) and [[Ideas]]\n")
+    put(root, "Other/Ideas.md", "")
+    put(root, "Daily/Today.md", "![[Ideas]]")
+    protocol.open_vault(app, root).expect("open")
+    return root
+}
+
+fn params_of(entries: List[(str, json.Value)]) -> str {
+    let m = Map[str, json.Value]()
+    for (k, v) in entries {
+        m[k] = v
+    }
+    return json.Value.map(m).to_json().expect("json")
+}
+
+fn s(x: str) -> json.Value => json.Value.str(x)
+
+test "links.backlinks, resolve, headings and complete answer from the index" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    links_vault(app, dir)
+
+    let b = field(call(app, request(1, "links.backlinks", r#"{"path":"Welcome.md"}"#)), "ok")
+    let back = field(b, "backlinks").as_list().expect("backlinks")
+    assert_eq(
+        back.map(fn(x) => (field(x, "path").as_str() or "")),
+        ["Ideas.md", "Projects/Plan.md"],
+    )
+    let out = field(b, "outgoing").as_list().expect("outgoing")
+    assert_eq(
+        out.map(fn(x) => (field(x, "target").as_str() or "")),
+        ["Ideas", "Projects/Plan", "Missing"],
+    )
+    assert(field(out[2], "path").is_null())
+    assert_eq(field(out[0], "path").as_str(), some("Ideas.md"))
+
+    // Ideas.md and Other/Ideas.md share a name: from Other/ the nearer one wins.
+    let r1 = field(
+        call(app, request(2, "links.resolve", r#"{"target":"Ideas#Part|x","from":"Welcome.md"}"#)),
+        "ok",
+    )
+    assert_eq(field(r1, "path").as_str(), some("Ideas.md"))
+    let r2 = field(
+        call(app, request(3, "links.resolve", r#"{"target":"Ideas","from":"Other/x.md"}"#)),
+        "ok",
+    )
+    assert_eq(field(r2, "path").as_str(), some("Other/Ideas.md"))
+    let r3 = field(
+        call(app, request(4, "links.resolve", r#"{"target":"Nothing","from":"Welcome.md"}"#)),
+        "ok",
+    )
+    assert(field(r3, "path").is_null())
+
+    let h = field(
+        call(app, request(5, "links.headings", r#"{"target":"Ideas","from":"Welcome.md"}"#)),
+        "ok",
+    )
+        .as_list()
+        .expect("headings")
+    assert_eq(h.map(fn(x) => (field(x, "text").as_str() or "")), ["Ideas", "Part"])
+    assert_eq(field(h[1], "level").as_int(), some(2))
+    assert_eq(field(h[1], "line").as_int(), some(2))
+    let none_found = field(call(app, request(6, "links.headings", r#"{"target":"Nope"}"#)), "ok")
+    assert_eq(none_found.len(), 0)
+
+    let c = field(
+        call(app, request(7, "links.complete", r#"{"query":"idea","from":"Welcome.md"}"#)),
+        "ok",
+    )
+        .as_list()
+        .expect("suggestions")
+    assert_eq(c.len(), 2)
+    assert_eq(field(c[0], "path").as_str(), some("Ideas.md"))
+    assert_eq(field(c[0], "name").as_str(), some("Ideas"))
+    assert_eq(field(c[0], "link").as_str(), some("Ideas"))
+    assert_eq(field(c[1], "folder").as_str(), some("Other"))
+    assert_eq(field(c[1], "link").as_str(), some("Other/Ideas"))
+    assert(field(c[0], "score").as_float().is_some())
+    assert(call(app, request(8, "links.resolve", "{{}}")).get("error").is_some())
+}
+
+test "links methods need an open vault" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    for m in ["links.complete", "links.headings", "links.resolve", "links.backlinks"] {
+        let a = call(app, request(1, m, r#"{"path":"a.md","target":"a","query":"a"}"#))
+        assert(field(a, "error").as_str().expect("an error").contains("no vault"), m)
+    }
+}
+
+test "the index follows saves, new notes and trashing" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = links_vault(app, dir)
+    let n = call(app, request(1, "note.read", r#"{"path":"Daily/Today.md"}"#))
+    let mtime = field(field(n, "ok"), "mtime").as_float().expect("mtime")
+    let w = call(
+        app,
+        request(
+            2,
+            "note.write",
+            params_of(
+                [
+                    ("path", s("Daily/Today.md")),
+                    ("text", s("[[Welcome]] now")),
+                    ("base_mtime", json.Value.float(mtime)),
+                ],
+            ),
+        ),
+    )
+    assert(w.get("error").is_none())
+    let b = field(call(app, request(3, "links.backlinks", r#"{"path":"Welcome.md"}"#)), "ok")
+    assert_eq(field(b, "backlinks").len(), 3)
+    let c = call(
+        app,
+        request(
+            4,
+            "note.create",
+            params_of(
+                [("folder", s("")), ("name", s("Missing")), ("text", s("hello [[Welcome]]"))],
+            ),
+        ),
+    )
+    assert_eq(field(field(c, "ok"), "path").as_str(), some("Missing.md"))
+    let b2 = field(call(app, request(5, "links.backlinks", r#"{"path":"Welcome.md"}"#)), "ok")
+    assert_eq(field(b2, "backlinks").len(), 4)
+    // the unresolved link in Welcome now finds the new note
+    let b3 = field(call(app, request(6, "links.backlinks", r#"{"path":"Missing.md"}"#)), "ok")
+    assert_eq(
+        field(field(b3, "backlinks").as_list().expect("l")[0], "path").as_str(),
+        some("Welcome.md"),
+    )
+    let t = call(app, request(7, "entry.trash", r#"{"path":"Projects"}"#))
+    assert(t.get("error").is_none())
+    let b4 = field(call(app, request(8, "links.backlinks", r#"{"path":"Welcome.md"}"#)), "ok")
+    assert_eq(field(b4, "backlinks").len(), 3)
+    assert(app.links_due > 0.0)
+    assert(fs.is_file(path.join(root, ".trash/Projects/Plan.md")))
+}
+
+test "renaming with update_links rewrites the notes that link to it" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = links_vault(app, dir)
+    let r = call(
+        app,
+        request(
+            1,
+            "entry.rename",
+            r#"{"path":"Ideas.md","new_name":"Thoughts","update_links":true}"#,
+        ),
+    )
+    assert(r.get("error").is_none(), "{r.to_json().expect("json")}")
+    let res = field(r, "ok")
+    assert_eq(field(res, "path").as_str(), some("Thoughts.md"))
+    let updated = field(res, "updated").as_list().expect("updated").map(fn(x) => (x.as_str() or ""))
+    assert_eq(updated.len(), 3)
+    assert(
+        updated.contains("Welcome.md")
+            && updated.contains("Projects/Plan.md")
+            && updated.contains("Daily/Today.md"),
+    )
+    assert_eq(field(res, "link_errors").len(), 0)
+    assert_eq(
+        read(root, "Welcome.md"),
+        "# Welcome\nSee [[Thoughts#Part|my ideas]] and [[Projects/Plan]] and [[Missing]].\n",
+    )
+    assert_eq(read(root, "Projects/Plan.md"), "[w](../Welcome.md) and [[Thoughts]]\n")
+    assert_eq(read(root, "Daily/Today.md"), "![[Thoughts]]")
+    // the page is told about each rewritten note, once, with the new text
+    let changed = app.events.filter(fn(e) => e.contains("note.changed"))
+    assert_eq(changed.len(), 3)
+    assert(
+        changed.any(
+            fn(e) => e.contains("\"path\":\"Welcome.md\"") && e.contains("Thoughts#Part|my ideas"),
+        ),
+    )
+    // and the index is current
+    let b = field(call(app, request(2, "links.backlinks", r#"{"path":"Thoughts.md"}"#)), "ok")
+    assert_eq(field(b, "backlinks").len(), 3)
+    // an own write: the watcher does not report it again
+    let welcome_mtime = fs.stat_follow(path.join(root, "Welcome.md")).expect("stat").modified
+    assert(changes_known(app, "Welcome.md", welcome_mtime))
+}
+
+fn changes_known(app: protocol.App, rel: str, mtime: float) -> bool {
+    let seen = app.writes.mtimes.get(rel) or {
+        return false
+    }
+    return (seen - mtime).abs() < 0.000001
+}
+
+test "renaming without update_links leaves the notes alone" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = links_vault(app, dir)
+    let r = call(app, request(1, "entry.rename", r#"{"path":"Ideas.md","new_name":"Thoughts"}"#))
+    assert_eq(field(field(r, "ok"), "updated").len(), 0)
+    assert_eq(read(root, "Daily/Today.md"), "![[Ideas]]")
+    // the links now find the other note named Ideas
+    let b = field(call(app, request(2, "links.backlinks", r#"{"path":"Other/Ideas.md"}"#)), "ok")
+    assert_eq(field(b, "backlinks").len(), 3)
+    let bad = call(
+        app,
+        request(3, "entry.rename", r#"{"path":"Welcome.md","new_name":"W","update_links":"yes"}"#),
+    )
+    assert(bad.get("error").is_some())
+}
+
+test "moving a folder with update_links fixes links into it and out of it" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = links_vault(app, dir)
+    fs.create_dir(path.join(root, "Archive")).expect("folder")
+    let r = call(
+        app,
+        request(
+            1,
+            "entry.move",
+            r#"{"path":"Projects","to_folder":"Archive","update_links":true}"#,
+        ),
+    )
+    assert(r.get("error").is_none(), "{r.to_json().expect("json")}")
+    assert_eq(field(field(r, "ok"), "path").as_str(), some("Archive/Projects"))
+    // `[[Projects/Plan]]` is a path: it follows
+    assert_eq(
+        read(root, "Welcome.md"),
+        "# Welcome\nSee [[Ideas#Part|my ideas]] and [[Archive/Projects/Plan]] and [[Missing]].\n",
+    )
+    // the moved note's own relative link is one level deeper now
+    assert_eq(read(root, "Archive/Projects/Plan.md"), "[w](../../Welcome.md) and [[Ideas]]\n")
+    let b = field(call(app, request(2, "links.backlinks", r#"{"path":"Welcome.md"}"#)), "ok")
+    assert_eq(field(b, "backlinks").len(), 2)
+}
+
+test "the recently opened notes are saved with the workspace" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = links_vault(app, dir)
+    assert(field(call(app, request(1, "links.opened", r#"{"path":"Ideas.md"}"#)), "ok").is_null())
+    assert(field(call(app, request(2, "links.opened", r#"{"path":"Welcome.md"}"#)), "ok").is_null())
+    assert(call(app, request(3, "links.opened", r#"{"path":"../x.md"}"#)).get("error").is_some())
+    let ws = r#"{"tabs":[],"active":null,"left_width":240,"right_width":300,"left_open":true,"right_open":false,"expanded":[]}"#
+    assert(call(app, request(4, "workspace.save", ws)).get("error").is_none())
+    let again = protocol.new_app(false)
+    protocol.open_vault(again, root).expect("open")
+    assert_eq(again.index.recent, ["Welcome.md", "Ideas.md"])
+    // recently opened notes come first in completion
+    let c = field(call(again, request(5, "links.complete", r#"{"query":"","from":""}"#)), "ok")
+        .as_list()
+        .expect("list")
+    assert_eq(field(c[0], "path").as_str(), some("Welcome.md"))
+}
+
+test "the watcher keeps the index current, and links.changed is sent once, later" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = links_vault(app, dir)
+    let _ = call(app, request(1, "links.backlinks", r#"{"path":"Welcome.md"}"#))
+    put(root, "Daily/Today.md", "[[Welcome]] again")
+    put(root, "New.md", "[[Welcome]]")
+    protocol.apply_batch(
+        app,
+        r#"[{"path":"Daily/Today.md","structural":false},{"path":"New.md","structural":true}]"#,
+    )
+    let b = field(call(app, request(2, "links.backlinks", r#"{"path":"Welcome.md"}"#)), "ok")
+    assert_eq(field(b, "backlinks").len(), 4)
+    fs.remove(path.join(root, "New.md")).expect("rm")
+    protocol.apply_batch(app, r#"[{"path":"New.md","structural":true}]"#)
+    let b2 = field(call(app, request(3, "links.backlinks", r#"{"path":"Welcome.md"}"#)), "ok")
+    assert_eq(field(b2, "backlinks").len(), 3)
+    // nothing is sent before the delay, then one event
+    app.events = []
+    protocol.poll_links(app)
+    assert_eq(app.events.len(), 0)
+    app.links_due = time.now() - 1.0
+    protocol.poll_links(app)
+    assert_eq(app.events, [r#"{"event":"links.changed","data":{}}"#])
+    protocol.poll_links(app)
+    assert_eq(app.events.len(), 1)
 }
