@@ -44,6 +44,8 @@ pub struct Workspace {
     left_open: bool = true
     right_open: bool = false
     expanded: List[str] = []
+    /// The notes opened last, the newest first (the link suggestions use it).
+    recent: List[str] = []
 }
 
 /// Checks a path that comes from the page and gives it back unchanged. It must be relative to the
@@ -181,6 +183,9 @@ pub fn check_workspace(ws: Workspace) -> Result[Workspace] {
     }
     for e in ws.expanded {
         validate_rel(e)?
+    }
+    for r in ws.recent {
+        validate_rel(r)?
     }
     if let some(a) = ws.active {
         validate_rel(a)?

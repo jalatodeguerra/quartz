@@ -22,6 +22,8 @@ struct Settings {
     show_line_numbers: bool = false
     /// Live preview in the editor (markup hides off the cursor); off means plain source mode.
     live_preview: bool = true
+    /// Rewrite the links to a note (and from a moved note) when it is renamed or moved.
+    update_links_on_rename: bool = true
 }
 
 /// One entry of the recent list, as stored.
@@ -80,6 +82,7 @@ const KEYS = [
     "readable_line_length",
     "show_line_numbers",
     "live_preview",
+    "update_links_on_rename",
 ]
 
 /// `settings` with `key` set to `value`. Unknown keys, values of the wrong type and values out of
@@ -113,6 +116,10 @@ pub fn apply(settings: Settings, key: str, value: json.Value) -> Result[Settings
     } else if key == "live_preview" {
         s.live_preview = value.as_bool() or {
             return err(error("`live_preview` must be true or false"))
+        }
+    } else if key == "update_links_on_rename" {
+        s.update_links_on_rename = value.as_bool() or {
+            return err(error("`update_links_on_rename` must be true or false"))
         }
     } else {
         return err(error("unknown setting `{key}` (known: {KEYS.join(", ")})"))

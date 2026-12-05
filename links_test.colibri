@@ -1,0 +1,670 @@
+// The link index: reading links, resolving them, completion, backlinks, rewriting, incremental updates.
+import fs
+import json
+import links
+import path
+import time
+
+fn index_of(notes: List[(str, str)]) -> links.Index {
+    let idx = links.new_index()
+    for (p, text) in notes {
+        let _ = links.put(idx, p, text)
+    }
+    return idx
+}
+
+fn targets(text: str) -> List[str] {
+    return links.parse(text).links.map(fn(l) => l.target)
+}
+
+fn field(v: json.Value, key: str) -> json.Value => v.get(key) or json.Value.null()
+
+// ---- reading -----------------------------------------------------------------------------------------
+
+test "every wikilink form is read" {
+    let p = links.parse(
+        "a [[One]] b [[Two|second]] c [[Three#Part]] d [[Four#Part|fourth]] e ![[Five]] f [[Six.md]]",
+    )
+    assert_eq(p.links.len(), 6)
+    let one = p.links[0]
+    assert_eq(one.kind, "wiki")
+    assert_eq(one.target, "One")
+    assert_eq(one.heading, "")
+    assert_eq(one.alias, "")
+    assert(!one.embed)
+    assert_eq(one.raw, "[[One]]")
+    assert_eq(p.links[1].target, "Two")
+    assert_eq(p.links[1].alias, "second")
+    assert_eq(p.links[2].target, "Three")
+    assert_eq(p.links[2].heading, "Part")
+    assert_eq(p.links[3].target, "Four")
+    assert_eq(p.links[3].heading, "Part")
+    assert_eq(p.links[3].alias, "fourth")
+    assert(p.links[4].embed)
+    assert_eq(p.links[4].target, "Five")
+    assert_eq(p.links[4].raw, "![[Five]]")
+    assert_eq(p.links[5].target, "Six.md")
+    assert_eq(p.links[5].key, "six")
+}
+
+test "link places in the line are exact" {
+    let line = "é [[Target|x]] tail"
+    let l = links.parse(line).links[0]
+    assert_eq(line[l.tstart..l.tend], "Target")
+    assert_eq(l.written, "Target")
+    assert_eq(l.line, 1)
+    let l2 = links.parse("one\n\ntwo [[Z]]").links[0]
+    assert_eq(l2.line, 3)
+}
+
+test "a link to a heading of the same note, and an escaped bar in a table" {
+    let p = links.parse("[[#Intro]] | [[Note\\|alias]]")
+    assert_eq(p.links.len(), 2)
+    assert_eq(p.links[0].target, "")
+    assert_eq(p.links[0].heading, "Intro")
+    assert_eq(p.links[1].target, "Note")
+    assert_eq(p.links[1].alias, "alias")
+}
+
+test "things that are not links" {
+    assert_eq(links.parse("[[]] [[ ]] [x] [[a [[b]] [[c").links.len(), 1)
+    assert_eq(targets("[[a [[b]]"), ["b"])
+    // pictures and files are not notes
+    assert_eq(targets("![[photo.png]] [[doc.pdf]] ![pic](x.png) [web](https://a.b/c.md)"), [])
+    assert_eq(targets("[mail](mailto:a@b.md) [x](//host/a.md) [y](#head) [z](notes.txt)"), [])
+}
+
+test "links in fenced code blocks and inline code are ignored" {
+    let text = "[[a]]\n```\n[[b]]\n```\n[[c]]\n~~~md\n[[d]]\n~~~\n`[[e]]` and [[f]] and ``[[g]] ` [[h]]``\n> ```\n> [[i]]\n> ```\n[[j]]\n````\n```\n[[k]]\n````\n[[l]]"
+    assert_eq(targets(text), ["a", "c", "f", "j", "l"])
+    // an unclosed backtick is just a character
+    assert_eq(targets("a ` [[x]]"), ["x"])
+    // an unclosed fence runs to the end
+    assert_eq(targets("[[a]]\n```\n[[b]]"), ["a"])
+}
+
+test "markdown links to notes: decoded, relative, with a heading" {
+    let p = links.parse(
+        "[the plan](Projects/The%20Plan.md) [up](../Other.md#Part) ![emb](<a b.md>) [t](x.md \"title\") [p](a%28b%29.md)",
+    )
+    assert_eq(p.links.len(), 5)
+    assert_eq(p.links[0].kind, "md")
+    assert_eq(p.links[0].target, "Projects/The Plan.md")
+    assert_eq(p.links[0].alias, "the plan")
+    assert_eq(p.links[0].written, "Projects/The%20Plan.md")
+    assert_eq(p.links[1].target, "../Other.md")
+    assert_eq(p.links[1].heading, "Part")
+    assert(p.links[2].embed)
+    assert_eq(p.links[2].target, "a b.md")
+    assert_eq(p.links[3].target, "x.md")
+    assert_eq(p.links[4].target, "a(b).md")
+    assert_eq(p.links[0].key, "the plan")
+}
+
+test "headings are read with their level and line, outside code" {
+    let text = "# One\ntext\n## Two ##\n```\n# not\n```\n###### Six\n####### seven\n#tag\n   ### Indented\n## With [[Link|shown]] and **bold**"
+    let h = links.parse(text).headings
+    assert_eq(h.map(fn(x) => x.text), ["One", "Two", "Six", "Indented", "With shown and bold"])
+    assert_eq(h.map(fn(x) => x.level), [1, 2, 6, 3, 2])
+    assert_eq(h.map(fn(x) => x.line), [1, 3, 7, 10, 11])
+}
+
+test "long lines give a short context around the link" {
+    let long = "x".repeat(300) + " [[Here]] " + "y".repeat(300)
+    let l = links.parse(long).links[0]
+    assert(l.ctx.contains("[[Here]]"))
+    assert(l.ctx.chars().count() <= 164)
+    assert(l.ctx.starts_with("…") && l.ctx.ends_with("…"))
+    let short = links.parse("   - see [[Here]] now  ").links[0]
+    assert_eq(short.ctx, "- see [[Here]] now")
+}
+
+// ---- resolving ---------------------------------------------------------------------------------------
+
+test "a name finds the note without regard to case, a path finds by path" {
+    let idx = index_of(
+        [
+            ("Welcome.md", ""),
+            ("Projects/Overview.md", ""),
+            ("Projects/Quartz/Roadmap.md", ""),
+            ("Ideas.md", ""),
+        ],
+    )
+    assert_eq(links.resolve(idx, "welcome", "Ideas.md"), "Welcome.md")
+    assert_eq(links.resolve(idx, "Welcome.md", "Ideas.md"), "Welcome.md")
+    assert_eq(links.resolve(idx, "roadmap", "Ideas.md"), "Projects/Quartz/Roadmap.md")
+    assert_eq(links.resolve(idx, "Projects/Overview", "Ideas.md"), "Projects/Overview.md")
+    assert_eq(links.resolve(idx, "projects/overview", "Ideas.md"), "Projects/Overview.md")
+    assert_eq(links.resolve(idx, "Quartz/Roadmap", "Ideas.md"), "Projects/Quartz/Roadmap.md")
+    assert_eq(links.resolve(idx, "Nothing", "Ideas.md"), "")
+    assert_eq(links.resolve(idx, "Projects/Nothing", "Ideas.md"), "")
+    assert_eq(links.resolve(idx, "Ideas#Heading|alias", "Welcome.md"), "Ideas.md")
+    assert_eq(links.resolve(idx, "#Heading", "Ideas.md"), "Ideas.md")
+}
+
+test "the same name twice: the note's self_out folder, then the shortest path" {
+    let idx = index_of(
+        [
+            ("a/Notes.md", ""),
+            ("b/deeper/Notes.md", ""),
+            ("Notes.md", ""),
+            ("a/Other.md", ""),
+            ("c/Other.md", ""),
+            ("c/d/e/Other.md", ""),
+            ("c/x.md", ""),
+            ("z.md", ""),
+        ],
+    )
+    assert_eq(links.resolve(idx, "Notes", "b/deeper/x.md"), "b/deeper/Notes.md")
+    assert_eq(links.resolve(idx, "Notes", "a/x.md"), "a/Notes.md")
+    // no note of that name in the folder: the shortest path
+    assert_eq(links.resolve(idx, "Notes", "elsewhere/x.md"), "Notes.md")
+    assert_eq(links.resolve(idx, "Other", "z.md"), "a/Other.md")
+    assert_eq(links.resolve(idx, "Other", "c/x.md"), "c/Other.md")
+    assert_eq(links.resolve(idx, "Other", "c/d/x.md"), "a/Other.md")
+    assert_eq(links.resolve(idx, "d/e/Other", "z.md"), "c/d/e/Other.md")
+}
+
+test "markdown links resolve by relative path, wikilinks in the index by name" {
+    let idx = index_of(
+        [
+            (
+                "Projects/Quartz/Roadmap.md",
+                "[a](../Overview.md) [b](Ideas.md) [c](/Welcome.md) [d](../../Nope.md) [e](../../../x.md)",
+            ),
+            ("Projects/Overview.md", ""),
+            ("Projects/Quartz/Ideas.md", ""),
+            ("Welcome.md", ""),
+        ],
+    )
+    let note = idx.notes["Projects/Quartz/Roadmap.md"]
+    assert_eq(
+        note.links.map(fn(l) => l.resolved),
+        ["Projects/Overview.md", "Projects/Quartz/Ideas.md", "Welcome.md", "", ""],
+    )
+}
+
+test "unresolved links stay in the index and resolve when the note appears" {
+    let idx = index_of([("A.md", "[[B]] and [[C]]")])
+    let a = idx.notes["A.md"]
+    assert_eq(a.links.map(fn(l) => l.resolved), ["", ""])
+    let _ = links.put(idx, "B.md", "")
+    assert_eq(a.links.map(fn(l) => l.resolved), ["B.md", ""])
+    assert_eq(links.incoming_count(idx, "B.md"), 1)
+    links.remove(idx, "B.md")
+    assert_eq(a.links.map(fn(l) => l.resolved), ["", ""])
+    assert_eq(links.incoming_count(idx, "B.md"), 0)
+}
+
+// ---- asking ------------------------------------------------------------------------------------------
+
+test "backlinks list the notes with their lines, and outgoing the targets" {
+    let idx = index_of(
+        [
+            (
+                "Welcome.md",
+                "# Welcome\nSee [[Ideas]] and [[Ideas#Part|the part]].\nNothing here\nAlso [[Missing]] and [[Missing]]",
+            ),
+            ("Ideas.md", "# Ideas\n## Part\nBack to [[Welcome]]. And me: [[Ideas]] and [[#Part]]"),
+            ("Daily/Day.md", "- [[Ideas]] was good\n- [x](../Ideas.md)"),
+        ],
+    )
+    let v = links.backlinks_value(idx, "Ideas.md")
+    let back = field(v, "backlinks").as_list().expect("list")
+    assert_eq(back.len(), 2)
+    // by name: Daily/Day.md ("Day") then Welcome
+    assert_eq(field(back[0], "path").as_str(), some("Daily/Day.md"))
+    assert_eq(field(back[0], "name").as_str(), some("Day"))
+    assert_eq(field(back[0], "count").as_int(), some(2))
+    let ctx = field(back[0], "contexts").as_list().expect("contexts")
+    assert_eq(field(ctx[0], "line").as_int(), some(1))
+    assert_eq(field(ctx[0], "text").as_str(), some("- [[Ideas]] was good"))
+    assert_eq(field(ctx[0], "link").as_str(), some("[[Ideas]]"))
+    assert_eq(field(ctx[1], "line").as_int(), some(2))
+    assert_eq(field(back[1], "path").as_str(), some("Welcome.md"))
+    assert_eq(field(back[1], "count").as_int(), some(2))
+    let wctx = field(back[1], "contexts").as_list().expect("contexts")
+    assert_eq(field(wctx[0], "text").as_str(), some("See [[Ideas]] and [[Ideas#Part|the part]]."))
+    assert_eq(field(wctx[1], "line").as_int(), some(2))
+
+    // outgoing of Welcome: Ideas (twice), Missing (twice, unresolved)
+    let w = links.backlinks_value(idx, "Welcome.md")
+    let out = field(w, "outgoing").as_list().expect("outgoing")
+    assert_eq(out.len(), 2)
+    assert_eq(field(out[0], "target").as_str(), some("Ideas"))
+    assert_eq(field(out[0], "path").as_str(), some("Ideas.md"))
+    assert_eq(field(out[0], "count").as_int(), some(2))
+    assert_eq(field(out[1], "target").as_str(), some("Missing"))
+    assert(field(out[1], "path").is_null())
+    assert_eq(field(out[1], "count").as_int(), some(2))
+    // Ideas links to itself twice: not a backlink and not outgoing
+    let self_out = field(links.backlinks_value(idx, "Ideas.md"), "outgoing")
+        .as_list()
+        .expect("outgoing")
+    assert_eq(self_out.len(), 1)
+    assert_eq(field(self_out[0], "target").as_str(), some("Welcome"))
+}
+
+test "headings of a note" {
+    let idx = index_of([("A.md", "# One\n## Two\nx\n### Three")])
+    let h = links.headings_value(links.headings_of(idx, "A.md"))
+    assert_eq(
+        h.to_json().expect("json"),
+        r#"[{"level":1,"text":"One","line":1},{"level":2,"text":"Two","line":2},{"level":3,"text":"Three","line":4}]"#,
+    )
+    assert_eq(links.headings_of(idx, "Nope.md").len(), 0)
+}
+
+test "completion: fuzzy on name and path, recent and linked notes first" {
+    let idx = index_of(
+        [
+            ("Roadmap.md", ""),
+            ("Projects/Quartz/Road trip.md", ""),
+            ("Projects/Overview.md", "[[Roadmap]] [[Reading list]]"),
+            ("Reading list.md", "[[Roadmap]]"),
+            ("Daily/2025-01-15.md", "[[Roadmap]]"),
+            ("Ideas.md", ""),
+        ],
+    )
+    let got = links.complete(idx, "road", "Ideas.md")
+    assert_eq(got.map(fn(s) => s.path), ["Roadmap.md", "Projects/Quartz/Road trip.md"])
+    assert_eq(got[0].name, "Roadmap")
+    assert_eq(got[0].folder, "")
+    assert_eq(got[1].folder, "Projects/Quartz")
+    assert(got[0].score > got[1].score)
+    // letters in order, anywhere
+    assert_eq(links.complete(idx, "rdm", "Ideas.md").map(fn(s) => s.path), ["Roadmap.md"])
+    // a match in the path only
+    assert_eq(
+        links.complete(idx, "quartz/rt", "Ideas.md").map(fn(s) => s.path),
+        ["Projects/Quartz/Road trip.md"],
+    )
+    assert_eq(links.complete(idx, "zzz", "Ideas.md").len(), 0)
+    // an empty query: the most linked first, then names
+    let all = links.complete(idx, "", "Ideas.md")
+    assert_eq(all.len(), 6)
+    assert_eq(all[0].path, "Roadmap.md")
+    // recently opened notes move up
+    links.opened(idx, "Ideas.md")
+    let again = links.complete(idx, "", "Welcome.md")
+    assert_eq(again[0].path, "Ideas.md")
+    links.opened(idx, "Daily/2025-01-15.md")
+    assert_eq(links.complete(idx, "", "Welcome.md")[0].path, "Daily/2025-01-15.md")
+    assert_eq(idx.recent, ["Daily/2025-01-15.md", "Ideas.md"])
+}
+
+test "completion gives the text to write: the name, or enough of the path" {
+    let idx = index_of(
+        [
+            ("a/Notes.md", ""),
+            ("b/Notes.md", ""),
+            ("b/deeper/Notes.md", ""),
+            ("Unique.md", ""),
+        ],
+    )
+    assert_eq(links.shortest_link(idx, "Unique.md"), "Unique")
+    assert_eq(links.shortest_link(idx, "a/Notes.md"), "a/Notes")
+    assert_eq(links.shortest_link(idx, "b/Notes.md"), "b/Notes")
+    assert_eq(links.shortest_link(idx, "b/deeper/Notes.md"), "deeper/Notes")
+    let got = links.complete(idx, "notes", "x.md")
+    assert_eq(got.len(), 3)
+    let by = Map[str, str]()
+    for s in got {
+        by[s.path] = s.link
+    }
+    assert_eq(by["a/Notes.md"], "a/Notes")
+    assert_eq(by["b/deeper/Notes.md"], "deeper/Notes")
+}
+
+test "recent notes are kept once and at most 50" {
+    let idx = links.new_index()
+    for i in 0..60 {
+        links.opened(idx, "n{i}.md")
+    }
+    assert_eq(idx.recent.len(), links.MAX_RECENT)
+    assert_eq(idx.recent[0], "n59.md")
+    links.opened(idx, "n30.md")
+    assert_eq(idx.recent[0], "n30.md")
+    assert_eq(idx.recent.filter(fn(p) => p == "n30.md").len(), 1)
+    assert_eq(idx.recent.len(), links.MAX_RECENT)
+}
+
+// ---- incremental updates -----------------------------------------------------------------------------
+
+test "changing a note updates its links and what links to others" {
+    let idx = index_of([("A.md", "[[B]]"), ("B.md", ""), ("C.md", "")])
+    assert_eq(links.incoming_count(idx, "B.md"), 1)
+    let _ = links.put(idx, "A.md", "[[C]] [[C]]")
+    assert_eq(links.incoming_count(idx, "B.md"), 0)
+    assert_eq(links.incoming_count(idx, "C.md"), 1)
+    let c = field(links.backlinks_value(idx, "C.md"), "backlinks").as_list().expect("l")
+    assert_eq(field(c[0], "count").as_int(), some(2))
+    let _ = links.put(idx, "A.md", "nothing")
+    assert_eq(links.incoming_count(idx, "C.md"), 0)
+    assert_eq(idx.mentions.len(), 0)
+}
+
+test "a second note with a name moves the links that now prefer it" {
+    let idx = index_of([("x/A.md", "[[T]]"), ("Z.md", "[[T]]"), ("a/T.md", "")])
+    let xa = idx.notes["x/A.md"]
+    assert_eq(xa.links[0].resolved, "a/T.md")
+    let _ = links.put(idx, "x/T.md", "")
+    assert_eq(xa.links[0].resolved, "x/T.md")
+    assert_eq(idx.notes["Z.md"].links[0].resolved, "a/T.md")
+    assert_eq(links.incoming_count(idx, "a/T.md"), 1)
+    assert_eq(links.incoming_count(idx, "x/T.md"), 1)
+    links.remove(idx, "x/T.md")
+    assert_eq(xa.links[0].resolved, "a/T.md")
+    assert_eq(links.incoming_count(idx, "a/T.md"), 2)
+}
+
+test "removing a folder forgets its notes" {
+    let idx = index_of([("d/A.md", "[[B]]"), ("d/sub/B.md", ""), ("C.md", "[[A]] [[B]]")])
+    assert_eq(links.incoming_count(idx, "d/A.md"), 1)
+    links.remove_under(idx, "d")
+    assert_eq(idx.notes.len(), 1)
+    assert_eq(idx.notes["C.md"].links.map(fn(l) => l.resolved), ["", ""])
+    assert_eq(idx.incoming.len(), 0)
+    assert_eq(idx.by_name.len(), 1)
+}
+
+test "moving notes re-resolves in both directions" {
+    let idx = index_of(
+        [
+            ("Old/A.md", "[[B]] [m](B.md) [[Other]]"),
+            ("Old/B.md", "[[A]]"),
+            ("Other.md", ""),
+            ("Z.md", "[[A]] [[B]]"),
+        ],
+    )
+    links.move_notes(idx, [("Old/A.md", "New/A.md"), ("Old/B.md", "New/B.md")])
+    assert(!links.has(idx, "Old/A.md"))
+    let a = idx.notes["New/A.md"]
+    assert_eq(a.links.map(fn(l) => l.resolved), ["New/B.md", "New/B.md", "Other.md"])
+    assert_eq(idx.notes["New/B.md"].links[0].resolved, "New/A.md")
+    assert_eq(idx.notes["Z.md"].links.map(fn(l) => l.resolved), ["New/A.md", "New/B.md"])
+    assert_eq(links.incoming_count(idx, "New/B.md"), 2)
+    assert_eq(links.incoming_count(idx, "Old/B.md"), 0)
+    assert_eq(a.name, "A")
+    assert_eq(links.resolve(idx, "A", "Z.md"), "New/A.md")
+}
+
+// ---- rewriting ---------------------------------------------------------------------------------------
+
+fn texts_of(idx: links.Index, moves: List[(str, str)], source: Map[str, str]) -> Map[str, str] {
+    let out = Map[str, str]()
+    for p in links.rewrite_sources(idx, moves) {
+        out[p] = source.get(p) or ""
+    }
+    return out
+}
+
+fn rewrite(notes: List[(str, str)], moves: List[(str, str)]) -> (links.Index, Map[str, str]) {
+    let idx = index_of(notes)
+    let source = Map[str, str]()
+    for (p, t) in notes {
+        source[p] = t
+    }
+    let rewritten = links.apply_moves(idx, moves, texts_of(idx, moves, source))
+    let out = Map[str, str]()
+    for r in rewritten {
+        out[r.path] = r.text
+    }
+    return (idx, out)
+}
+
+test "a renamed note: alias, heading and embed stay, the short form stays short" {
+    let (idx, out) = rewrite(
+        [
+            ("Old name.md", "# Old name"),
+            (
+                "A.md",
+                "x [[Old name]] [[Old name|al]] [[Old name#Part]] ![[Old name]] [[old name#P|a]] [[Old name.md]]\nline 2 [[Old name]]",
+            ),
+            ("B.md", "no links [[Other]]"),
+        ],
+        [("Old name.md", "New.md")],
+    )
+    assert_eq(out.len(), 1)
+    assert_eq(
+        out["A.md"],
+        "x [[New]] [[New|al]] [[New#Part]] ![[New]] [[New#P|a]] [[New.md]]\nline 2 [[New]]",
+    )
+    assert_eq(links.incoming_count(idx, "New.md"), 1)
+    assert_eq(idx.notes["A.md"].links[0].resolved, "New.md")
+}
+
+test "a link written as a path keeps being a path" {
+    let (_, out) = rewrite(
+        [
+            ("Projects/Quartz/Roadmap.md", ""),
+            (
+                "A.md",
+                "[[Projects/Quartz/Roadmap]] [[Quartz/Roadmap#Part|r]] ![[projects/quartz/roadmap]]",
+            ),
+        ],
+        [("Projects/Quartz/Roadmap.md", "Projects/Plan.md")],
+    )
+    assert_eq(out["A.md"], "[[Projects/Plan]] [[Projects/Plan#Part|r]] ![[Projects/Plan]]")
+}
+
+test "when the name is no longer unique the shortest unambiguous path is used" {
+    let (_, out) = rewrite(
+        [("Ideas.md", ""), ("Home/Plan.md", ""), ("A.md", "[[Ideas]] [[Ideas#x|y]] [[Ideas.md]]")],
+        [("Ideas.md", "Work/Plan.md")],
+    )
+    assert_eq(out["A.md"], "[[Work/Plan]] [[Work/Plan#x|y]] [[Work/Plan.md]]")
+    let (_, out2) = rewrite(
+        [
+            ("Ideas.md", ""),
+            ("Work/Plan.md", ""),
+            ("A.md", "[[Ideas]] [[Ideas#x|y]]"),
+        ],
+        [("Ideas.md", "Home/Plan.md")],
+    )
+    assert_eq(out2["A.md"], "[[Home/Plan]] [[Home/Plan#x|y]]")
+    let (_, out3) = rewrite(
+        [
+            ("Ideas.md", ""),
+            ("Work/deep/Plan.md", ""),
+            ("A.md", "[[Ideas]]"),
+        ],
+        [("Ideas.md", "Home/deep/Plan.md")],
+    )
+    assert_eq(out3["A.md"], "[[Home/deep/Plan]]")
+}
+
+test "a move into another folder leaves short links alone while the name is unique" {
+    let (_, out) = rewrite(
+        [("Ideas.md", ""), ("A.md", "[[Ideas]] [[Ideas|i]]"), ("B.md", "[[Ideas.md]]")],
+        [("Ideas.md", "Archive/Ideas.md")],
+    )
+    assert_eq(out.len(), 0)
+}
+
+test "markdown links get the new relative path, encoded" {
+    let (_, out) = rewrite(
+        [
+            (
+                "Projects/Quartz/Roadmap.md",
+                "back: [o](../Overview.md) [i](Ideas.md#x) [w](/Welcome.md)",
+            ),
+            (
+                "Projects/Overview.md",
+                "[r](Quartz/Roadmap.md) [r2](Quartz/Roadmap.md#Part \"t\") ![e](<Quartz/Roadmap.md>)",
+            ),
+            ("Projects/Quartz/Ideas.md", ""),
+            ("Welcome.md", "[r](Projects/Quartz/Roadmap.md) [other](Projects/Overview.md)"),
+        ],
+        [("Projects/Quartz/Roadmap.md", "Projects/Quartz/Road map (v2).md")],
+    )
+    assert_eq(out.len(), 2)
+    assert_eq(
+        out["Projects/Overview.md"],
+        "[r](Quartz/Road%20map%20%28v2%29.md) [r2](Quartz/Road%20map%20%28v2%29.md#Part \"t\") ![e](<Quartz/Road map (v2).md>)",
+    )
+    assert_eq(
+        out["Welcome.md"],
+        "[r](Projects/Quartz/Road%20map%20%28v2%29.md) [other](Projects/Overview.md)",
+    )
+}
+
+test "a moved note keeps its self_out relative links working" {
+    let (idx, out) = rewrite(
+        [
+            (
+                "Projects/Quartz/Roadmap.md",
+                "[o](../Overview.md) [i](Ideas.md) [w](/Welcome.md) [[Ideas]]",
+            ),
+            ("Projects/Overview.md", ""),
+            ("Projects/Quartz/Ideas.md", ""),
+            ("Welcome.md", ""),
+        ],
+        [("Projects/Quartz/Roadmap.md", "Roadmap.md")],
+    )
+    assert_eq(out.len(), 1)
+    assert_eq(
+        out["Roadmap.md"],
+        "[o](Projects/Overview.md) [i](Projects/Quartz/Ideas.md) [w](/Welcome.md) [[Ideas]]",
+    )
+    assert_eq(
+        idx.notes["Roadmap.md"].links.map(fn(l) => l.resolved),
+        [
+            "Projects/Overview.md",
+            "Projects/Quartz/Ideas.md",
+            "Welcome.md",
+            "Projects/Quartz/Ideas.md",
+        ],
+    )
+}
+
+test "a folder rename rewrites links into it, and leaves links inside it alone" {
+    let (idx, out) = rewrite(
+        [
+            ("Old/A.md", "[[B]] [m](B.md) [[Old/B]] [up](../Top.md)"),
+            ("Old/B.md", ""),
+            ("Top.md", "[[A]] [[Old/B]] [x](Old/A.md)"),
+        ],
+        [("Old/A.md", "New/A.md"), ("Old/B.md", "New/B.md")],
+    )
+    assert_eq(out.len(), 2)
+    // inside the folder: the name links stay, the path link follows, "../Top.md" now needs "../../"? no: same depth
+    assert_eq(out["New/A.md"], "[[B]] [m](B.md) [[New/B]] [up](../Top.md)")
+    assert_eq(out["Top.md"], "[[A]] [[New/B]] [x](New/A.md)")
+    assert_eq(
+        idx.notes["Top.md"].links.map(fn(l) => l.resolved),
+        ["New/A.md", "New/B.md", "New/A.md"],
+    )
+}
+
+test "a note that links to itself by name follows its self_out rename" {
+    let (_, out) = rewrite(
+        [("Me.md", "see [[Me]] and [[#Part]] and [[Me#Part]]")],
+        [("Me.md", "You.md")],
+    )
+    assert_eq(out["You.md"], "see [[You]] and [[#Part]] and [[You#Part]]")
+}
+
+test "line endings and other text stay as they were" {
+    let (_, out) = rewrite(
+        [("T.md", "x"), ("A.md", "é [[T]] ü\r\n[[T|ä]]\r\n\r\nend")],
+        [("T.md", "U.md")],
+    )
+    assert_eq(out["A.md"], "é [[U]] ü\r\n[[U|ä]]\r\n\r\nend")
+}
+
+test "without text nothing is rewritten but the index still moves" {
+    let idx = index_of([("A.md", "[[T]]"), ("T.md", "")])
+    let rewritten = links.apply_moves(idx, [("T.md", "U.md")], Map[str, str]())
+    assert_eq(rewritten.len(), 0)
+    assert_eq(idx.notes["A.md"].links[0].resolved, "")
+    assert(links.has(idx, "U.md"))
+}
+
+// ---- building ----------------------------------------------------------------------------------------
+
+fn put_file(root: str, rel: str, text: str) {
+    let file = path.join(root, rel)
+    fs.create_dir(path.parent(file) or ".").expect("folder")
+    fs.write(file, text).expect("write")
+}
+
+test "a vault is read from disk in steps; hidden folders and other files are skipped" {
+    let root = fs.make_temp_dir("quartz-test-").expect("temp")
+    defer fs.remove_tree(root).expect("cleanup")
+    put_file(root, "A.md", "[[B]]")
+    put_file(root, "d/B.md", "[[A]] [[C]]")
+    put_file(root, ".trash/C.md", "")
+    put_file(root, ".git/x.md", "")
+    put_file(root, "pic.png", "")
+    put_file(root, "notes.txt", "[[A]]")
+    put_file(root, "d/bad.md", "ok")
+    let idx = links.new_index()
+    links.begin_build(idx, root)
+    assert_eq(links.remaining(idx), 3)
+    assert_eq(links.build_step(idx, root, 2), 1)
+    assert_eq(links.build_step(idx, root, 2), 0)
+    assert_eq(links.remaining(idx), 0)
+    assert_eq(idx.notes.len(), 3)
+    assert_eq(links.incoming_count(idx, "d/B.md"), 1)
+    assert_eq(links.incoming_count(idx, "A.md"), 1)
+    // new, changed and removed files
+    put_file(root, "New.md", "[[A]]")
+    fs.remove(path.join(root, "d/bad.md")).expect("rm")
+    assert(links.reconcile(idx, root))
+    assert_eq(links.incoming_count(idx, "A.md"), 2)
+    assert(!links.has(idx, "d/bad.md"))
+    assert(!links.reconcile(idx, root))
+}
+
+test "five thousand notes are indexed in a few seconds" {
+    let root = fs.make_temp_dir("quartz-test-").expect("temp")
+    defer fs.remove_tree(root).expect("cleanup")
+    let n = 5000
+    for i in 0..n {
+        let b = StrBuilder()
+        b.push(
+            "# Note {i}\n\nSome text about topic {i % 50} that goes on for a while, with a few words.\n",
+        )
+        b.push(
+            "See [[Note {(i + 1) % n}]] and [[Note {(i * 7) % n}|seven]] and [link](../f{(i + 3) % 20}/Note {(i + 3) % n}.md).\n\n",
+        )
+        b.push(
+            "## Details\n\n- point one with [[Note {(i + 11) % n}#Details]]\n- point two\n- `[[not a link]]`\n\n",
+        )
+        b.push("```\n[[code]]\n```\n\n")
+        b.push(
+            "Another paragraph mentioning [[Missing {i % 30}]] and ![[pic{i % 9}.png]] and more text so that the note is not tiny. ".repeat(
+                3,
+            ),
+        )
+        b.push("\n")
+        put_file(root, "f{i % 20}/Note {i}.md", b.to_str())
+    }
+    let t0 = time.now()
+    let idx = links.new_index()
+    links.begin_build(idx, root)
+    let t1 = time.now()
+    while links.build_step(idx, root, 500) > 0 {}
+    let t2 = time.now()
+    print("listing {n} notes: {t1 - t0:.2} s, reading and indexing them: {t2 - t1:.2} s")
+    assert_eq(idx.notes.len(), n)
+    assert(incoming_total(idx) > n)
+    let q0 = time.now()
+    let got = links.complete(idx, "note 42", "f3/Note 3.md")
+    let q1 = time.now()
+    let back = links.backlinks_value(idx, "f2/Note 42.md")
+    let q2 = time.now()
+    print("complete: {q1 - q0:.3} s ({got.len()} suggestions), backlinks: {q2 - q1:.3} s")
+    assert(got.len() > 0)
+    assert((t2 - t0) < 60.0)
+    assert(back.to_json().expect("json").len() > 10)
+}
+
+fn incoming_total(idx: links.Index) -> int {
+    let mut total = 0
+    for (_, set) in idx.incoming {
+        total += set.len()
+    }
+    return total
+}

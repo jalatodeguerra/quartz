@@ -9,6 +9,8 @@ export const HOTKEYS = [
   { id: "left", label: "Toggle left panel", desc: "Show or hide the file tree.", keys: "Ctrl+Shift+L", key: "l", shift: true },
   { id: "right", label: "Toggle right panel", desc: "Show or hide outline and backlinks.", keys: "Ctrl+Shift+R", key: "r", shift: true },
   { id: "settings", label: "Open settings", desc: "Appearance, editor and files.", keys: "Ctrl+,", key: "," },
+  { id: "back", label: "Back", desc: "Go to the previous note.", keys: "Alt+Left", key: null },
+  { id: "forward", label: "Forward", desc: "Go to the next note.", keys: "Alt+Right", key: null },
   { id: "rename", label: "Rename", desc: "Rename the current note.", keys: "F2", key: null },
   { id: "find", label: "Find in note", desc: "Search inside the current note.", keys: "Ctrl+F", key: null },
   { id: "dismiss", label: "Close dialog", desc: "Close settings or the quick switcher.", keys: "Esc", key: null },

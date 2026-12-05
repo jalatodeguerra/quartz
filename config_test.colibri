@@ -20,9 +20,10 @@ test "the defaults" {
     assert(s.readable_line_length)
     assert(!s.show_line_numbers)
     assert(s.live_preview)
+    assert(s.update_links_on_rename)
     assert_eq(
         json.encode(s).expect("json"),
-        r#"{"theme":"dark","font_size":16,"open_last_vault":true,"readable_line_length":true,"show_line_numbers":false,"live_preview":true}"#,
+        r#"{"theme":"dark","font_size":16,"open_last_vault":true,"readable_line_length":true,"show_line_numbers":false,"live_preview":true,"update_links_on_rename":true}"#,
     )
 }
 
@@ -36,6 +37,10 @@ test "valid settings are applied, and the original is untouched" {
     assert(!config.apply(s, "readable_line_length", val("false")).expect("b").readable_line_length)
     assert(config.apply(s, "show_line_numbers", val("true")).expect("b").show_line_numbers)
     assert(!config.apply(s, "live_preview", val("false")).expect("b").live_preview)
+    assert(
+        !config.apply(s, "update_links_on_rename", val("false")).expect("b").update_links_on_rename,
+    )
+    assert(s.update_links_on_rename)
 }
 
 test "invalid settings are refused" {
@@ -50,6 +55,8 @@ test "invalid settings are refused" {
     assert(config.apply(s, "open_last_vault", val("null")).is_err())
     assert(config.apply(s, "live_preview", val("1")).is_err())
     assert(config.apply(s, "live_preview", val("\"off\"")).is_err())
+    assert(config.apply(s, "update_links_on_rename", val("1")).is_err())
+    assert(config.apply(s, "update_links_on_rename", val("null")).is_err())
     assert(config.apply(s, "nope", val("1")).is_err())
     assert(config.apply(s, "", val("1")).is_err())
 }

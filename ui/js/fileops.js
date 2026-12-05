@@ -5,7 +5,8 @@ import { state, emit, setTree, dirName, baseName, fileTitle } from "./state.js";
 import { request, onEvent } from "./backend.js";
 import { toast } from "./dom.js";
 import { openFile, remapTabs } from "./tabs.js";
-import { flushPath, remapDocs } from "./editor.js";
+import { flushPath, flushAll, remapDocs } from "./editor.js";
+import { remapHistory } from "./history.js";
 import { openRename, openConfirm, openFolderPicker } from "./dialogs.js";
 
 let inFlight = 0;
@@ -49,6 +50,7 @@ function applyMove(from, to, tree) {
   const map = mapFor(from, to);
   remapDocs(map);
   remapTabs(map);
+  remapHistory(map);
   state.expanded = new Set([...state.expanded].map(map));
   setTree(tree);
   emit("tabs");
@@ -94,6 +96,33 @@ export async function createFolder(parent = defaultFolder(), { rename = true } =
   return res.path;
 }
 
+/**
+ * Creates the note a link names (`Folder/Name`, folders as needed, matched without regard to case) and
+ * returns its path, without opening it. The backend adds " 1" when the name is taken.
+ */
+export async function createNamed(target) {
+  const parts = target.trim().replace(/^\/+/, "").replace(/\.md$/i, "").split("/").map((p) => p.trim()).filter(Boolean);
+  if (!parts.length) return null;
+  const name = parts.pop();
+  const bad = validateName(name);
+  if (bad) throw new Error(bad);
+  let folder = "";
+  for (const part of parts) {
+    const badPart = validateName(part);
+    if (badPart) throw new Error(badPart);
+    const lower = part.toLowerCase();
+    const have = [...state.files.values()].find((n) => n.kind === "folder" && dirName(n.path) === folder && n.name.toLowerCase() === lower);
+    if (have) { folder = have.path; continue; }
+    const res = await op(() => request("folder.create", { parent: folder, name: part }));
+    setTree(res.tree);
+    folder = res.path;
+  }
+  const res = await op(() => request("note.create", { folder, name }));
+  setTree(res.tree);
+  expand(folder);
+  return res.path;
+}
+
 // ---- rename ------------------------------------------------------------------------------------------
 
 export function validateName(name) {
@@ -123,11 +152,34 @@ export function renameActive() {
 export async function doRename(path, newName) {
   const bad = validateName(newName);
   if (bad) throw new Error(bad);
-  await flushPath(path);
-  const res = await op(() => request("entry.rename", { path, new_name: newName }));
+  const update = updateLinks();
+  await saveBeforeMove(path, update);
+  const res = await op(() => request("entry.rename", { path, new_name: newName, update_links: update }));
   applyMove(path, res.path, res.tree);
-  toast(`Renamed to "${fileTitle(res.path)}"`, "info");
+  toast(`Renamed to "${fileTitle(res.path)}"` + linksNote(res), "info");
   return res.path;
+}
+
+/** The setting: rewrite the links to a renamed or moved note. */
+const updateLinks = () => state.settings.update_links_on_rename !== false;
+
+/**
+ * Unsaved text must be on disk before the files move, and before other notes are rewritten (a note that
+ * is rewritten while it holds unsaved edits would be reloaded over them): every note when links are
+ * updated, else only the entry itself.
+ */
+function saveBeforeMove(path, update) {
+  return update ? flushAll() : flushPath(path);
+}
+
+/** ". Updated links in 3 notes." for the toast after a rename or move. */
+function linksNote(res) {
+  const n = (res.updated || []).length;
+  const failed = (res.link_errors || []).length;
+  const parts = [];
+  if (n) parts.push(`Updated links in ${n} note${n === 1 ? "" : "s"}`);
+  if (failed) parts.push(`Could not update ${failed}`);
+  return parts.length ? ". " + parts.join(". ") + "." : "";
 }
 
 // ---- move --------------------------------------------------------------------------------------------
@@ -140,11 +192,12 @@ export function canMoveTo(path, folder) {
 }
 
 export async function doMove(path, toFolder) {
-  await flushPath(path);
-  const res = await op(() => request("entry.move", { path, to_folder: toFolder }));
+  const update = updateLinks();
+  await saveBeforeMove(path, update);
+  const res = await op(() => request("entry.move", { path, to_folder: toFolder, update_links: update }));
   applyMove(path, res.path, res.tree);
   expand(toFolder);
-  toast(`Moved "${fileTitle(res.path)}" to ${toFolder || "the vault root"}`, "info");
+  toast(`Moved "${fileTitle(res.path)}" to ${toFolder || "the vault root"}` + linksNote(res), "info");
   return res.path;
 }
 

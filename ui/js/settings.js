@@ -39,6 +39,7 @@ const SECTIONS = {
   ],
   "Files and links": () => [
     toggle("open_last_vault", "Open last vault on start", "Skip the welcome screen and reopen the vault you used last."),
+    toggle("update_links_on_rename", "Update links when renaming", "When you rename or move a note, rewrite the links to it in your other notes so they keep working."),
   ],
   Hotkeys: () => HOTKEYS.map((h) => ({ type: "key", label: h.label, desc: h.desc, keys: h.keys })),
   About: () => [

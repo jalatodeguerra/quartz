@@ -1,7 +1,8 @@
 // Playwright smoke test for the Quartz UI against the in-memory mock backend.
-//   node tools/ui-smoke.mjs        (screenshots go to /tmp/quartz-shots-m4/)
+//   node tools/ui-smoke.mjs        (screenshots go to /tmp/quartz-shots-m5/)
 // Covers the app shell, editing and files (milestone 3) and live preview, the editing helpers, folding
-// and the outline (milestone 4). Any console error fails the run.
+// and the outline (milestone 4), and links (milestone 5): the backlinks pane, [[ completion, Ctrl+click,
+// back/forward and renaming with link updates. Any console error fails the run.
 import { createRequire } from "node:module";
 import { createServer } from "node:http";
 import { readFile, mkdir } from "node:fs/promises";
@@ -12,7 +13,7 @@ const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
 
 const ui = resolve(dirname(fileURLToPath(import.meta.url)), "../ui");
-const shots = "/tmp/quartz-shots-m4";
+const shots = "/tmp/quartz-shots-m5";
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".txt": "text/plain", ".png": "image/png" };
 
 const server = createServer(async (req, res) => {
@@ -612,10 +613,16 @@ try {
   const nTabs = await tabCount(p4);
   await p4.locator(".cm-wikilink-missing").click({ modifiers: ["Control"] });
   await settle();
-  check((await tabCount(p4)) === nTabs, "Ctrl+click on a missing note's link does nothing");
+  await p4.waitForSelector('.tab.active[data-path="Quick capture.md"]');
+  check((await tabCount(p4)) === nTabs + 1, "Ctrl+click on a missing note's link creates and opens the note");
+  check(await p4.evaluate(() => window.__mock.files.has("Quick capture.md")), "the missing note now exists in the vault");
+  await open("Formatting.md");
+  await p4.evaluate(() => document.querySelector(".cm-scroller").scrollTop = 0);
+  await settle();
+  check((await p4.locator(".cm-wikilink-missing").count()) === 0, "the created note's link is no longer styled as missing");
   await p4.locator(".cm-wikilink:not(.cm-wikilink-missing)", { hasText: "Welcome" }).first().click({ modifiers: ["Control"] });
   await p4.waitForSelector('.tab.active[data-path="Welcome.md"]');
-  check((await tabCount(p4)) === nTabs + 1, "Ctrl+click on [[Welcome]] opens that note");
+  check((await tabCount(p4)) === nTabs + 2, "Ctrl+click on [[Welcome]] opens that note");
   await open("Formatting.md");
 
   step = "folding";
@@ -848,6 +855,7 @@ try {
   await p4.locator('.tab[data-path="Scratch.md"] .tab-close').click();
   await p4.locator('.tab[data-path="Welcome.md"] .tab-close').click();
   await p4.locator('.tab[data-path="Formatting.md"] .tab-close').click();
+  await p4.locator('.tab[data-path="Quick capture.md"] .tab-close').click();
   await p4.waitForFunction(() => document.querySelector("#right .outline .panel-empty"));
   check((await p4.locator("#right .outline").innerText()).includes("No note open"), "the outline is empty without a note");
 
@@ -886,6 +894,228 @@ try {
   console.log("keystroke ms (5000 lines):", keyMs.map((m) => m.toFixed(1)).join(" "));
   check((await docText()).includes("abcdefghij"), "the typed text arrived");
   await p4.context().close();
+
+  // ---- milestone 5: links ---------------------------------------------------------------------------------
+  step = "links: backlinks pane";
+  const p5 = await newPage("?vault=1");
+  await p5.waitForSelector('#left .tnode[data-path="Welcome.md"]');
+  const settle5 = (ms = 150) => p5.waitForTimeout(ms);
+  const view5 = (fn, arg) => p5.evaluate(async ({ src, arg }) => {
+    const cm = await import("/vendor/codemirror.js");
+    const view = cm.EditorView.findFromDOM(document.querySelector(".cm-editor"));
+    return (0, eval)("(" + src + ")")(view, cm, arg);
+  }, { src: fn.toString(), arg });
+  const text5 = () => view5((v) => v.state.doc.toString());
+  const cursorLine5 = () => view5((v) => v.state.doc.lineAt(v.state.selection.main.head).number);
+  const active5 = () => p5.evaluate(() => document.querySelector(".tab.active")?.dataset.path || null);
+  const openTree5 = async (path) => {
+    await p5.locator(`#left .tnode[data-path="${path}"]`).click();
+    await p5.waitForSelector(`.tab.active[data-path="${path}"]`);
+    await p5.waitForFunction(() => document.querySelector(".cm-content"));
+    await settle5(250);
+  };
+  await openTree5("Welcome.md");
+  await p5.waitForSelector("#backlinks .bl-card");
+  check((await p5.locator("#right").isVisible()), "the right panel is open");
+  check((await p5.locator("#right .section-title", { hasText: "Linked mentions" }).count()) === 1, "a Linked mentions header");
+  check((await p5.locator("#right .section-title", { hasText: "Outgoing links" }).count()) === 1, "an Outgoing links header");
+  const cardNames = await p5.locator("#backlinks .bl-card .bl-name").allInnerTexts();
+  check(JSON.stringify(cardNames) === JSON.stringify(["Formatting", "Getting started", "Inbox"]), "Linked mentions: " + cardNames);
+  check((await p5.locator("#backlinks-count").innerText()) === "3", "the mentions header counts 3 notes");
+  const gs = p5.locator('#backlinks .bl-card[data-path="Getting started.md"]');
+  check((await gs.locator(".bl-ctx").first().innerText()).includes("Back to Welcome."), "the context line shows the link as its text: " + (await gs.locator(".bl-ctx").first().innerText()));
+  check((await gs.locator(".bl-ctx mark").first().innerText()) === "Welcome", "the link text is highlighted");
+  const outNames = await p5.locator("#outgoing .og-item .og-name").allInnerTexts();
+  check(JSON.stringify(outNames) === JSON.stringify(["Getting started"]), "Outgoing links: " + outNames);
+  check((await p5.locator("#outgoing-count").innerText()) === "1", "the outgoing header counts 1");
+  await p5.screenshot({ path: `${shots}/backlinks.png` });
+
+  step = "links: click a mention opens the note at that line";
+  await gs.locator(".bl-ctx").first().click();
+  await p5.waitForSelector('.tab.active[data-path="Getting started.md"]');
+  await p5.waitForFunction(() => document.querySelector(".cm-content")?.innerText.includes("Open a folder as a vault"));
+  await settle5(250);
+  const gsText = await text5();
+  const gsLine = gsText.slice(0, gsText.indexOf("Back to [[Welcome]]")).split("\n").length;
+  check((await cursorLine5()) === gsLine, `the cursor is on the line of the link (${await cursorLine5()} vs ${gsLine})`);
+  await p5.waitForFunction(() => document.querySelectorAll("#outgoing .og-item").length === 2);
+  check((await p5.locator('#backlinks .bl-card[data-path="Welcome.md"]').count()) === 1, "Welcome is a linked mention of Getting started");
+  const og = p5.locator('#outgoing .og-item[data-path="Projects/Quartz/Roadmap.md"]');
+  check((await og.count()) === 1, "the outgoing list has the Roadmap");
+  await og.click();
+  await p5.waitForSelector('.tab.active[data-path="Projects/Quartz/Roadmap.md"]');
+
+  step = "links: back and forward";
+  check((await active5()) === "Projects/Quartz/Roadmap.md", "on the roadmap");
+  check(await p5.locator("#nav-back").isEnabled(), "the back button is enabled");
+  check(await p5.locator("#nav-forward").isDisabled(), "the forward button is disabled at the end");
+  await p5.keyboard.press("Alt+ArrowLeft");
+  await p5.waitForSelector('.tab.active[data-path="Getting started.md"]');
+  await settle5(250);
+  check((await cursorLine5()) === gsLine, "going back returns the cursor to where it was");
+  await p5.keyboard.press("Alt+ArrowLeft");
+  await p5.waitForSelector('.tab.active[data-path="Welcome.md"]');
+  check(await p5.locator("#nav-back").isDisabled(), "back is disabled at the start");
+  check(await p5.locator("#nav-forward").isEnabled(), "forward is enabled");
+  await p5.keyboard.press("Alt+ArrowRight");
+  await p5.waitForSelector('.tab.active[data-path="Getting started.md"]');
+  await p5.locator("#nav-back").click();
+  await p5.waitForSelector('.tab.active[data-path="Welcome.md"]');
+  await p5.locator("#nav-forward").click();
+  await p5.waitForSelector('.tab.active[data-path="Getting started.md"]');
+  await p5.evaluate(() => document.dispatchEvent(new MouseEvent("mouseup", { button: 3, bubbles: true, cancelable: true })));
+  await p5.waitForSelector('.tab.active[data-path="Welcome.md"]');
+  await p5.evaluate(() => document.dispatchEvent(new MouseEvent("mouseup", { button: 4, bubbles: true, cancelable: true })));
+  await p5.waitForSelector('.tab.active[data-path="Getting started.md"]');
+  // a new visit drops what was ahead
+  await p5.keyboard.press("Alt+ArrowLeft");
+  await p5.waitForSelector('.tab.active[data-path="Welcome.md"]');
+  await openTree5("Inbox.md");
+  check(await p5.locator("#nav-forward").isDisabled(), "visiting something new clears the forward history");
+  await p5.keyboard.press("Alt+ArrowLeft");
+  await p5.waitForSelector('.tab.active[data-path="Welcome.md"]');
+  await p5.locator("#titlebar").screenshot({ path: `${shots}/nav-buttons.png` });
+  await p5.keyboard.press("Alt+ArrowRight");
+  await p5.waitForSelector('.tab.active[data-path="Inbox.md"]');
+
+  step = "links: [[ completion";
+  await p5.locator(".cm-content").click();
+  await p5.keyboard.press("Control+End");
+  await p5.keyboard.press("Enter");
+  await p5.keyboard.type("See [[road");
+  await p5.waitForSelector(".cm-tooltip-autocomplete li");
+  await settle5(200);
+  check((await text5()).endsWith("See [[road]]"), "typing [[ closes the brackets: " + JSON.stringify((await text5()).slice(-14)));
+  const options = await p5.locator(".cm-tooltip-autocomplete li").allInnerTexts();
+  check(options[0].startsWith("Roadmap"), "the first suggestion is the Roadmap: " + JSON.stringify(options));
+  check(options[options.length - 1].includes("Create note ‘road’"), "the last row creates the note: " + JSON.stringify(options));
+  check((await p5.locator(".cm-tooltip-autocomplete li").first().innerText()).includes("Projects/Quartz"), "a suggestion shows its folder");
+  await p5.screenshot({ path: `${shots}/link-complete.png` });
+  await p5.keyboard.press("Enter");
+  await settle5(200);
+  check((await text5()).endsWith("See [[Roadmap]]"), "accepting writes the name and no extra brackets: " + JSON.stringify((await text5()).slice(-20)));
+  check((await view5((v) => v.state.selection.main.head === v.state.doc.length)), "the cursor ends after the closing brackets");
+  check((await p5.locator(".cm-tooltip-autocomplete").count()) === 0, "the popup closes");
+
+  step = "links: [[Note# completion";
+  await p5.keyboard.type(" and [[Roadmap#");
+  await p5.waitForSelector(".cm-tooltip-autocomplete li");
+  await settle5(200);
+  const heads = await p5.locator(".cm-tooltip-autocomplete li").allInnerTexts();
+  check(heads.some((h) => h.startsWith("Milestones")) && heads.some((h) => h.startsWith("Roadmap")), "headings of the note are suggested: " + JSON.stringify(heads));
+  await p5.keyboard.type("mile");
+  await settle5(200);
+  check((await p5.locator(".cm-tooltip-autocomplete li").count()) === 1, "typing filters the headings");
+  await p5.keyboard.press("Enter");
+  await settle5(200);
+  check((await text5()).endsWith("and [[Roadmap#Milestones]]"), "the heading is inserted, brackets not doubled: " + JSON.stringify((await text5()).slice(-30)));
+  await p5.keyboard.type(" then [[Ideas|");
+  await settle5(300);
+  check((await p5.locator(".cm-tooltip-autocomplete").count()) === 0, "nothing is offered after |");
+  check((await text5()).endsWith("then [[Ideas|]]"), "the alias is typed between the brackets");
+  await p5.keyboard.press("Escape");
+
+  step = "links: the Create note row";
+  await p5.keyboard.press("Control+End");
+  await p5.keyboard.press("Enter");
+  await p5.keyboard.type("Todo [[Fresh idea");
+  await p5.waitForSelector(".cm-tooltip-autocomplete li");
+  await settle5(200);
+  const create = p5.locator(".cm-tooltip-autocomplete li", { hasText: "Create note ‘Fresh idea’" });
+  check((await create.count()) === 1, "the Create note row is offered for an unknown name");
+  await create.click();
+  await settle5(400);
+  check((await text5()).endsWith("Todo [[Fresh idea]]"), "the link is written: " + JSON.stringify((await text5()).slice(-24)));
+  check(await p5.evaluate(() => window.__mock.files.has("Fresh idea.md")), "the note is created in the vault root");
+  check((await active5()) === "Inbox.md", "creating from the popup does not leave the note");
+
+  step = "links: Ctrl+click and plain click";
+  await view5((v) => v.dispatch({ selection: { anchor: 0 } }));
+  await settle5(200);
+  const tabsBefore = await tabCount(p5);
+  const resolved = p5.locator(".cm-wikilink", { hasText: "Roadmap#Milestones" }).first();
+  check((await resolved.count()) === 1, "the heading link is drawn as a link");
+  await resolved.click();
+  await settle5(250);
+  check((await tabCount(p5)) === tabsBefore, "a plain click on a link only puts the cursor there");
+  check((await active5()) === "Inbox.md", "a plain click does not navigate");
+  await view5((v) => v.dispatch({ selection: { anchor: 0 } }));
+  await settle5(200);
+  await p5.locator(".cm-wikilink", { hasText: "Roadmap#Milestones" }).first().click({ modifiers: ["Control"] });
+  await p5.waitForSelector('.tab.active[data-path="Projects/Quartz/Roadmap.md"]');
+  await settle5(300);
+  const rmText = await text5();
+  const msLine = rmText.slice(0, rmText.indexOf("## Milestones")).split("\n").length;
+  check((await cursorLine5()) === msLine, `Ctrl+click on [[Roadmap#Milestones]] puts the cursor on that heading (${await cursorLine5()} vs ${msLine})`);
+  await openTree5("Inbox.md");
+  await view5((v) => { v.dispatch({ changes: { from: v.state.doc.length, insert: "\nLater: [[Never written]]\n" } }); v.dispatch({ selection: { anchor: 0 } }); });
+  await settle5(300);
+  const missing = p5.locator(".cm-wikilink-missing", { hasText: "Never written" });
+  check((await missing.count()) === 1, "a link to a note that does not exist is styled as missing");
+  const [dimColor, normalColor] = await p5.evaluate(() => [
+    getComputedStyle(document.querySelector(".cm-wikilink-missing")).color,
+    getComputedStyle(document.querySelector(".cm-wikilink:not(.cm-wikilink-missing)")).color,
+  ]);
+  check(dimColor !== normalColor, "an unresolved link is dimmer than a resolved one: " + dimColor + " vs " + normalColor);
+  await missing.click({ modifiers: ["Control"] });
+  await p5.waitForSelector('.tab.active[data-path="Never written.md"]');
+  check(await p5.evaluate(() => window.__mock.files.has("Never written.md")), "Ctrl+click on an unresolved link creates the note");
+  await openTree5("Inbox.md");
+  await view5((v) => { v.dispatch({ changes: { from: v.state.doc.length, insert: "Deep: [[Projects/Brand new topic]]\n" } }); v.dispatch({ selection: { anchor: 0 } }); });
+  await settle5(300);
+  await p5.locator(".cm-wikilink-missing", { hasText: "Projects/Brand new topic" }).click({ modifiers: ["Control"] });
+  await p5.waitForSelector('.tab.active[data-path="Projects/Brand new topic.md"]');
+  check(await p5.evaluate(() => window.__mock.files.has("Projects/Brand new topic.md")), "a link with a folder creates the note in that folder");
+
+  step = "links: link context menu";
+  await openTree5("Inbox.md");
+  await view5((v) => v.dispatch({ selection: { anchor: 0 } }));
+  await settle5(200);
+  await p5.locator(".cm-wikilink", { hasText: "Roadmap#Milestones" }).first().click({ button: "right" });
+  await p5.waitForSelector(".menu");
+  const linkMenu5 = await p5.locator(".menu .mi").allInnerTexts();
+  check(["Open", "Open in new tab", "Copy link target"].every((t) => linkMenu5.some((i) => i.startsWith(t))), "the link menu offers Open, Open in new tab and Copy link target: " + JSON.stringify(linkMenu5));
+  await p5.locator(".menu .mi", { hasText: "Open in new tab" }).click();
+  await p5.waitForSelector('.tab.active[data-path="Projects/Quartz/Roadmap.md"]');
+  check((await p5.locator('.tab[data-path="Projects/Quartz/Roadmap.md"]').count()) === 1, "a note is open once, whichever way it was opened");
+
+  step = "links: rename with link update";
+  await openTree5("Getting started.md");
+  await view5((v) => v.dispatch({ changes: { from: v.state.doc.length, insert: "UNSAVED-EDIT\n" } }));
+  await p5.locator('#left .tnode[data-path="Welcome.md"]').click({ button: "right" });
+  await p5.locator(".menu .mi", { hasText: "Rename" }).click();
+  await p5.waitForSelector(".dialog input");
+  await p5.locator(".dialog input").fill("Hello.md");
+  await p5.keyboard.press("Enter");
+  await p5.waitForSelector('#left .tnode[data-path="Hello.md"]');
+  await p5.waitForFunction(() => document.querySelector(".cm-content")?.innerText.includes("Back to Hello."), null, { timeout: 3000 });
+  const gsAfter = await text5();
+  check(gsAfter.includes("Back to [[Hello]]."), "the open linking note shows the rewritten link: " + JSON.stringify(gsAfter.slice(-120)));
+  check(gsAfter.includes("UNSAVED-EDIT"), "the unsaved edit of an affected note is kept");
+  check((await p5.evaluate(() => window.__mock.text("Getting started.md"))).includes("UNSAVED-EDIT"), "and it is on disk");
+  check((await p5.evaluate(() => window.__mock.text("Formatting.md"))).includes("[[Hello]]"), "other notes are rewritten on disk");
+  check((await p5.evaluate(() => window.__mock.text("Inbox.md"))).includes("[Welcome](Hello.md)"), "markdown links get the new path");
+  check((await mockCalls(p5, "entry.rename")).some((c) => c.update_links === true), "the rename asked for update_links");
+  check(!(await p5.locator(".tab.dirty").count()), "no note is left dirty by the rewrite");
+  await p5.keyboard.press("Control+,");
+  await p5.waitForSelector('.dialog[aria-label="Settings"]');
+  await p5.locator(".settings-tab", { hasText: "Files and links" }).click();
+  const sw = p5.locator('.switch[aria-label="Update links when renaming"]');
+  check((await sw.getAttribute("aria-checked")) === "true", "the setting is on by default");
+  await sw.click();
+  await p5.waitForFunction(() => document.querySelector('.switch[aria-label="Update links when renaming"]').getAttribute("aria-checked") === "false");
+  await p5.keyboard.press("Escape");
+  await p5.waitForSelector(".overlay", { state: "detached" });
+  await p5.locator('#left .tnode[data-path="Hello.md"]').click({ button: "right" });
+  await p5.locator(".menu .mi", { hasText: "Rename" }).click();
+  await p5.waitForSelector(".dialog input");
+  await p5.locator(".dialog input").fill("Hi.md");
+  await p5.keyboard.press("Enter");
+  await p5.waitForSelector('#left .tnode[data-path="Hi.md"]');
+  check((await mockCalls(p5, "entry.rename")).some((c) => c.update_links === false), "with the setting off the rename passes update_links: false");
+  check((await p5.evaluate(() => window.__mock.text("Formatting.md"))).includes("[[Hello]]"), "with the setting off the links are left alone");
+  check((await mockCalls(p5, "links.opened")).length > 3, "opened notes are reported to the backend");
+  await p5.context().close();
 
   step = "selftest flow";
   const page2 = await newPage("?selftest");

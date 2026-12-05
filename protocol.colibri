@@ -11,7 +11,8 @@
 //
 // Methods: app.ready, app.pick_folder, vault.open, vault.close, vault.tree, note.read, note.write,
 // note.create, folder.create, entry.rename, entry.move, entry.trash, entry.reveal, app.open_url, settings.set,
-// workspace.save, recent.remove, selftest.done and (self-test only) selftest.touch. An unknown
+// workspace.save, recent.remove, links.complete, links.headings, links.resolve, links.backlinks,
+// links.opened, selftest.done and (self-test only) selftest.touch. An unknown
 // method, a missing or wrong parameter, or a failing handler all end in an `error` answer; nothing
 // here panics on bad input. All paths are vault-relative with `/` (vault.validate_rel), and the
 // ones that change something may not name a hidden entry (a part that starts with `.`).
@@ -20,11 +21,41 @@
 //                                           file changed since `base_mtime` (nothing is written)
 //   note.create {folder, name?, text?}   -> {path, mtime, tree}   (`.md` added, `name N.md` if taken)
 //   folder.create {parent, name?}        -> {path, tree}
-//   entry.rename {path, new_name}        -> {path, tree}   (a note keeps its `.md`)
-//   entry.move {path, to_folder}         -> {path, tree}
+//   entry.rename {path, new_name, update_links?} -> {path, tree, updated, link_errors}
+//                                           (a note keeps its `.md`)
+//   entry.move {path, to_folder, update_links?}  -> {path, tree, updated, link_errors}
+//       `update_links` (bool, default false; the page passes the setting `update_links_on_rename`):
+//       every note that links to the renamed or moved note (or to a note inside the renamed or moved
+//       folder) gets its links rewritten (alias, `#heading` and the `!` of an embed are kept; a
+//       short `[[Name]]` stays short while the name is unique, a path stays a path, markdown links get
+//       the new relative path), and so do the relative markdown links of the moved notes. The notes
+//       are written atomically; `updated` lists their (new) paths and `link_errors` those that could
+//       not be written. The page is told with `note.changed {path, text, mtime}` for each of them
+//       (they are the app's own writes, so the watcher does not report them again), which also
+//       reloads such notes where they are open. The page saves its unsaved notes first.
 //   entry.trash {path}                   -> {tree}         (moved to `<vault>/.trash/<path>`)
 //   entry.reveal {path}                  -> null           (shows it in the system's file manager)
 //   app.open_url {url}                   -> null           (http, https or mailto only: the system's browser)
+//
+// The link index (links.colibri) is built when a vault opens, a few notes per pump turn; the `links.*`
+// methods and renames finish the build first. It follows note.write / note.create / entry.* and the
+// watcher. Links are `[[Note]]`, `[[Note|alias]]`, `[[Note#Heading]]`, `![[Note]]` and markdown links
+// to local .md files, outside code; `from` is the path of the note the link is in (it matters when
+// several notes have the same name: the one in the same folder wins, then the shortest path).
+//   links.complete {query, from}          -> [{path, name, folder, score, link}]  (at most 30; `[[` completion:
+//                                           fuzzy on name and path, recent and much linked notes first; `link`
+//                                           is what to write inside `[[...]]`: the name when it is unique,
+//                                           else the shortest unambiguous path, both without `.md`)
+//   links.headings {target, from?}        -> [{level, text, line}]   headings of the note `target` finds
+//   links.resolve {target, from}          -> {path}      `path` is null when no note is found; `target` may
+//                                           carry `#Heading` and `|alias`
+//   links.backlinks {path}                -> {backlinks: [{path, name, count, contexts: [{line, text, link}]}],
+//                                            outgoing: [{target, path|null, count}]}
+//                                           (`text` is the line of the link, trimmed, at most ~160 characters,
+//                                           `link` the link as written inside it; a note's links to itself
+//                                           are left out; at most 20 contexts per note)
+//   links.opened {path}                   -> null        the page opened this note (remembered: the last 50,
+//                                           also in workspace.json as `recent`)
 //
 // Images and other files of the open vault reach the page through the window's own `quartz` protocol:
 // `/vault/<vault-relative path>` (see Window.set_vault_root in shell/), not through these messages.
@@ -32,11 +63,16 @@
 // Events, sent when someone else changes the vault (the watcher, see `poll_watcher`):
 //   note.changed {path, text?, mtime}    a .md/.txt file changed; `text` is left out above 5 MB
 //   tree.changed {tree}                  files or folders came, went or moved
+//   links.changed {}                     the link index changed (a note was saved, created, moved or
+//                                        changed by someone else, or the build finished); sent at most
+//                                        about every 200 ms
 import changes
 import config
 import fileops
 import fs
+import fsutil
 import json
+import links
 import path
 import process
 import shell
@@ -74,6 +110,12 @@ pub class App {
     writes: changes.Own
     /// The tree last given to the page, as JSON text: `tree.changed` is sent when it differs.
     last_tree: str
+    /// Who links to whom (links.colibri).
+    index: links.Index
+    /// The vault folder the index was built from.
+    index_root: str
+    /// When `links.changed` is due (a clock time), 0 when nothing is waiting.
+    links_due: float
 }
 
 /// A new app state from the saved config.
@@ -93,6 +135,9 @@ pub fn new_app(selftest: bool) -> App {
         window: none,
         writes: changes.new_own(),
         last_tree: "",
+        index: links.new_index(),
+        index_root: "",
+        links_due: 0.0,
     }
 }
 
@@ -217,6 +262,189 @@ pub fn announce_vault_root(app: App) {
     }
 }
 
+// ---- the link index ---------------------------------------------------------------------------------
+
+/// How long after the first change `links.changed` is sent (more changes in between share it).
+const LINKS_DELAY = 0.2
+
+/// How many notes one pump turn reads while the index is being built.
+const BUILD_STEP = 150
+
+/// Tells the page, soon, that the index changed.
+fn links_changed(app: App) {
+    if app.links_due == 0.0 {
+        app.links_due = time.now() + LINKS_DELAY
+    }
+}
+
+/// Starts a fresh index for the vault (the notes are read by `index_step`, or at once by `need_index`).
+fn start_index(app: App, v: vault.Vault) {
+    app.index = links.new_index()
+    app.index_root = path.from_native(v.path)
+    if let some(ws) = vault.load_workspace(v) {
+        app.index.recent = ws.recent
+    }
+    links.begin_build(app.index, app.index_root)
+}
+
+/// Reads some more of the vault's notes into the index (the pump calls it on every turn).
+pub fn index_step(app: App) {
+    if links.remaining(app.index) == 0 {
+        return
+    }
+    if links.build_step(app.index, app.index_root, BUILD_STEP) == 0 {
+        links_changed(app)
+    }
+}
+
+/// The index with every note read: a question is answered only when the build is done.
+fn need_index(app: App) -> Result[links.Index] {
+    let _ = need_vault(app)?
+    if links.remaining(app.index) > 0 {
+        let _ = links.build_step(app.index, app.index_root, 1000000000)
+        links_changed(app)
+    }
+    return ok(app.index)
+}
+
+/// Sends `links.changed` when it is due (the pump calls it on every turn).
+pub fn poll_links(app: App) {
+    if app.links_due > 0.0 && time.now() >= app.links_due {
+        app.links_due = 0.0
+        push_event(app, "links.changed", "{{}}")
+    }
+}
+
+/// The index learns the text of a note the app wrote.
+fn index_put(app: App, rel: str, text: str) {
+    if links.put(app.index, rel, text) {
+        links_changed(app)
+    }
+}
+
+/// The result of changing the links after a rename or move.
+struct Relinked {
+    updated: List[str]
+    failed: List[str]
+}
+
+/// A note or folder moved from `from` to `to` (the files are already there): the index moves along
+/// and, when `update`, the links that point at the moved notes (and the relative links of the moved
+/// notes) are rewritten on disk. `before` are the notes under `from` as the index had them.
+fn relink(
+    app: App,
+    v: vault.Vault,
+    from: str,
+    to: str,
+    before: List[str],
+    update: bool,
+) -> Relinked {
+    let out = Relinked { updated: [], failed: [] }
+    if from == to || before.is_empty() {
+        return out
+    }
+    let idx = app.index
+    let root = path.from_native(v.path)
+    let moves = before.map(
+        fn(old) => (old, if old == from { to } else { to + old[from.len()..old.len()] }),
+    )
+    let texts = Map[str, str]()
+    if update {
+        let new_of = Map[str, str]()
+        for (old, now) in moves {
+            new_of[old] = now
+        }
+        for src in links.rewrite_sources(idx, moves) {
+            let at = new_of.get(src) or src
+            let text = fs.read(path.join(root, at)) or {
+                continue
+            }
+            texts[src] = text
+        }
+    }
+    let done = links.apply_moves(idx, moves, texts)
+    for r in done {
+        let full = path.join(root, r.path)
+        fsutil.write_atomic(full, r.text) or |e| {
+            print("cannot rewrite the links in `{r.path}`: {e}")
+            out.failed.push(r.path)
+            // The disk still has the old text: the index must say so too.
+            let _ = links.put(idx, r.path, texts[r.old_path])
+            continue
+        }
+        let info = fs.stat_follow(full) or {
+            continue
+        }
+        changes.remember(app.writes, r.path, info.modified)
+        let m = Map[str, json.Value]()
+        m["path"] = json.Value.str(r.path)
+        m["text"] = json.Value.str(r.text)
+        m["mtime"] = json.Value.float(info.modified)
+        push_event(app, "note.changed", json.Value.map(m).to_json() or "{{}}")
+        out.updated.push(r.path)
+    }
+    links_changed(app)
+    return out
+}
+
+fn paths_value(list: List[str]) -> json.Value => json.Value.list(
+    list.map(fn(p) => json.Value.str(p)),
+)
+
+fn opt_bool_param(params: json.Value, key: str) -> Result[bool] {
+    let v = params.get(key) or {
+        return ok(false)
+    }
+    if v.is_null() {
+        return ok(false)
+    }
+    return ok(
+        v.as_bool() or {
+            return err(error("parameter `{key}` must be true or false"))
+        },
+    )
+}
+
+/// links.complete
+fn links_complete(app: App, params: json.Value) -> Result[json.Value] {
+    let idx = need_index(app)?
+    let query = opt_str_param(params, "query")? or ""
+    let from = opt_str_param(params, "from")? or ""
+    return ok(links.suggestions_value(links.complete(idx, query, from)))
+}
+
+/// links.headings
+fn links_headings(app: App, params: json.Value) -> Result[json.Value] {
+    let idx = need_index(app)?
+    let target = str_param(params, "target")?
+    let from = opt_str_param(params, "from")? or ""
+    let found = links.resolve(idx, target, from)
+    return ok(links.headings_value(links.headings_of(idx, found)))
+}
+
+/// links.resolve
+fn links_resolve(app: App, params: json.Value) -> Result[json.Value] {
+    let idx = need_index(app)?
+    let target = str_param(params, "target")?
+    let from = opt_str_param(params, "from")? or ""
+    let found = links.resolve(idx, target, from)
+    let value = if found == "" { json.Value.null() } else { json.Value.str(found) }
+    return ok(object([("path", value)]))
+}
+
+/// links.backlinks
+fn links_backlinks(app: App, params: json.Value) -> Result[json.Value] {
+    let idx = need_index(app)?
+    return ok(links.backlinks_value(idx, str_param(params, "path")?))
+}
+
+/// links.opened
+fn links_opened(app: App, params: json.Value) -> Result[json.Value] {
+    let rel = vault.validate_rel(str_param(params, "path")?)?
+    links.opened(app.index, rel)
+    return ok(json.Value.null())
+}
+
 /// Opens the vault at `p` (an absolute path) and makes it the first of the recent list.
 pub fn open_vault(app: App, p: str) -> Result[vault.Vault] {
     if !path.is_absolute(path.from_native(p)) {
@@ -226,6 +454,7 @@ pub fn open_vault(app: App, p: str) -> Result[vault.Vault] {
     app.current = some(v)
     app.writes = changes.new_own()
     app.last_tree = tree_text(v)
+    start_index(app, v)
     start_watching(app, v)
     announce_vault_root(app)
     app.recent = config.recent_add(app.recent, p, time.unix())
@@ -279,8 +508,19 @@ pub fn apply_batch(app: App, text: str) {
         print("bad watcher batch: {e}")
         return
     }
-    let out = changes.collect(app.writes, path.from_native(v.path), batch)
+    let root = path.from_native(v.path)
+    let out = changes.collect(app.writes, root, batch)
+    for n in out.notes {
+        // Somebody else changed this note: the index reads it again.
+        let text = n.text or fs.read(path.join(root, n.path)) or {
+            continue
+        }
+        index_put(app, n.path, text)
+    }
     if out.tree_dirty {
+        if links.reconcile(app.index, root) {
+            links_changed(app)
+        }
         let now = tree_text(v)
         if now != "" && now != app.last_tree {
             app.last_tree = now
@@ -451,6 +691,8 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
     } else if method == "vault.close" {
         app.current = none
         app.watcher = none
+        app.index = links.new_index()
+        app.links_due = 0.0
         announce_vault_root(app)
         return ok(json.Value.null())
     } else if method == "vault.tree" {
@@ -478,6 +720,7 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
             )
         }
         changes.remember(app.writes, rel, out.mtime)
+        index_put(app, rel, text)
         return ok(object([("mtime", json.Value.float(out.mtime))]))
     } else if method == "note.create" {
         let v = need_vault(app)?
@@ -485,6 +728,7 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         let text = opt_str_param(params, "text")? or ""
         let made = fileops.create_note(v, folder, opt_str_param(params, "name")?, text)?
         changes.remember(app.writes, made.path, made.mtime)
+        index_put(app, made.path, text)
         return with_tree(
             app,
             v,
@@ -498,20 +742,46 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
     } else if method == "entry.rename" {
         let v = need_vault(app)?
         let rel = str_param(params, "path")?
+        let update = opt_bool_param(params, "update_links")?
+        let idx = need_index(app)?
+        let before = links.paths_under(idx, rel)
         let to = fileops.rename(v, rel, str_param(params, "new_name")?)?
         moved(app, v, rel, to)
-        return with_tree(app, v, [("path", json.Value.str(to))])
+        let r = relink(app, v, rel, to, before, update)
+        return with_tree(
+            app,
+            v,
+            [
+                ("path", json.Value.str(to)),
+                ("updated", paths_value(r.updated)),
+                ("link_errors", paths_value(r.failed)),
+            ],
+        )
     } else if method == "entry.move" {
         let v = need_vault(app)?
         let rel = str_param(params, "path")?
+        let update = opt_bool_param(params, "update_links")?
+        let idx = need_index(app)?
+        let before = links.paths_under(idx, rel)
         let to = fileops.move_to(v, rel, opt_str_param(params, "to_folder")? or "")?
         moved(app, v, rel, to)
-        return with_tree(app, v, [("path", json.Value.str(to))])
+        let r = relink(app, v, rel, to, before, update)
+        return with_tree(
+            app,
+            v,
+            [
+                ("path", json.Value.str(to)),
+                ("updated", paths_value(r.updated)),
+                ("link_errors", paths_value(r.failed)),
+            ],
+        )
     } else if method == "entry.trash" {
         let v = need_vault(app)?
         let rel = str_param(params, "path")?
         fileops.trash(v, rel)?
         changes.forget_below(app.writes, rel)
+        links.remove_under(app.index, rel)
+        links_changed(app)
         return with_tree(app, v, [])
     } else if method == "entry.reveal" {
         let v = need_vault(app)?
@@ -524,7 +794,9 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         return set_setting(app, params)
     } else if method == "workspace.save" {
         let v = need_vault(app)?
-        let ws = vault.parse_workspace(params)?
+        let mut ws = vault.parse_workspace(params)?
+        // The recently opened notes are the index's, not the page's.
+        ws.recent = app.index.recent
         vault.save_workspace(v, ws)?
         return ok(json.Value.null())
     } else if method == "recent.remove" {
@@ -536,6 +808,16 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
             return err(e.context("cannot save the recent list"))
         }
         return ok(object([("recent", to_value(config.recent_views(app.recent))?)]))
+    } else if method == "links.complete" {
+        return links_complete(app, params)
+    } else if method == "links.headings" {
+        return links_headings(app, params)
+    } else if method == "links.resolve" {
+        return links_resolve(app, params)
+    } else if method == "links.backlinks" {
+        return links_backlinks(app, params)
+    } else if method == "links.opened" {
+        return links_opened(app, params)
     } else if method == "selftest.done" {
         return selftest_done(app, params)
     }

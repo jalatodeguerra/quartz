@@ -6,6 +6,7 @@ import {
   closeBracketsKeymap, startCompletion, indentMore, indentLess,
 } from "../vendor/codemirror.js";
 import { FENCE_LANGUAGES } from "./md-lang.js";
+import { linkSource, linkContext } from "./linkcomplete.js";
 
 // ---- context -------------------------------------------------------------------------------------------------
 
@@ -120,11 +121,13 @@ function fenceSource(context) {
 }
 
 const completion = autocompletion({
-  override: [slashSource, fenceSource],
+  override: [slashSource, fenceSource, linkSource],
   icons: false,
   defaultKeymap: true,
   maxRenderedOptions: 30,
   tooltipClass: (state) => {
+    const link = linkContext(state, state.selection.main.head);
+    if (link) return link.kind === "heading" ? "cm-menu-heading" : "cm-menu-link";
     const line = state.doc.lineAt(state.selection.main.head);
     return /^[ \t]*\//.test(line.text) ? "cm-menu-slash" : "cm-menu-fence";
   },

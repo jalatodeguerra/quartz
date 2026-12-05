@@ -5,6 +5,7 @@ import { state, setTree } from "./state.js";
 import { waitFor } from "./dom.js";
 import { currentText, insertText, isDirty, shownPath } from "./editor.js";
 import { openFile } from "./tabs.js";
+import { goBack, goForward } from "./history.js";
 import { doRename, doMove, doTrash } from "./fileops.js";
 
 const $ = (sel) => document.querySelector(sel);
@@ -52,7 +53,10 @@ export async function runSelftest({ note }) {
     // 6. Milestone 4: Formatting.md in live preview (a callout, a table, a checkbox, a vault image).
     await livePreview();
 
-    // 7. Milestone 3: create, edit, autosave, outside change, rename, move, trash.
+    // 7. Milestone 5: the link index, completion, rewriting links on rename, back and forward.
+    await links();
+
+    // 8. Milestone 3: create, edit, autosave, outside change, rename, move, trash.
     await editAndFiles();
     result = { ok: true, detail: "ui selftest passed" };
   } catch (e) {
@@ -106,6 +110,54 @@ async function livePreview() {
   scroller.scrollTop = 0;
   // The outline lists the headings of the note.
   await waitFor(() => document.querySelectorAll(".outline-item").length >= 6, "the outline");
+}
+
+/**
+ * The link index of the real backend, through the real UI paths: Welcome.md's links are indexed and
+ * resolved, the notes it links to list it as a backlink, completion finds notes, renaming a linked note
+ * rewrites Welcome.md (on disk and in the open editor) and back/forward walk through the notes opened.
+ */
+async function links() {
+  const outgoing = (await request("links.backlinks", { path: "Welcome.md" })).outgoing;
+  const names = outgoing.map((o) => o.target).sort();
+  assert(JSON.stringify(names) === JSON.stringify(["Daily/2025-01-15", "Ideas", "Projects/Quartz/Roadmap", "Reading list"]), "the index should see Welcome's four links, found " + JSON.stringify(names));
+  assert(outgoing.every((o) => o.path), "every link of Welcome.md should resolve: " + JSON.stringify(outgoing));
+  const back = (await request("links.backlinks", { path: "Reading list.md" })).backlinks;
+  assert(back.some((b) => b.path === "Welcome.md" && b.count === 1 && b.contexts[0].text.includes("[[Reading list]]")), "Reading list.md should list Welcome.md as a backlink: " + JSON.stringify(back));
+  const found = await request("links.complete", { query: "road", from: "Welcome.md" });
+  assert(found.length > 0 && found[0].path === "Projects/Quartz/Roadmap.md", "completion for 'road' should find the roadmap: " + JSON.stringify(found));
+  const heads = await request("links.headings", { target: "Projects/Quartz/Roadmap", from: "Welcome.md" });
+  assert(heads.length > 0 && heads[0].level === 1, "the roadmap's headings should be known: " + JSON.stringify(heads));
+  assert((await request("links.resolve", { target: "reading list#x|y", from: "Daily/2025-01-15.md" })).path === "Reading list.md", "links.resolve should find Reading list.md");
+
+  // The panes show it.
+  openFile("Welcome.md");
+  await waitFor(() => shownPath() === "Welcome.md" && currentText().includes("Reading list"), "Welcome.md in the editor");
+  await waitFor(() => document.querySelectorAll("#outgoing .og-item").length === 4, "the outgoing links pane");
+  openFile("Ideas.md");
+  await waitFor(() => shownPath() === "Ideas.md", "Ideas.md in the editor");
+  await waitFor(() => [...document.querySelectorAll("#backlinks .bl-card")].some((c) => c.dataset.path === "Welcome.md"), "Welcome.md in the linked mentions of Ideas.md");
+
+  // Back and forward.
+  openFile("Welcome.md");
+  await waitFor(() => shownPath() === "Welcome.md", "Welcome.md again");
+  assert(goBack() && state.active === "Ideas.md", "back should return to Ideas.md");
+  await waitFor(() => shownPath() === "Ideas.md", "Ideas.md after back");
+  assert(goForward() && state.active === "Welcome.md", "forward should return to Welcome.md");
+  await waitFor(() => shownPath() === "Welcome.md", "Welcome.md after forward");
+
+  // Renaming a note Welcome links to rewrites Welcome (the editor shows it too).
+  assert(state.settings.update_links_on_rename === true, "update_links_on_rename should default to true");
+  const renamed = await doRename("Reading list.md", "Books.md");
+  assert(renamed === "Books.md", "the note should be renamed to Books.md");
+  const disk = (await request("note.read", { path: "Welcome.md" })).text;
+  assert(disk.includes("[[Books]]") && !disk.includes("[[Reading list]]"), "Welcome.md on disk should link to Books now: " + disk);
+  assert((await request("note.read", { path: "Daily/2025-01-15.md" })).text.includes("[[Books]]"), "the daily note should follow too");
+  await waitFor(() => currentText().includes("[[Books]]"), "the open Welcome.md to show the rewritten link", 3000);
+  await waitFor(() => !isDirty("Welcome.md"), "Welcome.md to be clean");
+  const again = (await request("links.backlinks", { path: "Books.md" })).backlinks.map((b) => b.path);
+  assert(again.includes("Welcome.md") && again.includes("Daily/2025-01-15.md"), "the index should know the new name: " + JSON.stringify(again));
+  await waitFor(() => [...document.querySelectorAll("#outgoing .og-item")].some((o) => o.dataset.path === "Books.md"), "the outgoing pane to show Books");
 }
 
 async function editAndFiles() {

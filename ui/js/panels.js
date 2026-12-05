@@ -3,6 +3,7 @@ import { state, on, emit } from "./state.js";
 import { el } from "./dom.js";
 import { icon } from "./icons.js";
 import { initOutline } from "./outline.js";
+import { initBacklinks } from "./backlinks.js";
 
 export const LIMITS = { left: [180, 520], right: [200, 520] };
 const clamp = (v, [lo, hi]) => Math.max(lo, Math.min(hi, Math.round(v)));
@@ -72,9 +73,14 @@ export function initPanels() {
   drag(rsLeft, "left");
   drag(rsRight, "right");
 
-  // Right panel: the outline of the open note; backlinks are a placeholder until milestone 5.
+  // Right panel: the outline of the open note, then the notes that link to it and the notes it links to.
   const outline = el("nav.outline", { "aria-label": "Outline" });
   initOutline(outline);
+  const mentions = el("div.backlinks", { id: "backlinks", "aria-label": "Linked mentions" });
+  const outgoing = el("div.outgoing", { id: "outgoing", "aria-label": "Outgoing links" });
+  const mentionsCount = el("span.count", { id: "backlinks-count" });
+  const outgoingCount = el("span.count", { id: "outgoing-count" });
+  initBacklinks(mentions, outgoing, mentionsCount, outgoingCount);
   right.replaceChildren(
     el("div.panel-head", {},
       el("span.section-title", {}, "Outline"),
@@ -82,8 +88,10 @@ export function initPanels() {
     ),
     el("div.panel-body", {},
       outline,
-      el("div.right-section", {}, el("span.section-title", {}, "Backlinks")),
-      el("div.panel-empty", {}, "No notes link here yet."),
+      el("div.right-section", {}, el("span.section-title", {}, "Linked mentions ", mentionsCount)),
+      mentions,
+      el("div.right-section", {}, el("span.section-title", {}, "Outgoing links ", outgoingCount)),
+      outgoing,
     ),
   );
 
