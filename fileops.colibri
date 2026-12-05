@@ -228,6 +228,18 @@ pub fn create_folder(v: vault.Vault, parent: str, name: str?) -> Result[str] {
     return ok(rel)
 }
 
+/// Makes the folders above `rel` (a path that is not hidden and goes through no link) so that a note
+/// can be written there.
+pub fn prepare_folder(v: vault.Vault, rel: str) -> Result[()] {
+    check_target(v, rel)?
+    let dir = parent_rel(rel)
+    if dir == "" {
+        return ok(())
+    }
+    fs.create_dir(abs_of(v, dir)).context("cannot create the folder `{dir}`")?
+    return ok(())
+}
+
 /// Saves a note. `base_mtime` is the modification time the page last saw (0 for a note that must
 /// not exist yet). When the file on disk is newer or older than that, nothing is written and the
 /// result says `conflict`. A file that is gone is written again (the page's text must not be lost).

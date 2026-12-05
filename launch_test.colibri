@@ -1,0 +1,139 @@
+// Command-line actions, the message between two launches, and the jump-list model.
+import jumplist
+import json
+import launch
+
+fn kinds(list: List[launch.Action]) -> List[str] => list.map(fn(a) => a.kind)
+
+fn args(open: str?, new_note: bool, capture: bool, vault_arg: str?) -> Result[List[launch.Action]] {
+    return launch.from_args(open, new_note, capture, vault_arg, "/work")
+}
+
+test "no arguments ask for nothing" {
+    assert(args(none, false, false, none).expect("a").is_empty())
+}
+
+test "--open names a vault and a note" {
+    let a = args(some("/home/me/Vault|Projects/Plan.md"), false, false, none).expect("a")
+    assert_eq(a.len(), 1)
+    assert_eq(a[0].kind, "open")
+    assert_eq(a[0].vault, "/home/me/Vault")
+    assert_eq(a[0].path, "Projects/Plan.md")
+}
+
+test "--open takes Windows paths, a relative vault and a bare note" {
+    let w = args(some("C:\\Users\\me\\My Vault|Notes\\a.md"), false, false, none).expect("a")
+    assert_eq(w[0].vault, "C:/Users/me/My Vault")
+    assert_eq(w[0].path, "Notes/a.md")
+    let rel = args(some("vault|a.md"), false, false, none).expect("a")
+    assert_eq(rel[0].vault, "/work/vault")
+    let bare = args(some("a.md"), false, false, none).expect("a")
+    assert_eq(bare[0].vault, "")
+    assert_eq(bare[0].path, "a.md")
+}
+
+test "the flags become actions, in order" {
+    let a = args(some("/v|a.md"), true, true, some("/other")).expect("a")
+    assert_eq(kinds(a).join(","), "vault,open,new_note,capture")
+    assert_eq(a[0].vault, "/other")
+    assert_eq(args(none, false, true, none).expect("a")[0].kind, "capture")
+}
+
+test "bad arguments are refused" {
+    assert(args(some(""), false, false, none).is_err())
+    assert(args(some("|a.md"), false, false, none).is_err())
+    assert(args(some("/v|../a.md"), false, false, none).is_err())
+    assert(args(some("/v|.colibri/x.md"), false, false, none).is_err())
+    assert(args(some("/v|"), false, false, none).is_err())
+    assert(args(none, false, false, some(" ")).is_err())
+}
+
+test "the forwarded message is JSON and survives the trip" {
+    let actions = args(some("/v w|a b.md"), true, false, none).expect("a")
+    let text = launch.message(actions)
+    assert(!text.contains("\n"))
+    let back = launch.parse_message(text).expect("parse")
+    assert_eq(back.len(), 2)
+    assert_eq(back[0].vault, "/v w")
+    assert_eq(back[0].path, "a b.md")
+    assert_eq(back[1].kind, "new_note")
+}
+
+test "a second launch with nothing to ask only shows the window" {
+    let back = launch.parse_message(launch.message([])).expect("parse")
+    assert_eq(kinds(back).join(","), "show")
+}
+
+test "malformed forwarded messages are errors, not crashes" {
+    for bad in [
+        "",
+        "nope",
+        "[]",
+        "{{}}",
+        r#"{"v":2,"actions":[]}"#,
+        r#"{"v":1}"#,
+        r#"{"v":1,"actions":5}"#,
+        r#"{"v":1,"actions":[{"kind":"format-disk","vault":"","path":""}]}"#,
+        r#"{"v":1,"actions":[{"kind":"open","vault":"","path":"../x.md"}]}"#,
+        r#"{"v":1,"actions":[{"kind":"open","vault":"rel","path":"x.md"}]}"#,
+        r#"{"v":1,"actions":[{"kind":"capture"}]}"#,
+    ] {
+        assert(launch.parse_message(bad).is_err(), "accepted: {bad}")
+    }
+}
+
+// ---- the jump list --------------------------------------------------------------------------------------
+
+test "the tasks are always New note and Quick capture" {
+    let m = jumplist.build("", [], 8)
+    assert_eq(m.tasks.len(), 2)
+    assert_eq(m.tasks[0].title, "New note")
+    assert_eq(m.tasks[0].args.join(" "), "--new-note")
+    assert_eq(m.tasks[1].title, "Quick capture")
+    assert_eq(m.tasks[1].args.join(" "), "--capture")
+    assert(m.recent.is_empty())
+    assert_eq(m.recent_title, "Recent notes")
+}
+
+test "recent notes become entries that reopen them" {
+    let m = jumplist.build(
+        "C:/My Vault",
+        ["Projects/Plan.md", "Welcome.md", "Daily/2026-12-05.md"],
+        8,
+    )
+    assert_eq(m.recent.len(), 3)
+    assert_eq(m.recent[0].title, "Plan")
+    assert_eq(m.recent[0].args.join(" "), "--open=C:/My Vault|Projects/Plan.md")
+    assert_eq(m.recent[1].title, "Welcome")
+    assert(m.recent[0].description.contains("Projects/Plan.md"))
+    // What the entry says, `--open`, reads back to the same note.
+    let spec = m.recent[0].args[0].strip_prefix("--open=").expect("prefix")
+    let a = args(some(spec), false, false, none).expect("a")
+    assert_eq(a[0].vault, "C:/My Vault")
+    assert_eq(a[0].path, "Projects/Plan.md")
+}
+
+test "only the last notes are listed, hidden and non-notes are left out, same names get their folder" {
+    let many = ["a.md", "b.md", "c.md", "d.md", "e.md", "f.md", "g.md", "h.md", "i.md", "j.md"]
+    assert_eq(jumplist.build("/v", many, 8).recent.len(), 8)
+    assert_eq(jumplist.build("/v", many, 3).recent.len(), 3)
+    let skipped = jumplist.build(
+        "/v",
+        [".colibri/scripts/x.colibri", "img.png", ".trash/a.md", "ok.md"],
+        8,
+    )
+    assert_eq(skipped.recent.len(), 1)
+    let twins = jumplist.build("/v", ["A/Overview.md", "B/Overview.md", "Other.md"], 8)
+    assert_eq(twins.recent[0].title, "A/Overview")
+    assert_eq(twins.recent[1].title, "B/Overview")
+    assert_eq(twins.recent[2].title, "Other")
+}
+
+test "the model is the JSON the shell reads" {
+    let text = jumplist.to_json(jumplist.build("/v", ["a.md"], 8))
+    let doc = json.parse(text).expect("json")
+    assert_eq((doc.get("tasks") or json.Value.null()).kind(), "list")
+    assert_eq((doc.get("recent_title") or json.Value.null()).as_str() or "", "Recent notes")
+    let first = (doc.get("recent") or json.Value.null()).to_json().expect("recent")
+    assert(first.contains("\"args\":[\"--open=/v|a.md\"]"))
+}

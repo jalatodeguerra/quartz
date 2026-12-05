@@ -1,6 +1,7 @@
 // The request dispatch, with no window. QUARTZ_CONFIG_DIR points every test at a scratch folder.
 import fs
 import json
+import launch
 import links
 import os
 import path
@@ -577,7 +578,7 @@ test "the watcher keeps the index current, and links.changed is sent once, later
     app.events = []
     protocol.poll_links(app)
     assert_eq(app.events.len(), 0)
-    app.links_due = time.now() - 1.0
+    app.links_due = 0.000001
     protocol.poll_links(app)
     assert_eq(app.events, [r#"{"event":"links.changed","data":{}}"#])
     protocol.poll_links(app)
@@ -719,7 +720,7 @@ test "the watcher keeps the search index current, and search.changed is sent onc
     app.links_due = 0.0
     protocol.poll_links(app)
     assert_eq(app.events.len(), 0)
-    app.search_due = time.now() - 1.0
+    app.search_due = 0.000001
     protocol.poll_links(app)
     assert_eq(app.events, [r#"{"event":"search.changed","data":{}}"#])
     protocol.poll_links(app)
@@ -1119,4 +1120,202 @@ test "vault.health answers from the open vault" {
     assert(t.get("error").is_none())
     let h2 = ok_of(call(app, request(3, "vault.health", "{{}}")))
     assert_eq(field(field(h2, "counts"), "attachments").as_int(), some(0))
+}
+
+// ---- Windows integration: capture, settings, launches -----------------------------------------------------
+
+fn capture_call(app: protocol.App, id: int, method: str, params: str) -> json.Value {
+    return json
+        .parse(protocol.handle_capture(app, request(id, method, params)))
+        .expect("the answer is JSON")
+}
+
+test "capture.state tells the capture window what it needs, with and without a vault" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let none_open = ok_of(capture_call(app, 1, "capture.state", "{{}}"))
+    assert(field(none_open, "vault").is_null())
+    assert_eq(field(none_open, "target").as_str(), some("Inbox.md"))
+    assert_eq(field(none_open, "format").as_str(), some("timestamped"))
+    assert_eq(field(none_open, "hotkey").as_str(), some("Ctrl+Alt+Space"))
+    assert(field(none_open, "last").is_null(), "no vault was ever opened")
+    let root = make_vault(dir)
+    protocol.open_vault(app, root).expect("open")
+    let open = ok_of(capture_call(app, 2, "capture.state", "{{}}"))
+    assert_eq(field(open, "vault").as_str(), some("My Vault"))
+    // Closed again: the page may offer the last one.
+    call(app, request(3, "vault.close", "{{}}"))
+    let last = field(ok_of(capture_call(app, 4, "capture.state", "{{}}")), "last")
+    assert_eq(field(last, "name").as_str(), some("My Vault"))
+}
+
+test "capture.save appends to the capture note as an own write, in the chosen format" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = make_vault(dir)
+    protocol.open_vault(app, root).expect("open")
+    app.events = []
+    let a = ok_of(capture_call(app, 1, "capture.save", r#"{"text":"buy milk","tz":0}"#))
+    assert_eq(field(a, "path").as_str(), some("Inbox.md"))
+    assert_eq(field(a, "created").as_bool(), some(true))
+    let text = read(root, "Inbox.md")
+    assert(text.starts_with("- buy milk ("), text)
+    assert(text.ends_with(")\n"), text)
+    // The page is told: the note changed (it reloads where open) and the tree has a new note.
+    assert_eq(
+        app.events.filter(fn(e) => e.contains("note.changed") && e.contains("Inbox.md")).len(),
+        1,
+    )
+    assert_eq(
+        app.events.filter(fn(e) => e.contains("tree.changed") && e.contains("Inbox.md")).len(),
+        1,
+    )
+    call(app, request(2, "settings.set", r#"{"key":"capture_format","value":"plain"}"#))
+    let b = ok_of(capture_call(app, 3, "capture.save", r#"{"text":"second\nline"}"#))
+    assert_eq(field(b, "created").as_bool(), some(false))
+    assert(read(root, "Inbox.md").ends_with(")\nsecond\nline\n"))
+    assert_eq(app.capture_saved, 2)
+    // The own write is known: the watcher's report of it is not news.
+    assert(app.writes.mtimes.contains_key("Inbox.md"))
+}
+
+test "capture.save goes to the setting's note and refuses an empty text or no vault" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    assert(
+        capture_call(app, 1, "capture.save", r#"{"text":"x"}"#).get("error").is_some(),
+        "no vault",
+    )
+    let root = make_vault(dir)
+    protocol.open_vault(app, root).expect("open")
+    ok_of(
+        call(
+            app,
+            request(2, "settings.set", r#"{"key":"capture_target","value":"Journal/Quick"}"#),
+        ),
+    )
+    ok_of(call(app, request(3, "settings.set", r#"{"key":"capture_format","value":"list"}"#)))
+    ok_of(capture_call(app, 4, "capture.save", r#"{"text":"hello"}"#))
+    assert_eq(read(root, "Journal/Quick.md"), "- hello\n")
+    assert(capture_call(app, 5, "capture.save", r#"{"text":"  \n "}"#).get("error").is_some())
+    assert(capture_call(app, 6, "capture.save", r#"{"text":5}"#).get("error").is_some())
+    assert(capture_call(app, 7, "no.such", "{{}}").get("error").is_some())
+    assert(
+        capture_call(app, 8, "note.read", r#"{"path":"Welcome.md"}"#).get("error").is_some(),
+        "the capture window cannot read notes",
+    )
+}
+
+test "settings for the tray, the hotkey and the theme are validated by settings.set" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let s = ok_of(call(app, request(1, "settings.set", r#"{"key":"theme","value":"system"}"#)))
+    assert_eq(field(s, "theme").as_str(), some("system"))
+    let k = ok_of(
+        call(app, request(2, "settings.set", r#"{"key":"capture_hotkey","value":"alt+ctrl+j"}"#)),
+    )
+    assert_eq(field(k, "capture_hotkey").as_str(), some("Ctrl+Alt+J"))
+    assert(
+        call(app, request(3, "settings.set", r#"{"key":"capture_hotkey","value":"J"}"#))
+            .get("error")
+            .is_some(),
+    )
+    assert_eq(app.settings.capture_hotkey, "Ctrl+Alt+J")
+    ok_of(call(app, request(4, "settings.set", r#"{"key":"close_to_tray","value":true}"#)))
+    ok_of(call(app, request(5, "settings.set", r#"{"key":"use_windows_accent","value":true}"#)))
+    assert(
+        call(app, request(6, "settings.set", r#"{"key":"capture_format","value":"x"}"#))
+            .get("error")
+            .is_some(),
+    )
+    // They are on disk.
+    let again = protocol.new_app(false)
+    assert_eq(again.settings.capture_hotkey, "Ctrl+Alt+J")
+    assert(again.settings.close_to_tray && again.settings.use_windows_accent)
+    assert_eq(again.settings.theme, "system")
+}
+
+test "app.ready carries the native state and the launch the command line asked for, once" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = make_vault(dir)
+    protocol.open_vault(app, root).expect("open")
+    let actions = launch
+        .from_args(some(root + "|Welcome.md"), true, true, none, "/")
+        .expect("actions")
+    protocol.set_startup(app, actions)
+    let r = ok_of(call(app, request(1, "app.ready", "{{\"tz\":3600}}")))
+    assert_eq(app.tz, 3600)
+    let native = field(r, "native")
+    assert_eq(field(native, "tray").as_bool(), some(false))
+    assert_eq(field(native, "hotkey_error").as_str(), some(""))
+    let launches = field(r, "launch").to_json().expect("json")
+    assert(
+        launches.contains("\"kind\":\"open\"")
+            && launches.contains("\"path\":\"Welcome.md\"")
+            && launches.contains("\"same_vault\":true"),
+        launches,
+    )
+    assert(launches.contains("\"kind\":\"new_note\""))
+    assert(!launches.contains("capture"), "the capture window is shown by main, not by the page")
+    let second = ok_of(call(app, request(2, "app.ready", "{{}}")))
+    assert_eq(field(second, "launch").to_json().expect("json"), "[]")
+}
+
+test "forwarded launches become events for the page" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = make_vault(dir)
+    protocol.open_vault(app, root).expect("open")
+    // Before the page has started, a forwarded launch waits and comes with `app.ready`.
+    let early = launch.from_args(some(root + "|Welcome.md"), false, false, none, "/").expect("a")
+    protocol.run_actions(app, early)
+    assert(app.events.is_empty())
+    let ready = ok_of(call(app, request(1, "app.ready", "{{}}")))
+    assert(field(ready, "launch").to_json().expect("json").contains("Welcome.md"))
+    app.events = []
+    let same = launch
+        .parse_message(
+            launch.message(
+                launch
+                    .from_args(some(root + "|Projects/a.md"), false, false, none, "/")
+                    .expect("a"),
+            ),
+        )
+        .expect("m")
+    protocol.run_actions(app, same)
+    assert_eq(app.events.len(), 1)
+    assert(
+        app.events[0].contains("\"event\":\"app.launch\"")
+            && app.events[0].contains("\"same_vault\":true")
+            && app.events[0].contains("Projects/a.md"),
+        app.events[0],
+    )
+    app.events = []
+    protocol.run_actions(
+        app,
+        launch.from_args(some("/elsewhere/Other|x.md"), false, false, none, "/").expect("a"),
+    )
+    assert(
+        app.events[0].contains("\"same_vault\":false")
+            && app.events[0].contains("/elsewhere/Other"),
+        app.events[0],
+    )
+    app.events = []
+    protocol.run_actions(app, launch.parse_message(launch.message([])).expect("m"))
+    assert(app.events.is_empty(), "a bare second launch only shows the window")
+}
+
+test "the theme, hide and the system look answer without a window" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    ok_of(call(app, request(1, "app.theme", r#"{"dark":true}"#)))
+    assert(call(app, request(2, "app.theme", r#"{"dark":"yes"}"#)).get("error").is_some())
+    assert(call(app, request(3, "app.hide", "{{}}")).get("error").is_some(), "nothing to hide")
+    let look = ok_of(call(app, request(4, "app.system_look", "{{}}")))
+    assert(look.get("dark").is_some() && look.get("accent").is_some())
+    assert(
+        call(app, request(5, "selftest.capture", r#"{"text":"x"}"#)).get("error").is_some(),
+        "self-test only",
+    )
 }

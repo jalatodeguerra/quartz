@@ -1,0 +1,134 @@
+// Quick capture: the stamp (a fixed clock), the three formats, appending and the target setting.
+import capture
+import datetime
+import fs
+import path
+import process
+import vault
+
+fn scratch() -> str => fs.make_temp_dir("quartz-capture-").expect("a temp folder")
+
+fn open_in(dir: str) -> vault.Vault => vault.open(dir).expect("vault")
+
+fn when(y: int, mo: int, d: int, h: int, mi: int) -> float {
+    return datetime.to_unix(datetime.new(y, mo, d, h, mi, 0).expect("a date"))
+}
+
+test "the stamp is the local date and time of a fixed clock" {
+    let noon_utc = when(2026, 12, 5, 12, 0)
+    assert_eq(capture.stamp(noon_utc, 0), "2026-12-05 12:00")
+    assert_eq(capture.stamp(noon_utc, 3600), "2026-12-05 13:00")
+    assert_eq(capture.stamp(when(2026, 12, 5, 23, 30), 2 * 3600), "2026-12-06 01:30")
+    assert_eq(capture.stamp(when(2027, 1, 1, 2, 5), -5 * 3600), "2026-12-31 21:05")
+    assert_eq(capture.stamp(when(2026, 3, 9, 4, 7) + 59.0, 0), "2026-03-09 04:07")
+}
+
+test "the three formats" {
+    let at = "2026-12-05 14:07"
+    assert_eq(capture.entry("buy milk", "plain", at).expect("e"), "buy milk")
+    assert_eq(capture.entry("buy milk", "list", at).expect("e"), "- buy milk")
+    assert_eq(
+        capture.entry("buy milk", "timestamped", at).expect("e"),
+        "- buy milk (2026-12-05 14:07)",
+    )
+    assert_eq(
+        capture.entry("  spaced  \n\n", "timestamped", at).expect("e"),
+        "- spaced (2026-12-05 14:07)",
+    )
+}
+
+test "a text of several lines is one entry" {
+    let at = "2026-12-05 14:07"
+    assert_eq(
+        capture.entry("first\nsecond\r\n\nthird", "timestamped", at).expect("e"),
+        "- first\n  second\n  third (2026-12-05 14:07)",
+    )
+    assert_eq(capture.entry("a\nb", "list", at).expect("e"), "- a\n  b")
+    assert_eq(capture.entry("a\n\nb", "plain", at).expect("e"), "a\n\nb")
+}
+
+test "nothing to capture, or an unknown format, is an error" {
+    assert(capture.entry("", "plain", "x").is_err())
+    assert(capture.entry(" \n\t", "timestamped", "x").is_err())
+    assert(capture.entry("a", "fancy", "x").is_err())
+}
+
+test "appending keeps the note and its line ending" {
+    assert_eq(capture.append_text("", "- a"), "- a\n")
+    assert_eq(capture.append_text("# Inbox\n", "- a"), "# Inbox\n- a\n")
+    assert_eq(capture.append_text("# Inbox", "- a"), "# Inbox\n- a\n")
+    assert_eq(
+        capture.append_text("# Inbox\r\n- x\r\n", "- a\n  b"),
+        "# Inbox\r\n- x\r\n- a\r\n  b\r\n",
+    )
+    assert_eq(capture.append_text("one\r\ntwo", "- a"), "one\r\ntwo\r\n- a\r\n")
+}
+
+test "the target setting is checked" {
+    assert_eq(capture.validate_target("Inbox.md").expect("t"), "Inbox.md")
+    assert_eq(capture.validate_target("Inbox").expect("t"), "Inbox.md")
+    assert_eq(capture.validate_target(" Journal\\Capture ").expect("t"), "Journal/Capture.md")
+    assert_eq(capture.validate_target("a/b/c.md").expect("t"), "a/b/c.md")
+    for bad in [
+        "",
+        "  ",
+        "../x.md",
+        "/abs.md",
+        ".hidden.md",
+        "a/.git/x.md",
+        "a:b.md",
+        "CON.md",
+        "x/*.md",
+        "a//b.md",
+    ] {
+        assert(capture.validate_target(bad).is_err(), "accepted: {bad}")
+    }
+}
+
+test "a capture creates the note, then appends" {
+    let dir = scratch()
+    let v = open_in(dir)
+    let first = capture.append(v, "Inbox.md", "- one (2026-12-05 14:07)").expect("append")
+    assert(first.created)
+    assert_eq(first.path, "Inbox.md")
+    assert_eq(fs.read(path.join(dir, "Inbox.md")).expect("read"), "- one (2026-12-05 14:07)\n")
+    let second = capture.append(v, "Inbox.md", "- two").expect("append")
+    assert(!second.created)
+    assert_eq(
+        fs.read(path.join(dir, "Inbox.md")).expect("read"),
+        "- one (2026-12-05 14:07)\n- two\n",
+    )
+    assert_eq(second.text, "- one (2026-12-05 14:07)\n- two\n")
+    let _ = fs.remove_tree(dir)
+}
+
+test "a capture into a folder makes the folder" {
+    let dir = scratch()
+    let v = open_in(dir)
+    let out = capture.append(v, "Journal/Capture", "x").expect("append")
+    assert_eq(out.path, "Journal/Capture.md")
+    assert_eq(fs.read(path.join(dir, "Journal/Capture.md")).expect("read"), "x\n")
+    let _ = fs.remove_tree(dir)
+}
+
+test "an existing note that does not end in a line end is continued on a new line" {
+    let dir = scratch()
+    fs.write(path.join(dir, "Inbox.md"), "# Inbox\n- old").expect("write")
+    let v = open_in(dir)
+    capture.append(v, "Inbox.md", "- new").expect("append")
+    assert_eq(fs.read(path.join(dir, "Inbox.md")).expect("read"), "# Inbox\n- old\n- new\n")
+    let _ = fs.remove_tree(dir)
+}
+
+test "a capture never goes through a link out of the vault" {
+    let dir = scratch()
+    let outside = scratch()
+    let v = open_in(dir)
+    if process.run("ln", ["-s", outside, path.join(dir, "Out")]).is_err() {
+        return
+    }
+    assert(capture.append(v, "Out/x.md", "boo").is_err())
+    assert(!fs.exists(path.join(outside, "x.md")))
+    let _ = fs.remove_tree(dir)
+    let _ = fs.remove_tree(outside)
+}

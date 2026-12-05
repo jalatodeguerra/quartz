@@ -5,11 +5,21 @@
 //   colibri run . -- --ui=some/folder   another UI folder (default: the package's ui folder)
 //   colibri run . -- --selftest         headless-friendly check on a temporary copy of the sample vault:
 //                                       prints QUARTZ OK and exits 0
+//   colibri run . -- --open="<vault>|<note>"   open that note (of that vault)
+//   colibri run . -- --new-note         a new note in the open vault
+//   colibri run . -- --capture          the quick-capture window
+//
+// Only one Quartz runs at a time: a second launch hands its arguments (or just "come forward") to the
+// running one and ends (launch.colibri, shell/src/instance.rs). The taskbar jump list starts Quartz with
+// these arguments. `--selftest-instance` is the self-test that waits for such a forwarded `--open`
+// (tools/instance-check.sh).
 //
 // The default UI folder and the sample vault are found in the package folder (`os.program_dir`);
 // `--ui=` and `--vault=` paths are taken from the current folder.
 import args
+import config
 import fs
+import launch
 import os
 import path
 import protocol
@@ -41,6 +51,9 @@ fn pump(win: shell.Window, app: protocol.App) {
         protocol.poll_scripts(app)
         protocol.index_step(app)
         protocol.poll_links(app)
+        protocol.poll_instance(app)
+        protocol.poll_native(app)
+        protocol.poll_jumplist(app)
         while !app.events.is_empty() {
             win.send(app.events.remove(0)) or print("send failed")
         }
@@ -65,8 +78,26 @@ fn judge(win: shell.Window, app: protocol.App) {
 }
 
 fn main() -> Result[()] {
-    args.check(["selftest"], ["ui", "vault"])?
-    let selftest = args.flag("selftest")
+    args.check(["selftest", "selftest-instance", "new-note", "capture"], ["ui", "vault", "open"])?
+    let instance_mode = args.flag("selftest-instance")
+    let selftest = args.flag("selftest") || instance_mode
+
+    // What this launch asks for. When Quartz is already running it does that and this process ends.
+    let actions = launch.from_args(
+        args.value("open"),
+        args.flag("new-note"),
+        args.flag("capture"),
+        args.value("vault"),
+        os.cwd()?,
+    )?
+    let own_instance = !selftest || instance_mode
+    if own_instance {
+        let message = launch.message(actions)
+        if shell.forward_to_running(config.config_dir(), message) {
+            print("Quartz is already running: handed over to it")
+            os.exit(0)
+        }
+    }
 
     // The self-test must not touch the real config: use a throw-away folder unless one is given.
     let mut scratch: str? = none
@@ -96,7 +127,14 @@ fn main() -> Result[()] {
         vault_arg = some(absolute(v)?)
     }
 
-    if selftest {
+    // An `--open` of another vault starts with that vault (the note opens once the page is up).
+    for a in actions {
+        if a.kind == "open" && a.vault != "" && vault_arg.is_none() {
+            vault_arg = some(a.vault)
+        }
+    }
+
+    if selftest && !instance_mode {
         let source = vault_arg or path.join(home, "sample-vault")
         let dir = fs.make_temp_dir("quartz-selftest-vault-")?
         copy = some(dir)
@@ -107,11 +145,33 @@ fn main() -> Result[()] {
 
     let app = protocol.new_app(selftest)
     app.live = true
+    app.native = own_instance
+    if instance_mode {
+        app.selftest_mode = "instance"
+    }
     protocol.boot(app, vault_arg)
+    protocol.set_startup(app, actions)
 
+    if own_instance {
+        let listened = shell.Instance.listen(config.config_dir())
+        if let ok(inst) = listened {
+            app.instance = some(inst)
+        } else if let err(e) = listened {
+            print("single instance is not available: {e}")
+        }
+    }
     let win = shell.Window.open("Quartz", ui, 1200, 780)?
     app.window = some(win)
     protocol.announce_vault_root(app)
+    protocol.start_native(app)
+    for a in actions {
+        if a.kind == "capture" {
+            protocol.open_capture(app)
+        }
+    }
+    if own_instance {
+        print("launch: {shell.launch_info()}")
+    }
     let p = go pump(win, app)
     if !selftest {
         p.join()

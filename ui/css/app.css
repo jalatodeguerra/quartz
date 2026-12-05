@@ -470,3 +470,13 @@ button.hover-title:hover { background: var(--hover); color: var(--acc); }
 .ul-row .bl-ctx { flex: 1 1 auto; min-width: 0; }
 .ul-link { flex: 0 0 auto; margin: 2px 2px 0 0; height: 22px; padding: 0 8px; border-radius: 5px; border: 1px solid var(--border); font-size: 11.5px; font-weight: 600; color: var(--acc); }
 .ul-link:hover { background: var(--acc-soft); border-color: var(--acc); }
+
+/* Settings: the hotkey recorder and the text input of the capture section. */
+.hkwrap { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.hkwrap .hk { min-width: 120px; text-align: center; padding: 4px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); font-family: var(--mono); font-size: 12.5px; color: var(--soft); }
+.hkwrap .hk.recording { border-color: var(--acc); color: var(--acc); }
+.hk-status { flex-basis: 100%; text-align: right; font-size: 12.5px; color: var(--danger); }
+.hk-status:empty { display: none; }
+.hkwrap .btn { padding: 3px 10px; font-size: 12.5px; }
+.srow .txt { width: 220px; height: 30px; padding: 0 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--input); color: var(--text); font-family: var(--mono); font-size: 12.5px; }
+.srow .txt:focus-visible { outline: 2px solid var(--acc); outline-offset: 0; }

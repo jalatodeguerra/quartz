@@ -2,8 +2,10 @@
 //
 // `<config dir>/config.json` is `{"settings": Settings, "recent": [{"path", "name", "opened_at"}]}`.
 // Reading it never fails: a missing or damaged file means the defaults and an empty list.
+import capture
 import fsutil
 import fs
+import hotkey
 import json
 import os
 import path
@@ -17,6 +19,7 @@ const MAX_CODE_TIMEOUT = 60
 
 /// The global settings. The field names are the keys the page uses.
 struct Settings {
+    /// "dark", "light", or "system" (follows Windows' light or dark mode, live).
     theme: str = "dark"
     font_size: int = 16
     open_last_vault: bool = true
@@ -30,6 +33,16 @@ struct Settings {
     code_timeout: int = 5
     /// Whether code may write notes through `vault.write`.
     code_allow_write: bool = true
+    /// Use the Windows accent colour for the app's accent (Windows only; the page ignores it elsewhere).
+    use_windows_accent: bool = false
+    /// Closing the main window hides it in the tray instead of quitting (while the tray icon exists).
+    close_to_tray: bool = false
+    /// The global hotkey of the quick-capture window, in the form `hotkey.normalize` writes; "" is off.
+    capture_hotkey: str = "Ctrl+Alt+Space"
+    /// The note the capture is appended to (vault-relative, created when missing).
+    capture_target: str = "Inbox.md"
+    /// "plain", "list" or "timestamped" (capture.colibri).
+    capture_format: str = "timestamped"
 }
 
 /// One entry of the recent list, as stored.
@@ -91,6 +104,11 @@ const KEYS = [
     "update_links_on_rename",
     "code_timeout",
     "code_allow_write",
+    "use_windows_accent",
+    "close_to_tray",
+    "capture_hotkey",
+    "capture_target",
+    "capture_format",
 ]
 
 /// `settings` with `key` set to `value`. Unknown keys, values of the wrong type and values out of
@@ -98,9 +116,11 @@ const KEYS = [
 pub fn apply(settings: Settings, key: str, value: json.Value) -> Result[Settings] {
     let mut s = settings
     if key == "theme" {
-        let theme = value.as_str() or return err(error("`theme` must be \"dark\" or \"light\""))
-        if theme != "dark" && theme != "light" {
-            return err(error("`theme` must be \"dark\" or \"light\", not \"{theme}\""))
+        let theme = value.as_str() or {
+            return err(error("`theme` must be \"dark\", \"light\" or \"system\""))
+        }
+        if theme != "dark" && theme != "light" && theme != "system" {
+            return err(error("`theme` must be \"dark\", \"light\" or \"system\", not \"{theme}\""))
         }
         s.theme = theme
     } else if key == "font_size" {
@@ -142,9 +162,40 @@ pub fn apply(settings: Settings, key: str, value: json.Value) -> Result[Settings
         }
         s.code_timeout = n
     } else if key == "code_allow_write" {
-        s.code_allow_write = value.as_bool() or return err(
-            error("`code_allow_write` must be true or false"),
-        )
+        s.code_allow_write = value.as_bool() or {
+            return err(error("`code_allow_write` must be true or false"))
+        }
+    } else if key == "use_windows_accent" {
+        s.use_windows_accent = value.as_bool() or {
+            return err(error("`use_windows_accent` must be true or false"))
+        }
+    } else if key == "close_to_tray" {
+        s.close_to_tray = value.as_bool() or {
+            return err(error("`close_to_tray` must be true or false"))
+        }
+    } else if key == "capture_hotkey" {
+        let text = value.as_str() or {
+            return err(error("`capture_hotkey` must be text like \"Ctrl+Alt+Space\""))
+        }
+        // The empty text turns the hotkey off.
+        s.capture_hotkey = if text.trim() == "" { "" } else { hotkey.normalize(text)? }
+    } else if key == "capture_target" {
+        let text = value.as_str() or {
+            return err(error("`capture_target` must be a note path like \"Inbox.md\""))
+        }
+        s.capture_target = capture.validate_target(text)?
+    } else if key == "capture_format" {
+        let text = value.as_str() or {
+            return err(error("`capture_format` must be \"plain\", \"list\" or \"timestamped\""))
+        }
+        if !capture.FORMATS.contains(text) {
+            return err(
+                error(
+                    "`capture_format` must be \"plain\", \"list\" or \"timestamped\", not \"{text}\"",
+                ),
+            )
+        }
+        s.capture_format = text
     } else {
         return err(error("unknown setting `{key}` (known: {KEYS.join(", ")})"))
     }

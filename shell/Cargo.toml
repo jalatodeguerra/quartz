@@ -14,6 +14,13 @@ wry = "0.58"
 rfd = { version = "0.18", default-features = false, features = ["gtk3"] }
 # File system events for the vault watcher.
 notify = "9"
+# The notification-area icon and its menu, and the hotkey that works in every program. Both need the
+# thread of the event loop (they are made there, see `run_ui`); where the system has no place for them (a
+# Linux desktop without a tray, a Wayland session) they report an error and the app goes on without.
+tray-icon = "0.28"
+global-hotkey = "0.11"
+# Decodes the icon in shell/assets (RGBA for the window and the tray).
+png = "0.18"
 
 # What the embedded Colibri (the Runner) needs besides the runtime: the standard library for the scripts
 # in notes, and the parser for the console's entries. Binding crates may only name `colibri-runtime`
@@ -27,3 +34,19 @@ colibri-syntax = { path = "../.engine/colibri/crates/colibri-syntax" }
 colibri-lsp = { path = "../.engine/colibri/crates/colibri-lsp" }
 lsp-server = "0.7"
 serde_json = "1"
+
+# Windows only: the AppUserModelID, the dark title bar, the accent colour and the jump list (winint.rs).
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Storage_EnhancedStorage",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Registry",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }

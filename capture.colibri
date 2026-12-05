@@ -1,0 +1,136 @@
+// Quick capture: what is written to the capture note, and how. The page (capture.html) only sends the
+// text; the format, the stamp and the append are here, so the tests can fix the clock (`stamp` takes the
+// time) and look at the exact text.
+//
+//   plain         the text as typed, on a line of its own
+//   list          `- text`
+//   timestamped   `- text (2026-12-05 14:07)`   (the default)
+//
+// A text of several lines (Shift+Enter) stays one entry: in the list formats its other lines are
+// indented by two spaces so that they belong to the item, and the stamp ends the last one.
+import datetime
+import fs
+import fileops
+import path
+import vault
+
+/// The formats the setting `capture_format` takes.
+pub const FORMATS = ["plain", "list", "timestamped"]
+
+/// The note the capture goes to when the setting says nothing else (in the vault's top folder).
+pub const DEFAULT_TARGET = "Inbox.md"
+
+/// The local date and time of `unix` (seconds since 1970 UTC) for a clock `tz` seconds east of UTC:
+/// `2026-12-05 14:07`.
+pub fn stamp(unix: float, tz: int) -> str {
+    let at = datetime.with_offset(datetime.from_unix(unix), tz)
+    return datetime.format(at, "%Y-%m-%d %H:%M")
+}
+
+/// Checks the setting `capture_target`: a note of the vault (`Inbox.md`, `Journal/Capture.md`; `.md` is
+/// added when left out), nothing hidden, no `..`. The result is the path that is stored.
+pub fn validate_target(target: str) -> Result[str] {
+    let t = target.trim()
+    if t == "" {
+        return err(error("the capture note is empty; use a path like `Inbox.md`"))
+    }
+    let rel = fileops.with_md(t.replace("\\", "/"))
+    fileops.check_visible(rel)?
+    let parts = rel.split("/")
+    // The same rules as for any note name, part by part (no `:`, no `*`, no reserved Windows names).
+    let mut i = 0
+    while i < parts.len() {
+        let name = if i == parts.len() - 1 { parts[i] } else { parts[i] + ".md" }
+        fileops.validate_name(name).context("the capture note `{rel}` is not a valid path")?
+        i += 1
+    }
+    return ok(rel)
+}
+
+/// The text of one capture as it is appended, without the end of line. Gives an error for text that
+/// is empty. `at` is the stamp (`stamp(...)`), used by the `timestamped` format only.
+pub fn entry(text: str, format: str, at: str) -> Result[str] {
+    let clean = text.replace("\r\n", "\n").trim()
+    if clean == "" {
+        return err(error("there is nothing to capture"))
+    }
+    if format == "plain" {
+        return ok(clean)
+    }
+    if format != "list" && format != "timestamped" {
+        return err(error("unknown capture format `{format}`"))
+    }
+    let lines = clean.split("\n").filter(fn(l) => l.trim() != "")
+    let mut out = ""
+    let mut i = 0
+    while i < lines.len() {
+        let line = lines[i].trim_end()
+        if i == 0 {
+            out += "- " + line
+        } else {
+            out += "\n  " + line.trim_start()
+        }
+        i += 1
+    }
+    if format == "timestamped" {
+        out += " ({at})"
+    }
+    return ok(out)
+}
+
+/// `existing` with `entry` as a new last line. A note that does not end with a line end gets one first;
+/// the line ending of the note (`\r\n` or `\n`) is kept; the result always ends with one.
+pub fn append_text(existing: str, entry: str) -> str {
+    let nl = if existing.contains("\r\n") { "\r\n" } else { "\n" }
+    let line = entry.replace("\n", nl)
+    if existing == "" {
+        return line + nl
+    }
+    if existing.ends_with("\n") {
+        return existing + line + nl
+    }
+    return existing + nl + line + nl
+}
+
+/// What `append` did.
+pub struct Appended {
+    path: str
+    /// The whole note as written.
+    text: str
+    mtime: float
+    /// The note did not exist: it was made.
+    created: bool
+}
+
+/// How often the append starts over when the note changed under it.
+const TRIES = 3
+
+/// Adds `entry` to the end of the note `target` of the vault (made, with its folders, when it is not
+/// there). It goes through `fileops.write_note` with the modification time of the text it read, so a
+/// note that someone else saved in between is never overwritten: the append starts again from the new
+/// text.
+pub fn append(v: vault.Vault, target: str, entry: str) -> Result[Appended] {
+    let rel = validate_target(target)?
+    let full = path.join(path.from_native(v.path), rel)
+    let mut tries = 0
+    while tries < TRIES {
+        tries += 1
+        let mut existing = ""
+        let mut mtime = 0.0
+        let mut created = true
+        if fs.stat_follow(full).is_ok() {
+            let note = vault.read_note(v, rel)?
+            existing = note.text
+            mtime = note.mtime
+            created = false
+        } else if rel.contains("/") {
+            fileops.prepare_folder(v, rel)?
+        }
+        let next = append_text(existing, entry)
+        let out = fileops.write_note(v, rel, next, mtime)?
+        if !out.conflict {
+            return ok(Appended { path: rel, text: next, mtime: out.mtime, created: created })
+        }
+    }
+    return err(error("`{rel}` keeps changing; the capture was not saved"))
+}

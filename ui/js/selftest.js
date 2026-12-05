@@ -9,6 +9,7 @@ import { evaluate, runSource, showConsole, clearConsole, consoleText, consoleRun
 import { openFile } from "./tabs.js";
 import { goBack, goForward } from "./history.js";
 import { doRename, doMove, doTrash } from "./fileops.js";
+import { applyTheme, resolvedTheme } from "./theme.js";
 
 const $ = (sel) => document.querySelector(sel);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -17,9 +18,14 @@ function assert(cond, message) {
   if (!cond) throw new Error(message);
 }
 
-export async function runSelftest({ note }) {
+export async function runSelftest({ note, mode }) {
   let result;
   try {
+    if (mode === "instance") {
+      result = await instanceFlow();
+      await finish(result);
+      return;
+    }
     // 1. App shell is up and the tree lists the note.
     await waitFor(() => !$("#shell").hidden, "the app shell");
     const row = await waitFor(() => $(`#left .tnode[data-path="${note}"]`) || (revealFolders(note), null), "the tree entry for " + note);
@@ -72,15 +78,105 @@ export async function runSelftest({ note }) {
 
     // 12. Batch A: hover preview, unlinked mentions, the vault health report.
     await hoverHealth();
+
+    // 13. Windows integration: Tab in the real WebView, the theme and the quick-capture window.
+    await tabKey();
+    await systemTheme();
+    await quickCapture();
     result = { ok: true, detail: "ui selftest passed" };
   } catch (e) {
     result = { ok: false, detail: String(e && e.message ? e.message : e) };
   }
+  await finish(result);
+}
+
+async function finish(result) {
   try {
     await request("selftest.done", result);
   } catch (e) {
     /* backend is gone already */
   }
+}
+
+/**
+ * `--selftest-instance`: the app was started, and the script (tools/instance-check.sh) launches a second one with
+ * `--open="<vault>|Formatting.md"`. The first must show that note in a tab, as the page of a real launch would.
+ */
+async function instanceFlow() {
+  try {
+    await waitFor(() => !$("#shell").hidden, "the app shell");
+    await waitFor(() => state.active === "Formatting.md" && $('.tab.active[data-path="Formatting.md"]'), "the second launch's note, Formatting.md, to open in a tab", 25000);
+    await waitFor(() => currentText().includes("# Formatting"), "Formatting.md to show in the editor");
+    return { ok: true, detail: "a second launch opened Formatting.md in the running instance" };
+  } catch (e) {
+    return { ok: false, detail: String(e && e.message ? e.message : e) };
+  }
+}
+
+/** Tab types an indent in the editor of the real WebView (CodeMirror's own handling, in any note, with no selection). */
+async function tabKey() {
+  await openFile("Welcome.md");
+  await waitFor(() => shownPath() === "Welcome.md", "Welcome.md");
+  const v = shownView();
+  const end = v.state.doc.length;
+  v.dispatch({ changes: { from: end, insert: "\n\nplain words" }, selection: { anchor: end + 13 } });
+  const before = currentText();
+  v.contentDOM.focus();
+  v.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", code: "Tab", keyCode: 9, bubbles: true, cancelable: true }));
+  assert(currentText() !== before, "Tab with no selection should type an indent, the text is unchanged");
+  assert(currentText().endsWith("plain words\t") || /plain words\s+$/.test(currentText()), "the indent should come at the cursor: " + JSON.stringify(currentText().slice(-20)));
+  // With a selection it indents the line (the way that already worked).
+  const len = v.state.doc.length;
+  v.dispatch({ selection: { anchor: len - 11, head: len } });
+  const sel = currentText();
+  v.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", code: "Tab", keyCode: 9, bubbles: true, cancelable: true }));
+  assert(currentText() !== sel, "Tab with a selection should indent");
+  v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: before.slice(0, end) } });
+}
+
+/** The theme setting "system" resolves to a theme, and the page follows when the setting changes. */
+async function systemTheme() {
+  const dataTheme = () => document.documentElement.dataset.theme;
+  await request("settings.set", { key: "theme", value: "light" }).then((s) => { state.settings = s; applyTheme(); });
+  assert(dataTheme() === "light", "light theme, got " + dataTheme());
+  state.settings = await request("settings.set", { key: "theme", value: "system" });
+  applyTheme();
+  const expected = resolvedTheme();
+  assert(dataTheme() === expected && (expected === "dark" || expected === "light"), "system theme resolves to dark or light, got " + dataTheme());
+  const bad = await request("settings.set", { key: "theme", value: "sepia" }).then(() => null, (e) => e.message);
+  assert(bad && /theme/.test(bad), "an unknown theme is refused: " + bad);
+  state.settings = await request("settings.set", { key: "theme", value: "dark" });
+  applyTheme();
+  assert(dataTheme() === "dark", "back to dark");
+}
+
+/**
+ * The quick-capture window of the shell, for real: a second window with its own page opens, types and saves by itself
+ * (selftest.capture), and the text lands in Inbox.md through the normal write path. Run twice: the note is made, then
+ * appended to, and where it is open in a tab the tab shows the new line.
+ */
+async function quickCapture() {
+  const status = () => request("selftest.capture_status", {});
+  const textOf = (path) => request("note.read", { path }).then((n) => n.text, () => "");
+  const once = async (text, saved) => {
+    await request("selftest.capture", { text });
+    let s;
+    await waitFor(() => { status().then((x) => { s = x; }); return s && s.saved === saved; }, "the capture window to save " + JSON.stringify(text), 20000);
+    await waitFor(() => { status().then((x) => { s = x; }); return s && !s.visible; }, "the capture window to close after saving", 5000);
+  };
+  const stamped = (text) => new RegExp("(^|\\n)- " + text + " \\(\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}\\)\\n$");
+  const start = await textOf("Inbox.md"); // the sample vault has no Inbox.md, so the first capture makes it
+  await once("selftest capture one", 1);
+  let text = await textOf("Inbox.md");
+  assert(text.startsWith(start) && stamped("selftest capture one").test(text), "Inbox.md after the first capture: " + JSON.stringify(text));
+  await waitFor(() => $('#left .tnode[data-path="Inbox.md"]') || (revealFolders("Inbox.md"), null), "Inbox.md in the tree");
+  openFile("Inbox.md");
+  await waitFor(() => shownPath() === "Inbox.md" && currentText().includes("selftest capture one"), "Inbox.md in the editor");
+  await once("selftest capture two", 2);
+  text = await textOf("Inbox.md");
+  assert(stamped("selftest capture two").test(text) && text.includes("selftest capture one"), "Inbox.md after the second capture: " + JSON.stringify(text));
+  await waitFor(() => currentText().includes("selftest capture two"), "the open tab to show the captured line (note.changed)");
+  assert(!isDirty(), "the captured line is not an unsaved edit");
 }
 
 /**
