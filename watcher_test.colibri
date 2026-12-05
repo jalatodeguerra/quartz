@@ -1,0 +1,66 @@
+// The Rust file watcher on a scratch folder (inotify / ReadDirectoryChangesW for real).
+import fs
+import json
+import path
+import shell
+import time
+
+/// Collects batches for `seconds`, as a map of path -> structural.
+fn gather(w: shell.Watcher, seconds: float) -> Map[str, bool] {
+    return (go gather_co(w, seconds)).join()
+}
+
+/// `wait_real` must run in a coroutine, and in a test `wait` is a fake clock.
+fn gather_co(w: shell.Watcher, seconds: float) -> Map[str, bool] {
+    let seen = Map[str, bool]()
+    let start = time.now()
+    while time.now() - start < seconds {
+        while let some(text) = w.poll() {
+            for item in json.parse(text).expect("batch JSON").as_list().expect("a list") {
+                let p = (item.get("path") or json.Value.null()).as_str().expect("path")
+                let s = (item.get("structural") or json.Value.null()).as_bool().expect("structural")
+                seen[p] = s || seen.get_or(p, false)
+            }
+        }
+        wait_real(0.05)
+    }
+    return seen
+}
+
+test "the watcher reports changes, coalesced, and ignores dot folders and temp files" {
+    let root = fs.make_temp_dir("quartz-watch-").expect("temp")
+    defer fs.remove_tree(root).expect("cleanup")
+    fs.create_dir(path.join(root, "Sub")).expect("dir")
+    fs.create_dir(path.join(root, ".colibri")).expect("dir")
+    fs.write(path.join(root, "old.md"), "old").expect("write")
+    let w = shell.Watcher.start(root).expect("start")
+    assert(shell.Watcher.start(path.join(root, "nope")).is_err())
+    assert(shell.Watcher.start(path.join(root, "old.md")).is_err())
+
+    // Ours to ignore.
+    fs.write(path.join(root, ".colibri/workspace.json"), "{{}}").expect("write")
+    fs.write(path.join(root, "old.md.quartz-tmp"), "tmp").expect("write")
+    fs.write(path.join(root, "Sub/x.md.quartz-tmp"), "tmp").expect("write")
+    let quiet = gather(w, 0.6)
+    assert(quiet.is_empty(), "ignored paths were reported: {quiet.keys()}")
+
+    // A burst of changes is one batch with each path once.
+    fs.write(path.join(root, "Sub/new.md"), "n").expect("write")
+    fs.write(path.join(root, "old.md"), "old2").expect("write")
+    fs.write(path.join(root, "old.md"), "old3").expect("write")
+    fs.rename(path.join(root, "Sub/new.md"), path.join(root, "Sub/renamed.md")).expect("rename")
+    let seen = gather(w, 1.0)
+    assert(seen.contains_key("old.md"), "old.md missing from {seen.keys()}")
+    assert(seen.contains_key("Sub/renamed.md"), "Sub/renamed.md missing from {seen.keys()}")
+    assert_eq(seen.get_or("Sub/renamed.md", false), true)
+    assert(!seen.contains_key(".colibri/workspace.json"))
+
+    // A folder made later is watched too; removing is structural.
+    fs.create_dir(path.join(root, "Later")).expect("dir")
+    let made = gather(w, 0.6)
+    assert_eq(made.get_or("Later", false), true)
+    fs.write(path.join(root, "Later/deep.md"), "d").expect("write")
+    assert(gather(w, 0.8).contains_key("Later/deep.md"))
+    fs.remove(path.join(root, "old.md")).expect("rm")
+    assert_eq(gather(w, 0.8).get_or("old.md", false), true)
+}

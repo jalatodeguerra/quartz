@@ -98,7 +98,7 @@ test "app.ready on a clean config" {
     let (app, dir) = fresh(false)
     defer fs.remove_tree(dir).expect("cleanup")
     let r = field(call(app, request(0, "app.ready", "{{}}")), "ok")
-    assert_eq(field(r, "version").as_str(), some("0.2.0"))
+    assert_eq(field(r, "version").as_str(), some("0.3.0"))
     assert_eq(field(field(r, "settings"), "theme").as_str(), some("dark"))
     assert_eq(field(r, "recent").len(), 0)
     assert(field(r, "vault").is_null())

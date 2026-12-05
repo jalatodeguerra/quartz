@@ -7,20 +7,39 @@
 // Colibri to page, through `window.quartz.receive(text)`:
 //     {"id": 7, "ok": <result>}                                   the answer to a request
 //     {"id": 7, "error": "what went wrong"}                       ... when it failed
-//     {"event": "name", "data": {...}}                            unsolicited (none yet; see `event`)
+//     {"event": "name", "data": {...}}                            unsolicited (see `event`)
 //
-// Methods: app.ready, app.pick_folder, vault.open, vault.close, vault.tree, note.read,
-// settings.set, workspace.save, recent.remove, selftest.done. An unknown method, a missing or wrong
-// parameter, or a failing handler all end in an `error` answer; nothing here panics on bad input.
+// Methods: app.ready, app.pick_folder, vault.open, vault.close, vault.tree, note.read, note.write,
+// note.create, folder.create, entry.rename, entry.move, entry.trash, entry.reveal, settings.set,
+// workspace.save, recent.remove, selftest.done and (self-test only) selftest.touch. An unknown
+// method, a missing or wrong parameter, or a failing handler all end in an `error` answer; nothing
+// here panics on bad input. All paths are vault-relative with `/` (vault.validate_rel), and the
+// ones that change something may not name a hidden entry (a part that starts with `.`).
+//
+//   note.write {path, text, base_mtime}  -> {mtime}, or {conflict: true, disk_text, mtime} when the
+//                                           file changed since `base_mtime` (nothing is written)
+//   note.create {folder, name?, text?}   -> {path, mtime, tree}   (`.md` added, `name N.md` if taken)
+//   folder.create {parent, name?}        -> {path, tree}
+//   entry.rename {path, new_name}        -> {path, tree}   (a note keeps its `.md`)
+//   entry.move {path, to_folder}         -> {path, tree}
+//   entry.trash {path}                   -> {tree}         (moved to `<vault>/.trash/<path>`)
+//   entry.reveal {path}                  -> null           (shows it in the system's file manager)
+//
+// Events, sent when someone else changes the vault (the watcher, see `poll_watcher`):
+//   note.changed {path, text?, mtime}    a .md/.txt file changed; `text` is left out above 5 MB
+//   tree.changed {tree}                  files or folders came, went or moved
+import changes
 import config
+import fileops
 import fs
 import json
 import path
+import process
 import shell
 import time
 import vault
 
-pub const VERSION = "0.2.0"
+pub const VERSION = "0.3.0"
 
 /// What the self-test asks of the page: open this note.
 const SELFTEST_NOTE = "Welcome.md"
@@ -39,6 +58,15 @@ pub class App {
     done_detail: str
     /// Events waiting to be sent to the page (see `event`).
     events: List[str]
+    /// True when the app talks to the system for real: it watches the open vault and starts the
+    /// file manager. The tests leave it off.
+    live: bool
+    /// Watches the open vault (only when `live`).
+    watcher: shell.Watcher?
+    /// The notes this app wrote or already announced, by modification time (changes.colibri).
+    writes: changes.Own
+    /// The tree last given to the page, as JSON text: `tree.changed` is sent when it differs.
+    last_tree: str
 }
 
 /// A new app state from the saved config.
@@ -53,6 +81,10 @@ pub fn new_app(selftest: bool) -> App {
         done_ok: false,
         done_detail: "",
         events: [],
+        live: false,
+        watcher: none,
+        writes: changes.new_own(),
+        last_tree: "",
     }
 }
 
@@ -106,8 +138,42 @@ fn need_vault(app: App) -> Result[vault.Vault] {
     )
 }
 
+fn opt_str_param(params: json.Value, key: str) -> Result[str?] {
+    let v = params.get(key) or {
+        return ok(none)
+    }
+    if v.is_null() {
+        return ok(none)
+    }
+    return ok(
+        some(
+            v.as_str() or {
+                return err(error("parameter `{key}` must be a string"))
+            },
+        ),
+    )
+}
+
 fn save_config(app: App) -> Result[()] {
     return config.save(config.Config { settings: app.settings, recent: app.recent })
+}
+
+/// The tree of the vault as JSON text (empty when it cannot be listed).
+fn tree_text(v: vault.Vault) -> str {
+    let tree = vault.tree(v.path) or {
+        return ""
+    }
+    return vault.nodes_value(tree).to_json() or ""
+}
+
+/// An `ok` result with a fresh `tree` next to `entries`. The page gets this tree, so it is the one
+/// `tree.changed` is compared with.
+fn with_tree(app: App, v: vault.Vault, entries: List[(str, json.Value)]) -> Result[json.Value] {
+    let nodes = vault.nodes_value(vault.tree(v.path)?)
+    app.last_tree = nodes.to_json() or ""
+    let all = entries
+    all.push(("tree", nodes))
+    return ok(object(all))
 }
 
 fn vault_value(v: vault.Vault) -> Result[json.Value] {
@@ -136,6 +202,9 @@ pub fn open_vault(app: App, p: str) -> Result[vault.Vault] {
     }
     let v = vault.open(p)?
     app.current = some(v)
+    app.writes = changes.new_own()
+    app.last_tree = tree_text(v)
+    start_watching(app, v)
     app.recent = config.recent_add(app.recent, p, time.unix())
     // The vault is open even when the list cannot be saved.
     save_config(app) or |e| {
@@ -161,6 +230,58 @@ pub fn boot(app: App, vault_arg: str?) {
         if let err(e) = open_vault(app, last) {
             print("cannot open the last vault `{last}`: {e}")
         }
+    }
+}
+
+/// Starts watching the vault (when `live`), in place of the vault watched before.
+fn start_watching(app: App, v: vault.Vault) {
+    app.watcher = none
+    if !app.live {
+        return
+    }
+    let w = shell.Watcher.start(path.from_native(v.path)) or |e| {
+        print("cannot watch the vault: {e}")
+        return
+    }
+    app.watcher = some(w)
+}
+
+/// Turns one batch of the watcher into events for the page: `tree.changed` when the tree is not
+/// the one the page has, `note.changed` for each note somebody else wrote.
+pub fn apply_batch(app: App, text: str) {
+    let v = app.current or {
+        return
+    }
+    let batch = changes.parse_batch(text) or |e| {
+        print("bad watcher batch: {e}")
+        return
+    }
+    let out = changes.collect(app.writes, path.from_native(v.path), batch)
+    if out.tree_dirty {
+        let now = tree_text(v)
+        if now != "" && now != app.last_tree {
+            app.last_tree = now
+            push_event(app, "tree.changed", "{{\"tree\":" + now + "}}")
+        }
+    }
+    for n in out.notes {
+        let m = Map[str, json.Value]()
+        m["path"] = json.Value.str(n.path)
+        if let some(t) = n.text {
+            m["text"] = json.Value.str(t)
+        }
+        m["mtime"] = json.Value.float(n.mtime)
+        push_event(app, "note.changed", json.Value.map(m).to_json() or "{{}}")
+    }
+}
+
+/// Takes the batches the watcher has ready (never waits); the pump calls it on every turn.
+pub fn poll_watcher(app: App) {
+    let w = app.watcher or {
+        return
+    }
+    while let some(text) = w.poll() {
+        apply_batch(app, text)
     }
 }
 
@@ -225,6 +346,66 @@ fn selftest_done(app: App, params: json.Value) -> Result[json.Value] {
     return ok(json.Value.null())
 }
 
+/// After a rename or a move: the notes at the new place are the app's own doing, and nothing is
+/// left at the old one.
+fn moved(app: App, v: vault.Vault, from: str, to: str) {
+    if from == to {
+        return
+    }
+    changes.forget_below(app.writes, from)
+    changes.remember_tree(app.writes, path.from_native(v.path), to)
+}
+
+fn float_param(params: json.Value, key: str) -> Result[float] {
+    let v = params.get(key) or {
+        return err(error("missing parameter `{key}`"))
+    }
+    return ok(
+        v.as_float() or {
+            return err(error("parameter `{key}` must be a number"))
+        },
+    )
+}
+
+/// Keeps the file manager's process until it ends: a `Child` that is dropped is killed, and
+/// Explorer returns at once (usually with status 1, which is not a failure) while others stay.
+fn reap(child: process.Child) {
+    while true {
+        match child.try_wait() {
+            ok(none) => {}
+            _        => return
+        }
+        wait_real(0.2)
+    }
+}
+
+fn reveal(app: App, v: vault.Vault, rel: str) -> Result[json.Value] {
+    let (program, argv) = fileops.reveal_command(v, rel)?
+    if app.live {
+        let child = process.spawn(program, argv).context("cannot start `{program}`")?
+        let _ = go reap(child)
+    }
+    return ok(json.Value.null())
+}
+
+/// Writes a file behind the app's back, for the self-test: no own-write bookkeeping, so the
+/// watcher reports it. The modification time is moved on when it would equal the one the app knows.
+fn selftest_touch(app: App, params: json.Value) -> Result[json.Value] {
+    if !app.selftest {
+        return err(error("not in self-test mode"))
+    }
+    let v = need_vault(app)?
+    let rel = vault.validate_rel(str_param(params, "path")?)?
+    let text = str_param(params, "text")?
+    let full = path.join(path.from_native(v.path), rel)
+    fs.write(full, text)?
+    let info = fs.stat_follow(full)?
+    if changes.is_known(app.writes, rel, info.modified) {
+        fs.set_modified(full, info.modified + 2.0)?
+    }
+    return ok(json.Value.null())
+}
+
 /// Runs the method; the error of a failing one becomes the `error` answer.
 fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
     if method == "app.ready" {
@@ -237,6 +418,7 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         return vault_value(v)
     } else if method == "vault.close" {
         app.current = none
+        app.watcher = none
         return ok(json.Value.null())
     } else if method == "vault.tree" {
         let v = need_vault(app)?
@@ -245,6 +427,64 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         let v = need_vault(app)?
         let note = vault.read_note(v, str_param(params, "path")?)?
         return to_value(note)
+    } else if method == "note.write" {
+        let v = need_vault(app)?
+        let rel = str_param(params, "path")?
+        let text = str_param(params, "text")?
+        let base = float_param(params, "base_mtime")?
+        let out = fileops.write_note(v, rel, text, base)?
+        if out.conflict {
+            return ok(
+                object(
+                    [
+                        ("conflict", json.Value.bool(true)),
+                        ("disk_text", json.Value.str(out.disk_text)),
+                        ("mtime", json.Value.float(out.mtime)),
+                    ],
+                ),
+            )
+        }
+        changes.remember(app.writes, rel, out.mtime)
+        return ok(object([("mtime", json.Value.float(out.mtime))]))
+    } else if method == "note.create" {
+        let v = need_vault(app)?
+        let folder = opt_str_param(params, "folder")? or ""
+        let text = opt_str_param(params, "text")? or ""
+        let made = fileops.create_note(v, folder, opt_str_param(params, "name")?, text)?
+        changes.remember(app.writes, made.path, made.mtime)
+        return with_tree(
+            app,
+            v,
+            [("path", json.Value.str(made.path)), ("mtime", json.Value.float(made.mtime))],
+        )
+    } else if method == "folder.create" {
+        let v = need_vault(app)?
+        let parent = opt_str_param(params, "parent")? or ""
+        let made = fileops.create_folder(v, parent, opt_str_param(params, "name")?)?
+        return with_tree(app, v, [("path", json.Value.str(made))])
+    } else if method == "entry.rename" {
+        let v = need_vault(app)?
+        let rel = str_param(params, "path")?
+        let to = fileops.rename(v, rel, str_param(params, "new_name")?)?
+        moved(app, v, rel, to)
+        return with_tree(app, v, [("path", json.Value.str(to))])
+    } else if method == "entry.move" {
+        let v = need_vault(app)?
+        let rel = str_param(params, "path")?
+        let to = fileops.move_to(v, rel, opt_str_param(params, "to_folder")? or "")?
+        moved(app, v, rel, to)
+        return with_tree(app, v, [("path", json.Value.str(to))])
+    } else if method == "entry.trash" {
+        let v = need_vault(app)?
+        let rel = str_param(params, "path")?
+        fileops.trash(v, rel)?
+        changes.forget_below(app.writes, rel)
+        return with_tree(app, v, [])
+    } else if method == "entry.reveal" {
+        let v = need_vault(app)?
+        return reveal(app, v, str_param(params, "path")?)
+    } else if method == "selftest.touch" {
+        return selftest_touch(app, params)
     } else if method == "settings.set" {
         return set_setting(app, params)
     } else if method == "workspace.save" {

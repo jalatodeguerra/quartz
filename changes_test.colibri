@@ -1,0 +1,155 @@
+// Which watcher reports are news: own-write suppression and the batch reader, on a scratch folder.
+import changes
+import fs
+import path
+
+fn scratch() -> str => fs.make_temp_dir("quartz-test-").expect("a temp folder")
+
+fn put(root: str, rel: str, text: str) {
+    let file = path.join(root, rel)
+    fs.create_dir(path.parent(file) or ".").expect("folder")
+    fs.write(file, text).expect("write")
+}
+
+fn mtime(root: str, rel: str) -> float => fs.stat(path.join(root, rel)).expect("stat").modified
+
+fn ch(p: str, structural: bool) -> changes.Change => changes.Change {
+    path: p,
+    structural: structural,
+}
+
+test "the own-write table compares modification times" {
+    let o = changes.new_own()
+    assert(!changes.is_known(o, "a.md", 5.0))
+    changes.remember(o, "a.md", 5.0)
+    assert(changes.is_known(o, "a.md", 5.0))
+    assert(changes.is_known(o, "a.md", 5.0000000001), "a float that went through JSON")
+    assert(!changes.is_known(o, "a.md", 5.5))
+    assert(!changes.is_known(o, "b.md", 5.0))
+    changes.remember(o, "a.md", 7.0)
+    assert(!changes.is_known(o, "a.md", 5.0))
+    changes.remember(o, "d/x.md", 1.0)
+    changes.remember(o, "d/y.md", 1.0)
+    changes.remember(o, "dd/z.md", 1.0)
+    changes.forget_below(o, "d")
+    assert(!changes.is_known(o, "d/x.md", 1.0))
+    assert(!changes.is_known(o, "d/y.md", 1.0))
+    assert(changes.is_known(o, "dd/z.md", 1.0), "a folder with a similar name stays")
+    assert(changes.is_known(o, "a.md", 7.0))
+    changes.forget(o, "a.md")
+    assert(!changes.is_known(o, "a.md", 7.0))
+}
+
+test "batches are read, bad ones refused" {
+    let got = changes
+        .parse_batch(
+            r#"[{"path":"a.md","structural":true},{"path":"d/é.txt","structural":false},{"path":""}]"#,
+        )
+        .expect("batch")
+    assert_eq(got.len(), 3)
+    assert_eq(got[0].path, "a.md")
+    assert(got[0].structural)
+    assert_eq(got[1].path, "d/é.txt")
+    assert(!got[1].structural)
+    assert(!got[2].structural)
+    assert_eq(changes.parse_batch("[]").expect("empty").len(), 0)
+    for bad in ["", "{{}}", "[1]", r#"[{"structural":true}]"#, "nope"] {
+        assert(changes.parse_batch(bad).is_err(), bad)
+    }
+}
+
+test "only notes are watched for text" {
+    assert(changes.is_note("a.md"))
+    assert(changes.is_note("d/A.MD"))
+    assert(changes.is_note("x.txt"))
+    assert(!changes.is_note("pic.png"))
+    assert(!changes.is_note("noext"))
+    assert(!changes.is_note("md"))
+}
+
+test "an own write is not announced, someone else's is, once" {
+    let root = scratch()
+    defer fs.remove_tree(root).expect("cleanup")
+    put(root, "mine.md", "m")
+    put(root, "theirs.md", "t")
+    let o = changes.new_own()
+    changes.remember(o, "mine.md", mtime(root, "mine.md"))
+
+    let out = changes.collect(o, root, [ch("mine.md", false), ch("theirs.md", false)])
+    assert(!out.tree_dirty)
+    assert_eq(out.notes.len(), 1)
+    assert_eq(out.notes[0].path, "theirs.md")
+    assert_eq(out.notes[0].text, some("t"))
+    assert_eq(out.notes[0].mtime, mtime(root, "theirs.md"))
+
+    // The same event again is not news: the time is known now.
+    assert_eq(changes.collect(o, root, [ch("theirs.md", false)]).notes.len(), 0)
+    // A later change by someone else is, and so is a change of our own file by someone else.
+    put(root, "theirs.md", "t2")
+    fs.set_modified(path.join(root, "theirs.md"), mtime(root, "theirs.md") + 10.0).expect("touch")
+    put(root, "mine.md", "m2")
+    fs.set_modified(path.join(root, "mine.md"), mtime(root, "mine.md") + 10.0).expect("touch")
+    let again = changes.collect(o, root, [ch("mine.md", false), ch("theirs.md", false)])
+    assert_eq(
+        again.notes.map(fn(n) => (n.path, n.text)),
+        [("mine.md", some("m2")), ("theirs.md", some("t2"))],
+    )
+}
+
+test "structural changes dirty the tree; gone, other and big files are handled" {
+    let root = scratch()
+    defer fs.remove_tree(root).expect("cleanup")
+    put(root, "pic.png", "x")
+    put(root, "d/n.md", "n")
+    fs.write_bytes(path.join(root, "bin.md"), Bytes([255, 254])).expect("bin")
+    fs.write(path.join(root, "big.md"), "x".repeat(changes.MAX_TEXT_BYTES + 1)).expect("big")
+    let o = changes.new_own()
+    changes.remember(o, "gone.md", 1.0)
+
+    let out = changes.collect(
+        o,
+        root,
+        [
+            ch("pic.png", true),
+            ch("d", true),
+            ch("gone.md", true),
+            ch("d/n.md", false),
+            ch("bin.md", false),
+            ch("big.md", false),
+        ],
+    )
+    assert(out.tree_dirty)
+    assert(!changes.is_known(o, "gone.md", 1.0), "a deleted note is forgotten")
+    assert_eq(out.notes.map(fn(n) => n.path), ["d/n.md", "bin.md", "big.md"])
+    assert_eq(out.notes[0].text, some("n"))
+    assert(out.notes[1].text.is_none(), "not UTF-8")
+    assert(out.notes[2].text.is_none(), "over 5 MB")
+
+    // Only content changes, and the lost-events marker.
+    assert(!changes.collect(o, root, [ch("pic.png", false)]).tree_dirty)
+    assert(changes.collect(o, root, [ch("", true)]).tree_dirty)
+    assert(changes.collect(o, root, [ch("", false)]).tree_dirty)
+}
+
+test "renamed and moved notes are the app's own doing" {
+    let root = scratch()
+    defer fs.remove_tree(root).expect("cleanup")
+    put(root, "Folder/a.md", "a")
+    put(root, "Folder/sub/b.txt", "b")
+    put(root, "Folder/pic.png", "p")
+    put(root, "c.md", "c")
+    let o = changes.new_own()
+    changes.remember_tree(o, root, "Folder")
+    changes.remember_tree(o, root, "c.md")
+    assert(changes.is_known(o, "Folder/a.md", mtime(root, "Folder/a.md")))
+    assert(changes.is_known(o, "Folder/sub/b.txt", mtime(root, "Folder/sub/b.txt")))
+    assert(changes.is_known(o, "c.md", mtime(root, "c.md")))
+    assert(!changes.is_known(o, "Folder/pic.png", mtime(root, "Folder/pic.png")))
+    let out = changes.collect(
+        o,
+        root,
+        [ch("Folder/a.md", true), ch("Folder/sub/b.txt", true), ch("c.md", true)],
+    )
+    assert(out.tree_dirty)
+    assert_eq(out.notes.len(), 0)
+}

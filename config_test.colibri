@@ -111,7 +111,7 @@ test "the config round trips through the file, and a damaged file gives defaults
     config
         .save(config.Config { settings: s, recent: [entry("/v/a", 1.5), entry("/v/b", 2.5)] })
         .expect("save")
-    assert(!fs.exists(path.join(cfg, "config.json.tmp")), "no temp file is left")
+    assert(!fs.exists(path.join(cfg, "config.json.quartz-tmp")), "no temp file is left")
     let back = config.load()
     assert_eq(back.settings, s)
     assert_eq(back.recent.map(fn(x) => x.path), ["/v/a", "/v/b"])

@@ -1,0 +1,165 @@
+// Telling the page about changes made behind its back. The Rust watcher (shell.Watcher) reports
+// batches of paths that changed; this module decides which of them are news. The app's own writes
+// are not: it remembers the modification time of each note it wrote (`Own`), and a change whose
+// file has that time now is its own echo. The page is told the same note only once per
+// modification time, so a burst of events for one save is one `note.changed`.
+//
+// Batch text from the watcher: `[{"path": "a/b.md", "structural": true}, ...]`, paths relative to
+// the vault with `/`; `""` means events were lost (look at everything).
+import fs
+import json
+import path
+
+/// Notes bigger than this are announced without their text.
+pub const MAX_TEXT_BYTES = 5 * 1024 * 1024
+
+/// All the text sent in one batch stays under this; later notes of the batch go without text.
+const MAX_BATCH_BYTES = 16 * 1024 * 1024
+
+/// Two modification times closer than this are the same one (they went through JSON).
+const SAME_TIME = 0.000001
+
+/// The modification time last seen for each note path (written by the app or announced to the page).
+pub class Own {
+    mtimes: Map[str, float]
+}
+
+pub fn new_own() -> Own => Own { mtimes: Map[str, float]() }
+
+pub fn remember(o: Own, rel: str, mtime: float) {
+    o.mtimes[rel] = mtime
+}
+
+pub fn forget(o: Own, rel: str) {
+    let _ = o.mtimes.remove(rel)
+}
+
+/// Forgets `rel` and, when it was a folder, everything below it.
+pub fn forget_below(o: Own, rel: str) {
+    for k in o.mtimes.keys() {
+        if k == rel || k.starts_with(rel + "/") {
+            let _ = o.mtimes.remove(k)
+        }
+    }
+}
+
+/// Whether `mtime` is the time remembered for `rel`.
+pub fn is_known(o: Own, rel: str, mtime: float) -> bool {
+    let seen = o.mtimes.get(rel) or {
+        return false
+    }
+    return (seen - mtime).abs() < SAME_TIME
+}
+
+/// Whether the page shows this kind of file as text that can change under it.
+pub fn is_note(rel: str) -> bool {
+    let ext = (path.ext(rel) or "").to_lower()
+    return ext == "md" || ext == "txt"
+}
+
+/// Remembers the modification time of the note `rel` and of every note below it when it is a
+/// folder (after a rename or a move: the files are the app's own doing).
+pub fn remember_tree(o: Own, root: str, rel: str) {
+    let full = path.join(root, rel)
+    let info = fs.stat(full) or {
+        return
+    }
+    if info.kind == "dir" {
+        let below = fs.walk(full) or {
+            return
+        }
+        for sub in below {
+            let child = rel + "/" + sub
+            if is_note(child) {
+                if let ok(i) = fs.stat_follow(path.join(root, child)) {
+                    if i.kind == "file" {
+                        remember(o, child, i.modified)
+                    }
+                }
+            }
+        }
+    } else if is_note(rel) {
+        remember(o, rel, info.modified)
+    }
+}
+
+/// One path of a batch.
+pub struct Change {
+    path: str
+    structural: bool
+}
+
+/// Reads a batch of the watcher.
+pub fn parse_batch(text: str) -> Result[List[Change]] {
+    let doc = json.parse(text)?
+    let items = doc.as_list() or {
+        return err(error("a watcher batch must be a list"))
+    }
+    let out: List[Change] = []
+    for item in items {
+        let p = (item.get("path") or json.Value.null()).as_str() or {
+            return err(error("a change has no `path`"))
+        }
+        let structural = (item.get("structural") or json.Value.null()).as_bool() or false
+        out.push(Change { path: p, structural: structural })
+    }
+    return ok(out)
+}
+
+/// A note that changed on disk and was not the app's doing. `text` is none for a note that is too
+/// big (or too much for one batch).
+pub struct Changed {
+    path: str
+    mtime: float
+    text: str?
+}
+
+/// What a batch means for the page.
+pub struct Outcome {
+    /// Files or folders came or went: the tree must be looked at again.
+    tree_dirty: bool
+    notes: List[Changed]
+}
+
+/// Works out what the page must be told about a batch. `root` is the vault folder. Notes that are
+/// gone are forgotten; notes with a time already known (own writes, repeated events) are skipped
+/// and the others are remembered, so each change is announced once.
+pub fn collect(o: Own, root: str, batch: List[Change]) -> Outcome {
+    let mut dirty = false
+    let notes: List[Changed] = []
+    let mut sent = 0
+    for c in batch {
+        if c.path == "" {
+            dirty = true
+            continue
+        }
+        if c.structural {
+            dirty = true
+        }
+        if !is_note(c.path) {
+            continue
+        }
+        let full = path.join(root, c.path)
+        let info = fs.stat_follow(full) or {
+            forget(o, c.path)
+            continue
+        }
+        if info.kind != "file" {
+            continue
+        }
+        if is_known(o, c.path, info.modified) {
+            continue
+        }
+        let mut text: str? = none
+        if info.size <= MAX_TEXT_BYTES && sent + info.size <= MAX_BATCH_BYTES {
+            // A file that is not UTF-8 text, or that vanished again, is announced without text.
+            if let ok(t) = fs.read(full) {
+                text = some(t)
+                sent += info.size
+            }
+        }
+        remember(o, c.path, info.modified)
+        notes.push(Changed { path: c.path, mtime: info.modified, text: text })
+    }
+    return Outcome { tree_dirty: dirty, notes: notes }
+}

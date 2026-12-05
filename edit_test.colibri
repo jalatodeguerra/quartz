@@ -1,0 +1,334 @@
+// The editing methods through the request dispatch, and the events for outside changes. No window,
+// no watcher (the tests feed batches by hand); QUARTZ_CONFIG_DIR points at a scratch folder.
+import fs
+import json
+import os
+import path
+import protocol
+
+fn fresh(selftest: bool) -> (protocol.App, str, str) {
+    let dir = fs.make_temp_dir("quartz-test-").expect("temp")
+    os.set_env("QUARTZ_CONFIG_DIR", path.join(dir, "cfg"))
+    let root = path.join(dir, "Vault")
+    fs.create_dir(path.join(root, "Projects")).expect("dirs")
+    fs.write(path.join(root, "Welcome.md"), "Welcome").expect("note")
+    let app = protocol.new_app(selftest)
+    protocol.open_vault(app, root).expect("open")
+    return (app, dir, root)
+}
+
+fn call(app: protocol.App, method: str, params: str) -> json.Value {
+    let text = "{{\"id\":1,\"method\":\"{method}\",\"params\":" + params + "}}"
+    return json.parse(protocol.handle(app, text)).expect("the answer is JSON")
+}
+
+fn field(v: json.Value, key: str) -> json.Value => v.get(key) or json.Value.null()
+
+fn ok_of(a: json.Value) -> json.Value {
+    let why = field(a, "error").as_str() or ""
+    assert(a.get("error").is_none(), "unexpected error: {why}")
+    return field(a, "ok")
+}
+
+/// Parameters of `note.write`.
+fn write_params(rel: str, text: str, base: float) -> str {
+    let b = json.encode(base).expect("json")
+    return "{{\"path\":\"{rel}\",\"text\":\"{text}\",\"base_mtime\":{b}}}"
+}
+
+fn names(tree: json.Value) -> List[str] {
+    return (tree.as_list() or []).map(fn(n) => field(n, "name").as_str() or "")
+}
+
+fn events(app: protocol.App) -> List[json.Value] {
+    let out = app.events.map(fn(e) => json.parse(e).expect("event JSON"))
+    app.events.clear()
+    return out
+}
+
+test "note.write saves, detects conflicts and creates" {
+    let (app, dir, root) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let read = ok_of(call(app, "note.read", r#"{"path":"Welcome.md"}"#))
+    let base = field(read, "mtime").as_float().expect("mtime")
+
+    let w = ok_of(call(app, "note.write", write_params("Welcome.md", "edited", base)))
+    assert(w.get("conflict").is_none())
+    assert_eq(fs.read(path.join(root, "Welcome.md")).expect("read"), "edited")
+    let mtime = field(w, "mtime").as_float().expect("mtime")
+    assert_eq(mtime, fs.stat(path.join(root, "Welcome.md")).expect("stat").modified)
+
+    // The base from the first read is stale now.
+    let c = ok_of(call(app, "note.write", write_params("Welcome.md", "late", base)))
+    assert_eq(field(c, "conflict").as_bool(), some(true))
+    assert_eq(field(c, "disk_text").as_str(), some("edited"))
+    assert_eq(fs.read(path.join(root, "Welcome.md")).expect("read"), "edited")
+
+    // A new file: base_mtime 0.
+    let n = ok_of(
+        call(app, "note.write", r#"{"path":"Projects/new.md","text":"hi","base_mtime":0}"#),
+    )
+    assert(field(n, "mtime").as_float().expect("mtime") > 0.0)
+    let again = ok_of(
+        call(app, "note.write", r#"{"path":"Projects/new.md","text":"x","base_mtime":0}"#),
+    )
+    assert_eq(field(again, "conflict").as_bool(), some(true))
+
+    // Wrong parameters.
+    for p in [
+        r#"{"path":"a.md","text":"x"}"#,
+        r#"{"path":"a.md","base_mtime":0}"#,
+        r#"{"text":"x","base_mtime":0}"#,
+        r#"{"path":"a.md","text":"x","base_mtime":"0"}"#,
+        r#"{"path":"a.md","text":5,"base_mtime":0}"#,
+    ] {
+        assert(call(app, "note.write", p).get("error").is_some(), p)
+    }
+}
+
+test "note.create, folder.create and the tree they return" {
+    let (app, dir, root) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let a = ok_of(call(app, "note.create", r#"{"folder":"","name":null}"#))
+    assert_eq(field(a, "path").as_str(), some("Untitled.md"))
+    assert(field(a, "mtime").as_float().expect("mtime") > 0.0)
+    assert(names(field(a, "tree")).contains("Untitled.md"))
+    let b = ok_of(
+        call(app, "note.create", r#"{"folder":"Projects","name":"Plan","text":"Plan body"}"#),
+    )
+    assert_eq(field(b, "path").as_str(), some("Projects/Plan.md"))
+    assert_eq(fs.read(path.join(root, "Projects/Plan.md")).expect("read"), "Plan body")
+    assert_eq(
+        field(ok_of(call(app, "note.create", "{{}}")), "path").as_str(),
+        some("Untitled 1.md"),
+    )
+    let f = ok_of(call(app, "folder.create", r#"{"parent":"","name":null}"#))
+    assert_eq(field(f, "path").as_str(), some("New folder"))
+    assert(names(field(f, "tree")).contains("New folder"))
+    assert_eq(
+        field(ok_of(call(app, "folder.create", r#"{"parent":"Projects"}"#)), "path").as_str(),
+        some("Projects/New folder"),
+    )
+    // The note just created can be written with the mtime it came with.
+    let w = ok_of(
+        call(
+            app,
+            "note.write",
+            write_params("Untitled.md", "t", field(a, "mtime").as_float().expect("mtime")),
+        ),
+    )
+    assert(w.get("conflict").is_none())
+    for p in [r#"{"folder":5}"#, r#"{"name":5}"#, r#"{"text":5}"#, r#"{"name":"a/b"}"#] {
+        assert(call(app, "note.create", p).get("error").is_some(), p)
+    }
+    assert(call(app, "folder.create", r#"{"name":"a|b"}"#).get("error").is_some())
+}
+
+test "rename, move and trash return the new tree" {
+    let (app, dir, root) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let r = ok_of(call(app, "entry.rename", r#"{"path":"Welcome.md","new_name":"Hello"}"#))
+    assert_eq(field(r, "path").as_str(), some("Hello.md"))
+    assert(names(field(r, "tree")).contains("Hello.md"))
+    assert(!names(field(r, "tree")).contains("Welcome.md"))
+    let m = ok_of(call(app, "entry.move", r#"{"path":"Hello.md","to_folder":"Projects"}"#))
+    assert_eq(field(m, "path").as_str(), some("Projects/Hello.md"))
+    let t = ok_of(call(app, "entry.trash", r#"{"path":"Projects/Hello.md"}"#))
+    assert_eq(names(field(t, "tree")), ["Projects"])
+    assert_eq(fs.read(path.join(root, ".trash/Projects/Hello.md")).expect("trashed"), "Welcome")
+    // Errors keep the files.
+    assert(
+        call(app, "entry.rename", r#"{"path":"Projects","new_name":"a/b"}"#).get("error").is_some(),
+    )
+    assert(
+        call(app, "entry.move", r#"{"path":"Projects","to_folder":"Projects"}"#)
+            .get("error")
+            .is_some(),
+    )
+    assert(call(app, "entry.trash", r#"{"path":"nothing.md"}"#).get("error").is_some())
+    assert(fs.is_dir(path.join(root, "Projects")))
+}
+
+/// Every method that takes a path or a folder, with `q` (JSON text) as the bad value.
+fn bad_calls(q: str) -> List[(str, str)] {
+    return [
+        ("note.write", "{{\"path\":{q},\"text\":\"x\",\"base_mtime\":0}}"),
+        ("note.create", "{{\"folder\":{q}}}"),
+        ("folder.create", "{{\"parent\":{q},\"name\":\"x\"}}"),
+        ("entry.rename", "{{\"path\":{q},\"new_name\":\"x\"}}"),
+        ("entry.move", "{{\"path\":{q},\"to_folder\":\"\"}}"),
+        ("entry.move", "{{\"path\":\"Welcome.md\",\"to_folder\":{q}}}"),
+        ("entry.trash", "{{\"path\":{q}}}"),
+        ("entry.reveal", "{{\"path\":{q}}}"),
+    ]
+}
+
+test "every new method refuses paths that leave the vault, and needs a vault" {
+    let (app, dir, root) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let outside = path.join(dir, "outside.md")
+    fs.write(outside, "keep").expect("outside")
+    let bad = [
+        "../outside.md",
+        "/etc/passwd",
+        "C:/x.md",
+        "a\\b.md",
+        "Projects/../../outside.md",
+        ".colibri/workspace.json",
+        ".trash/x",
+        "a//b",
+        "Projects/",
+    ]
+    for p in bad {
+        for (method, params) in bad_calls(json.encode(p).expect("json")) {
+            assert(call(app, method, params).get("error").is_some(), "{method} accepted `{p}`")
+        }
+    }
+    // An empty path names nothing; an empty folder is the vault itself, where those methods work.
+    for (method, params) in bad_calls("\"\"") {
+        let a = call(app, method, params)
+        if method == "note.create"
+            || method == "folder.create"
+            || params.contains("\"Welcome.md\"") {
+            assert(a.get("error").is_none(), "{method} refused the vault folder")
+        } else {
+            assert(a.get("error").is_some(), "{method} accepted an empty path")
+        }
+    }
+    assert_eq(fs.read(outside).expect("read"), "keep")
+    assert_eq(fs.read(path.join(root, "Welcome.md")).expect("read"), "Welcome")
+    assert(!fs.exists(path.join(root, "x.md")))
+
+    // No vault open.
+    protocol.handle(app, r#"{"id":2,"method":"vault.close","params":{}}"#)
+    for m in [
+        "note.write",
+        "note.create",
+        "folder.create",
+        "entry.rename",
+        "entry.move",
+        "entry.trash",
+        "entry.reveal",
+    ] {
+        let a = call(
+            app,
+            m,
+            r#"{"path":"a.md","text":"","base_mtime":0,"new_name":"b","to_folder":"","parent":"","folder":""}"#,
+        )
+        assert(field(a, "error").as_str().expect("an error").contains("no vault"), m)
+    }
+}
+
+test "entry.reveal checks the path and does not start anything in tests" {
+    let (app, dir, root) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    assert(ok_of(call(app, "entry.reveal", r#"{"path":"Welcome.md"}"#)).is_null())
+    assert(call(app, "entry.reveal", r#"{"path":"missing.md"}"#).get("error").is_some())
+}
+
+test "own writes and own operations are not announced; the tree event is sent only when it differs" {
+    let (app, dir, root) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    // What the watcher would say after the app's own save, create, rename and trash.
+    let read = ok_of(call(app, "note.read", r#"{"path":"Welcome.md"}"#))
+    ok_of(
+        call(
+            app,
+            "note.write",
+            write_params("Welcome.md", "mine", field(read, "mtime").as_float().expect("mtime")),
+        ),
+    )
+    ok_of(call(app, "note.create", r#"{"folder":"Projects","name":"Made","text":"m"}"#))
+    ok_of(call(app, "entry.rename", r#"{"path":"Projects/Made.md","new_name":"Moved"}"#))
+    protocol.apply_batch(
+        app,
+        r#"[{"path":"Welcome.md","structural":true},{"path":"Projects/Made.md","structural":true},{"path":"Projects/Moved.md","structural":true},{"path":"Projects","structural":false}]"#,
+    )
+    assert_eq(events(app).len(), 0)
+
+    // Somebody else adds a note and edits another: both events, tree first.
+    fs.write(path.join(root, "Projects/Other.md"), "o").expect("outside write")
+    fs.write(path.join(root, "Welcome.md"), "changed outside").expect("outside write")
+    fs
+        .set_modified(
+            path.join(root, "Welcome.md"),
+            fs.stat(path.join(root, "Welcome.md")).expect("stat").modified + 10.0,
+        )
+        .expect("touch")
+    protocol.apply_batch(
+        app,
+        r#"[{"path":"Projects/Other.md","structural":true},{"path":"Welcome.md","structural":false}]"#,
+    )
+    let evs = events(app)
+    assert_eq(
+        evs.map(fn(e) => field(e, "event").as_str() or ""),
+        ["tree.changed", "note.changed", "note.changed"],
+    )
+    assert(names(field(field(evs[0], "data"), "tree")).contains("Projects"))
+    assert_eq(field(field(evs[1], "data"), "path").as_str(), some("Projects/Other.md"))
+    assert_eq(field(field(evs[1], "data"), "text").as_str(), some("o"))
+    assert_eq(field(field(evs[2], "data"), "path").as_str(), some("Welcome.md"))
+    assert_eq(field(field(evs[2], "data"), "text").as_str(), some("changed outside"))
+    assert(field(field(evs[2], "data"), "mtime").as_float().expect("mtime") > 0.0)
+
+    // The same report again: nothing new. A deletion: the tree only.
+    protocol.apply_batch(
+        app,
+        r#"[{"path":"Projects/Other.md","structural":true},{"path":"Welcome.md","structural":false}]"#,
+    )
+    assert_eq(events(app).len(), 0)
+    fs.remove(path.join(root, "Projects/Other.md")).expect("rm")
+    protocol.apply_batch(app, r#"[{"path":"Projects/Other.md","structural":true}]"#)
+    let gone = events(app)
+    assert_eq(gone.map(fn(e) => field(e, "event").as_str() or ""), ["tree.changed"])
+    // After the app trashes a note the tree is the page's already: no event.
+    ok_of(call(app, "entry.trash", r#"{"path":"Projects/Moved.md"}"#))
+    protocol.apply_batch(app, r#"[{"path":"Projects/Moved.md","structural":true}]"#)
+    assert_eq(events(app).len(), 0)
+    // Junk batches and a closed vault are ignored.
+    protocol.apply_batch(app, "not json")
+    protocol.apply_batch(app, "{{}}")
+    protocol.handle(app, r#"{"id":3,"method":"vault.close","params":{}}"#)
+    protocol.apply_batch(app, r#"[{"path":"a.md","structural":true}]"#)
+    assert_eq(events(app).len(), 0)
+}
+
+test "selftest.touch writes behind the app's back, only in the self-test" {
+    let (plain, dir1, root1) = fresh(false)
+    defer fs.remove_tree(dir1).expect("cleanup")
+    assert(
+        call(plain, "selftest.touch", r#"{"path":"Welcome.md","text":"x"}"#).get("error").is_some(),
+    )
+    assert_eq(fs.read(path.join(root1, "Welcome.md")).expect("read"), "Welcome")
+
+    let (app, dir, root) = fresh(true)
+    defer fs.remove_tree(dir).expect("cleanup")
+    // Our own save first, so the touch has a time to differ from.
+    let read = ok_of(call(app, "note.read", r#"{"path":"Welcome.md"}"#))
+    ok_of(
+        call(
+            app,
+            "note.write",
+            write_params("Welcome.md", "mine", field(read, "mtime").as_float().expect("mtime")),
+        ),
+    )
+    assert(
+        ok_of(call(app, "selftest.touch", r#"{"path":"Welcome.md","text":"outside"}"#)).is_null(),
+    )
+    assert_eq(fs.read(path.join(root, "Welcome.md")).expect("read"), "outside")
+    protocol.apply_batch(app, r#"[{"path":"Welcome.md","structural":false}]"#)
+    let evs = events(app)
+    assert_eq(evs.len(), 1)
+    assert_eq(field(field(evs[0], "data"), "text").as_str(), some("outside"))
+    for p in [
+        r#"{"path":"../x.md","text":"x"}"#,
+        r#"{"path":"a.md"}"#,
+        r#"{"text":"x"}"#,
+        r#"{"path":"/abs.md","text":"x"}"#,
+    ] {
+        assert(call(app, "selftest.touch", p).get("error").is_some(), p)
+    }
+    // A new file works too.
+    assert(ok_of(call(app, "selftest.touch", r#"{"path":"Projects/t.md","text":"new"}"#)).is_null())
+    assert_eq(fs.read(path.join(root, "Projects/t.md")).expect("read"), "new")
+}

@@ -134,7 +134,10 @@ test "the workspace round trips, and bad ones are refused" {
     }
     vault.save_workspace(v, ws).expect("save")
     assert_eq(vault.load_workspace(v), some(ws))
-    assert(!fs.exists(path.join(root, ".colibri/workspace.json.tmp")), "no temp file is left")
+    assert(
+        !fs.exists(path.join(root, ".colibri/workspace.json.quartz-tmp")),
+        "no temp file is left",
+    )
     let doc = json
         .parse(
             r#"{"tabs":["../x.md"],"active":null,"left_width":1,"right_width":1,"left_open":true,"right_open":true,"expanded":[]}"#,

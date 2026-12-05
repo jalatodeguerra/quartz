@@ -9,13 +9,15 @@
 //!   may be used from any thread); the UI thread then runs `window.quartz.receive("<json>")`.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use colibri_runtime as colibri;
+use notify::{EventKind, RecursiveMode, Watcher as _};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
@@ -327,9 +329,175 @@ pub fn pick_folder(cx: &mut colibri::Ctx, title: &str) -> Option<String> {
     })
 }
 
+/// How long the folder must stay quiet before a burst of changes is reported.
+const QUIET: Duration = Duration::from_millis(150);
+/// A burst that never goes quiet is reported at the latest after this long.
+const MAX_BURST: Duration = Duration::from_millis(1500);
+
+/// What happened to one path during a burst.
+#[derive(Default, Clone, Copy)]
+struct Seen {
+    /// Created, removed or renamed (the tree may look different), as opposed to only modified.
+    structural: bool,
+}
+
+/// Watches a folder and everything below it for changes made by anyone. A thread of its own
+/// coalesces bursts of file system events (a save is several: temp file, rename, ...) into batches;
+/// Colibri collects them with `poll()`, like the window's messages.
+#[colibri::export]
+pub struct Watcher {
+    /// Batches, oldest first: a JSON array `[{"path": "a/b.md", "structural": true}, ...]`.
+    batches: Receiver<String>,
+    /// Dropping it stops the notify thread, which ends the coalescing thread.
+    _watcher: notify::RecommendedWatcher,
+}
+
+#[colibri::export]
+impl Watcher {
+    /// Starts watching `root` (a native path of a folder), recursively. Paths in the batches are
+    /// relative to `root` and written with `/`. Anything inside a folder or file whose name starts
+    /// with `.` is ignored (`.colibri`, `.trash`, `.git`, ...), and so is `*.quartz-tmp`, the
+    /// temporary file of the app's own atomic writes. An `err` when the folder cannot be watched.
+    pub fn start(root: &str) -> Result<Watcher, String> {
+        let root = PathBuf::from(root);
+        if !root.is_dir() {
+            return Err(format!("`{}` is not a folder", root.display()));
+        }
+        // Event paths start with the path given to `watch`; the canonical form is a fallback.
+        let canonical = std::fs::canonicalize(&root).ok();
+        let (raw_tx, raw_rx) = mpsc::channel::<Result<notify::Event, notify::Error>>();
+        let (batch_tx, batches) = mpsc::channel::<String>();
+
+        let mut watcher = notify::recommended_watcher(move |event| {
+            let _ = raw_tx.send(event);
+        })
+        .map_err(|e| format!("cannot start the file watcher: {e}"))?;
+        watcher
+            .watch(&root, RecursiveMode::Recursive)
+            .map_err(|e| format!("cannot watch `{}`: {e}", root.display()))?;
+
+        std::thread::Builder::new()
+            .name("quartz-watch".into())
+            .spawn(move || coalesce(raw_rx, batch_tx, root, canonical))
+            .map_err(|e| format!("cannot start the watcher thread: {e}"))?;
+        Ok(Watcher { batches, _watcher: watcher })
+    }
+
+    /// The next batch of changes as the text of a JSON array, or `none` when nothing happened.
+    /// Never waits. Each entry is `{"path": "a/b.md", "structural": bool}`: `structural` is true
+    /// when the path was created, removed or renamed. A path of `""` means "events were lost,
+    /// look at everything again". Whether the path still exists is for the caller to check.
+    pub fn poll(&self) -> Option<String> {
+        self.batches.try_recv().ok()
+    }
+}
+
+/// The body of the coalescing thread: gathers events until the folder has been quiet for `QUIET`
+/// (or the burst has lasted `MAX_BURST`), then sends one batch. Ends when the watcher is dropped.
+fn coalesce(
+    raw: Receiver<Result<notify::Event, notify::Error>>,
+    out: mpsc::Sender<String>,
+    root: PathBuf,
+    canonical: Option<PathBuf>,
+) {
+    let mut pending: BTreeMap<String, Seen> = BTreeMap::new();
+    // When the oldest event of the batch arrived, and the newest.
+    let mut first = Instant::now();
+    let mut last = Instant::now();
+    loop {
+        let wait = if pending.is_empty() {
+            Duration::from_secs(3600)
+        } else {
+            QUIET.saturating_sub(last.elapsed()).max(Duration::from_millis(1))
+        };
+        let mut flush = false;
+        match raw.recv_timeout(wait) {
+            Ok(event) => {
+                let was_empty = pending.is_empty();
+                match event {
+                    Ok(event) => note_event(&mut pending, &event, &root, canonical.as_deref()),
+                    Err(_) => {
+                        pending.insert(String::new(), Seen { structural: true });
+                    }
+                }
+                if !pending.is_empty() {
+                    let now = Instant::now();
+                    if was_empty {
+                        first = now;
+                    }
+                    last = now;
+                    flush = now.duration_since(first) >= MAX_BURST;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => flush = !pending.is_empty(),
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        if flush {
+            if out.send(batch_json(&pending)).is_err() {
+                return;
+            }
+            pending.clear();
+        }
+    }
+}
+
+/// Records what one event says, leaving out the paths that are ignored.
+fn note_event(
+    pending: &mut BTreeMap<String, Seen>,
+    event: &notify::Event,
+    root: &Path,
+    canonical: Option<&Path>,
+) {
+    let structural = match event.kind {
+        EventKind::Access(_) => return,
+        EventKind::Create(_) | EventKind::Remove(_) => true,
+        EventKind::Modify(notify::event::ModifyKind::Name(_)) => true,
+        _ => false,
+    };
+    for p in &event.paths {
+        let Some(rel) = relative(p, root, canonical) else { continue };
+        let entry = pending.entry(rel).or_default();
+        entry.structural |= structural;
+    }
+}
+
+/// The `/`-separated path of `p` below `root`, or `None` for the root itself, for a path outside
+/// it, and for anything the app ignores (a dot name anywhere in it, or a `.quartz-tmp` file).
+fn relative(p: &Path, root: &Path, canonical: Option<&Path>) -> Option<String> {
+    let rest = p
+        .strip_prefix(root)
+        .ok()
+        .or_else(|| canonical.and_then(|c| p.strip_prefix(c).ok()))?;
+    let mut parts = Vec::new();
+    for component in rest.components() {
+        let Component::Normal(name) = component else { return None };
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            return None;
+        }
+        parts.push(name.into_owned());
+    }
+    let last = parts.last()?;
+    if last.ends_with(".quartz-tmp") {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn batch_json(pending: &BTreeMap<String, Seen>) -> String {
+    let items: Vec<String> = pending
+        .iter()
+        .map(|(path, seen)| {
+            format!("{{\"path\":{},\"structural\":{}}}", js_string_literal(path), seen.structural)
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
 #[colibri::module]
 fn shell(m: &mut colibri::Module<'_>) -> Result<(), colibri::Error> {
     m.add_class::<Window>()?;
+    m.add_class::<Watcher>()?;
     m.add_fn(pick_folder::export)?;
     Ok(())
 }
@@ -341,6 +509,27 @@ mod tests {
     #[test]
     fn js_literal_escapes() {
         assert_eq!(js_string_literal("a\"b\\c\n\u{2028}"), "\"a\\\"b\\\\c\\n\\u2028\"");
+    }
+
+    #[test]
+    fn watcher_paths() {
+        let root = Path::new("/v");
+        let rel = |p: &str| relative(Path::new(p), root, None);
+        assert_eq!(rel("/v/a/b.md").as_deref(), Some("a/b.md"));
+        assert_eq!(rel("/v"), None);
+        assert_eq!(rel("/other/a.md"), None);
+        assert_eq!(rel("/v/.colibri/workspace.json"), None);
+        assert_eq!(rel("/v/.trash/a.md"), None);
+        assert_eq!(rel("/v/a/.git/x"), None);
+        assert_eq!(rel("/v/a/b.md.quartz-tmp"), None);
+        assert_eq!(rel("/v/é ü.md").as_deref(), Some("é ü.md"));
+    }
+
+    #[test]
+    fn batch_is_json() {
+        let mut m = BTreeMap::new();
+        m.insert("a\"b.md".to_string(), Seen { structural: true });
+        assert_eq!(batch_json(&m), "[{\"path\":\"a\\\"b.md\",\"structural\":true}]");
     }
 
     #[test]

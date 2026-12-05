@@ -3,10 +3,14 @@
 
 export const HOTKEYS = [
   { id: "switcher", label: "Quick switcher", desc: "Open any note by name.", keys: "Ctrl+O", key: "o" },
+  { id: "save", label: "Save note", desc: "Save now (notes also save as you type).", keys: "Ctrl+S", key: "s" },
+  { id: "new-note", label: "New note", desc: "Create a note next to the current one.", keys: "Ctrl+N", key: "n" },
   { id: "close-tab", label: "Close tab", desc: "Close the current note.", keys: "Ctrl+W", key: "w" },
   { id: "left", label: "Toggle left panel", desc: "Show or hide the file tree.", keys: "Ctrl+Shift+L", key: "l", shift: true },
   { id: "right", label: "Toggle right panel", desc: "Show or hide outline and backlinks.", keys: "Ctrl+Shift+R", key: "r", shift: true },
   { id: "settings", label: "Open settings", desc: "Appearance, editor and files.", keys: "Ctrl+,", key: "," },
+  { id: "rename", label: "Rename", desc: "Rename the current note.", keys: "F2", key: null },
+  { id: "find", label: "Find in note", desc: "Search inside the current note.", keys: "Ctrl+F", key: null },
   { id: "dismiss", label: "Close dialog", desc: "Close settings or the quick switcher.", keys: "Esc", key: null },
 ];
 

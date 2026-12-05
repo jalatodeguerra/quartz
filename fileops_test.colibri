@@ -1,0 +1,349 @@
+// Saving, creating, renaming, moving and trashing, on a throw-away vault.
+import fileops
+import fs
+import os
+import path
+import process
+import vault
+
+fn scratch() -> str => fs.make_temp_dir("quartz-test-").expect("a temp folder")
+
+fn put(root: str, rel: str, text: str) {
+    let file = path.join(root, rel)
+    fs.create_dir(path.parent(file) or ".").expect("folder")
+    fs.write(file, text).expect("write")
+}
+
+fn read(root: str, rel: str) -> str => fs.read(path.join(root, rel)).expect("read")
+
+fn open(root: str) -> vault.Vault => vault.open(root).expect("open")
+
+/// Makes a symbolic link where `ln` exists (not on Windows).
+fn process_ln(target: str, link: str) -> bool {
+    if os.platform() == "windows" {
+        return false
+    }
+    let r = process.run("ln", ["-s", target, link]) or {
+        return false
+    }
+    return r.status == 0
+}
+
+fn message(e: Result[str]) -> str {
+    return match e {
+        ok(_)  => "NO ERROR"
+        err(x) => "{x}"
+    }
+}
+
+test "names: good ones are kept, bad ones are refused" {
+    assert_eq(fileops.validate_name("  Ideas 2 ").expect("ok"), "Ideas 2")
+    for n in ["a.md", "é ü", "a.b.c", "x (conflict 2026-12-05 1432).md", "a-b_c"] {
+        assert(fileops.validate_name(n).is_ok(), n)
+    }
+    let bad = [
+        "", "   ", ".hidden", "a/b", "a\\b", "a:b", "a*b", "a?b", "a\"b", "a<b", "a>b", "a|b",
+        "a\0b", "a\nb", "trailing.", "CON", "con.md", "Aux", "COM1.txt", "lpt9", ".", "..",
+    ]
+    for n in bad {
+        assert(fileops.validate_name(n).is_err(), "accepted: {n}")
+    }
+    assert(fileops.validate_name("COM0").is_ok())
+    assert(fileops.validate_name("Console").is_ok())
+    assert(fileops.validate_name("x".repeat(300)).is_err())
+}
+
+test "note.write: a normal save, a conflict, and a new file" {
+    let root = scratch()
+    defer fs.remove_tree(root).expect("cleanup")
+    put(root, "a.md", "one")
+    let v = open(root)
+    let first = vault.read_note(v, "a.md").expect("read")
+
+    let saved = fileops.write_note(v, "a.md", "two", first.mtime).expect("save")
+    assert(!saved.conflict)
+    assert_eq(read(root, "a.md"), "two")
+    assert_eq(saved.mtime, vault.read_note(v, "a.md").expect("read").mtime)
+    for name in fs.list(root).expect("list") {
+        assert(!name.ends_with(".quartz-tmp"), "a temp file is left: {name}")
+    }
+
+    // Someone else wrote since: nothing is overwritten, the page gets the disk text.
+    put(root, "a.md", "theirs")
+    fs.set_modified(path.join(root, "a.md"), first.mtime + 100.0).expect("touch")
+    let clash = fileops
+        .write_note(v, "a.md", "mine", saved.mtime)
+        .expect("conflict is not an error")
+    assert(clash.conflict)
+    assert_eq(clash.disk_text, "theirs")
+    assert_eq(read(root, "a.md"), "theirs")
+    assert(clash.mtime > saved.mtime)
+    // Writing the very text that is on disk is no conflict.
+    let same = fileops.write_note(v, "a.md", "theirs", saved.mtime).expect("same text")
+    assert(!same.conflict)
+
+    // A new file: base 0 and it must not exist.
+    let made = fileops.write_note(v, "new/deep.md", "hi", 0.0).expect("create")
+    assert(!made.conflict)
+    assert_eq(read(root, "new/deep.md"), "hi")
+    let again = fileops.write_note(v, "new/deep.md", "other", 0.0).expect("exists")
+    assert(again.conflict)
+    assert_eq(again.disk_text, "hi")
+    assert_eq(read(root, "new/deep.md"), "hi")
+
+    // Deleted meanwhile: written again.
+    fs.remove(path.join(root, "a.md")).expect("rm")
+    let back = fileops.write_note(v, "a.md", "kept", clash.mtime).expect("rewrite")
+    assert(!back.conflict)
+    assert_eq(read(root, "a.md"), "kept")
+
+    // Not a file, binary, hidden, and escapes.
+    put(root, "d/x.md", "x")
+    assert(fileops.write_note(v, "d", "t", 0.0).is_err())
+    fs.write_bytes(path.join(root, "bin.md"), Bytes([255, 254, 0])).expect("bin")
+    assert(fileops.write_note(v, "bin.md", "t", 1.0).is_err())
+}
+
+test "note.create numbers the names" {
+    let root = scratch()
+    defer fs.remove_tree(root).expect("cleanup")
+    fs.create_dir(path.join(root, "Projects")).expect("dir")
+    let v = open(root)
+    let a = fileops.create_note(v, "", none, "").expect("first")
+    assert_eq(a.path, "Untitled.md")
+    assert_eq(fileops.create_note(v, "", none, "x").expect("second").path, "Untitled 1.md")
+    assert_eq(fileops.create_note(v, "", none, "x").expect("third").path, "Untitled 2.md")
+    assert_eq(read(root, "Untitled 1.md"), "x")
+    assert_eq(
+        fileops.create_note(v, "Projects", some("Plan"), "p").expect("named").path,
+        "Projects/Plan.md",
+    )
+    assert_eq(
+        fileops.create_note(v, "Projects", some("Plan.md"), "p").expect("taken").path,
+        "Projects/Plan 1.md",
+    )
+    assert_eq(
+        fileops.create_note(v, "Projects", some("PLAN.MD"), "").expect("md normalised").path,
+        "Projects/PLAN.md",
+    )
+    assert_eq(read(root, "Projects/Plan.md"), "p")
+    assert(a.mtime > 0.0)
+    // The conflict copy name the page uses.
+    let c = fileops
+        .create_note(v, "", some("Plan (conflict 2026-12-05 1432).md"), "z")
+        .expect("conflict copy")
+    assert_eq(c.path, "Plan (conflict 2026-12-05 1432).md")
+    // Bad names and folders.
+    assert(fileops.create_note(v, "", some("a/b"), "").is_err())
+    assert(fileops.create_note(v, "", some(".md"), "").is_err())
+    assert(fileops.create_note(v, "", some(""), "").is_err())
+    assert(fileops.create_note(v, "Nope", none, "").is_err())
+    assert(fileops.create_note(v, "Untitled.md", none, "").is_err())
+}
+
+test "folder.create numbers the names" {
+    let root = scratch()
+    defer fs.remove_tree(root).expect("cleanup")
+    let v = open(root)
+    assert_eq(fileops.create_folder(v, "", none).expect("1"), "New folder")
+    assert_eq(fileops.create_folder(v, "", none).expect("2"), "New folder 1")
+    assert_eq(fileops.create_folder(v, "New folder", some("Sub")).expect("3"), "New folder/Sub")
+    assert_eq(fileops.create_folder(v, "", some("Sub")).expect("4"), "Sub")
+    assert(fs.is_dir(path.join(root, "New folder/Sub")))
+    assert(fileops.create_folder(v, "", some("a:b")).is_err())
+    assert(fileops.create_folder(v, "missing", none).is_err())
+}
+
+test "rename: validation, collisions and keeping .md" {
+    let root = scratch()
+    defer fs.remove_tree(root).expect("cleanup")
+    put(root, "a.md", "A")
+    put(root, "b.md", "B")
+    put(root, "pic.png", "P")
+    put(root, "Projects/c.md", "C")
+    put(root, "Old/inner.md", "I")
+    let v = open(root)
+
+    assert_eq(fileops.rename(v, "a.md", "Renamed").expect("md added"), "Renamed.md")
+    assert_eq(read(root, "Renamed.md"), "A")
+    assert(!fs.exists(path.join(root, "a.md")))
+    assert_eq(fileops.rename(v, "Renamed.md", "Other.md").expect("md given"), "Other.md")
+    assert_eq(fileops.rename(v, "Other.md", " Spaced ").expect("trimmed"), "Spaced.md")
+    assert_eq(fileops.rename(v, "Projects/c.md", "d").expect("in a folder"), "Projects/d.md")
+    // Not a note: no .md added. A folder neither.
+    assert_eq(fileops.rename(v, "pic.png", "photo.png").expect("other file"), "photo.png")
+    assert_eq(fileops.rename(v, "Old", "New").expect("folder"), "New")
+    assert_eq(read(root, "New/inner.md"), "I")
+    // Same name: nothing happens.
+    assert_eq(fileops.rename(v, "b.md", "b").expect("same"), "b.md")
+
+    // Collisions and bad names change nothing.
+    assert(message(fileops.rename(v, "b.md", "Spaced")).contains("exists"))
+    assert(fileops.rename(v, "b.md", "Projects").is_ok())
+    assert(fileops.rename(v, "Projects.md", "Spaced.md").is_err())
+    assert(fileops.rename(v, "Projects", "photo.png").is_err())
+    for n in ["", "a/b", "..", ".x", "a|b", "q?", "CON"] {
+        assert(fileops.rename(v, "photo.png", n).is_err(), n)
+    }
+    assert(fileops.rename(v, "missing.md", "x").is_err())
+    assert_eq(read(root, "Spaced.md"), "A")
+}
+
+test "rename: a change of case is not a collision" {
+    let root = scratch()
+    defer fs.remove_tree(root).expect("cleanup")
+    put(root, "note.md", "n")
+    put(root, "Other.md", "o")
+    let v = open(root)
+    assert_eq(fileops.rename(v, "note.md", "NOTE").expect("case only"), "NOTE.md")
+    assert_eq(read(root, "NOTE.md"), "n")
+    assert_eq(read(root, "Other.md"), "o")
+}
+
+test "move: files, folders, and the refused moves" {
+    let root = scratch()
+    defer fs.remove_tree(root).expect("cleanup")
+    put(root, "a.md", "A")
+    put(root, "Projects/Q/x.md", "X")
+    put(root, "Projects/a.md", "other a")
+    put(root, "Archive/y.md", "Y")
+    let v = open(root)
+
+    assert(message(fileops.move_to(v, "a.md", "Projects")).contains("exists"))
+    assert_eq(read(root, "a.md"), "A")
+    assert_eq(fileops.move_to(v, "a.md", "Archive").expect("move"), "Archive/a.md")
+    assert_eq(read(root, "Archive/a.md"), "A")
+    assert_eq(fileops.move_to(v, "Archive/a.md", "").expect("to the top"), "a.md")
+    assert_eq(fileops.move_to(v, "Archive", "Projects/Q").expect("folder"), "Projects/Q/Archive")
+    assert_eq(read(root, "Projects/Q/Archive/y.md"), "Y")
+    // Same folder: nothing to do.
+    assert_eq(fileops.move_to(v, "a.md", "").expect("same folder"), "a.md")
+
+    // A folder into itself or below itself.
+    assert(message(fileops.move_to(v, "Projects", "Projects")).contains("itself"))
+    assert(message(fileops.move_to(v, "Projects", "Projects/Q")).contains("itself"))
+    assert(fileops.move_to(v, "Projects", "Projects/Q/Archive").is_err())
+    // A folder whose name only starts the same is fine to move next to.
+    put(root, "Proj/z.md", "Z")
+    assert_eq(fileops.move_to(v, "Proj", "Projects").expect("prefix only"), "Projects/Proj")
+    // Targets that are not folders, or are not there.
+    assert(fileops.move_to(v, "a.md", "Projects/a.md").is_err())
+    assert(fileops.move_to(v, "a.md", "Nowhere").is_err())
+    assert(fileops.move_to(v, "nope.md", "Projects").is_err())
+}
+
+test "trash: .trash keeps the path, collisions get a number" {
+    let root = scratch()
+    defer fs.remove_tree(root).expect("cleanup")
+    put(root, "a.md", "1")
+    put(root, "Projects/a.md", "p1")
+    put(root, "Folder/inner.md", "f1")
+    let v = open(root)
+
+    assert_eq(fileops.trash(v, "a.md").expect("trash"), ".trash/a.md")
+    assert_eq(read(root, ".trash/a.md"), "1")
+    assert(!fs.exists(path.join(root, "a.md")))
+    put(root, "a.md", "2")
+    assert_eq(fileops.trash(v, "a.md").expect("second"), ".trash/a 1.md")
+    put(root, "a.md", "3")
+    assert_eq(fileops.trash(v, "a.md").expect("third"), ".trash/a 2.md")
+    assert_eq(read(root, ".trash/a 1.md"), "2")
+    assert_eq(read(root, ".trash/a 2.md"), "3")
+    // Same relative path under a folder.
+    assert_eq(fileops.trash(v, "Projects/a.md").expect("nested"), ".trash/Projects/a.md")
+    put(root, "Projects/a.md", "p2")
+    assert_eq(fileops.trash(v, "Projects/a.md").expect("nested again"), ".trash/Projects/a 1.md")
+    // A folder goes with everything in it, and its number comes after the whole name.
+    assert_eq(fileops.trash(v, "Folder").expect("folder"), ".trash/Folder")
+    assert_eq(read(root, ".trash/Folder/inner.md"), "f1")
+    put(root, "Folder/inner.md", "f2")
+    assert_eq(fileops.trash(v, "Folder").expect("folder again"), ".trash/Folder 1")
+    // A file in the trash where a later folder needs a folder.
+    put(root, "Folder/x.md", "x")
+    put(root, "Plain", "file")
+    assert_eq(fileops.trash(v, "Plain").expect("a file"), ".trash/Plain")
+    fs.create_dir(path.join(root, "Plain.d")).expect("dir")
+    put(root, "Plain/deep.md", "d")
+    assert_eq(fileops.trash(v, "Plain/deep.md").expect("under a file"), ".trash/Plain 1/deep.md")
+    // The trash is not listed in the tree.
+    let names = vault.tree(root).expect("tree").map(fn(n) => n.name)
+    assert(!names.contains(".trash"))
+    // Not there, hidden, and trash itself.
+    assert(fileops.trash(v, "missing.md").is_err())
+    assert(fileops.trash(v, ".trash").is_err())
+    assert(fileops.trash(v, ".trash/a.md").is_err())
+    assert(fileops.trash(v, ".colibri").is_err())
+}
+
+test "every path-taking operation refuses escapes and hidden entries" {
+    let root = scratch()
+    defer fs.remove_tree(root).expect("cleanup")
+    put(root, "a.md", "A")
+    put(root, ".trash/t.md", "T")
+    let v = open(root)
+    let bad = [
+        "",
+        "/",
+        "/etc/passwd",
+        "../x.md",
+        "a/../../x.md",
+        "a\\b.md",
+        "C:/x.md",
+        "C:\\x",
+        "a//b",
+        "a/",
+        ".colibri/workspace.json",
+        ".trash/t.md",
+        "x/.git/y",
+        "a\0b",
+    ]
+    for p in bad {
+        assert(fileops.write_note(v, p, "t", 0.0).is_err(), "write {p}")
+        assert(fileops.create_note(v, p, none, "").is_err() || p == "", "create folder {p}")
+        assert(fileops.create_folder(v, p, none).is_err() || p == "", "folder parent {p}")
+        assert(fileops.rename(v, p, "x").is_err(), "rename {p}")
+        assert(fileops.move_to(v, "a.md", p).is_err() || p == "", "move to {p}")
+        assert(fileops.move_to(v, p, "").is_err(), "move {p}")
+        assert(fileops.trash(v, p).is_err(), "trash {p}")
+        assert(fileops.reveal_command(v, p).is_err(), "reveal {p}")
+    }
+    assert(!fs.exists(path.join(path.parent(root) or "", "x.md")))
+    assert_eq(read(root, "a.md"), "A")
+    assert_eq(read(root, ".trash/t.md"), "T")
+}
+
+test "reveal names the program for the system" {
+    let root = scratch()
+    defer fs.remove_tree(root).expect("cleanup")
+    put(root, "Sub/a b.md", "A")
+    let v = open(root)
+    let (program, argv) = fileops.reveal_command(v, "Sub/a b.md").expect("command")
+    assert(program == "explorer" || program == "open" || program == "xdg-open")
+    assert_eq(argv.len(), if program == "open" { 2 } else { 1 })
+    let last = argv[argv.len() - 1]
+    assert(last.contains("Sub"))
+    if program == "xdg-open" {
+        assert_eq(last, path.join(root, "Sub"))
+    }
+    assert(fileops.reveal_command(v, "Sub/missing.md").is_err())
+}
+
+test "links that lead out of the vault are refused" {
+    let root = scratch()
+    let outside = scratch()
+    defer fs.remove_tree(root).expect("cleanup")
+    defer fs.remove_tree(outside).expect("cleanup")
+    put(outside, "secret.md", "S")
+    let v = open(root)
+    // No portable way to make a link from Colibri: skip where `ln` is missing.
+    let made = process_ln(path.join(outside, ""), path.join(root, "Link"))
+    if made {
+        assert(fileops.write_note(v, "Link/new.md", "x", 0.0).is_err())
+        assert(fileops.write_note(v, "Link/secret.md", "x", 1.0).is_err())
+        assert(fileops.rename(v, "Link/secret.md", "y").is_err())
+        assert(fileops.trash(v, "Link/secret.md").is_err())
+        assert(fileops.create_note(v, "Link", none, "").is_err())
+        assert_eq(read(outside, "secret.md"), "S")
+        assert(!fs.exists(path.join(outside, "new.md")))
+    }
+}
