@@ -12,7 +12,8 @@
 // Methods: app.ready, app.pick_folder, vault.open, vault.close, vault.tree, note.read, note.write,
 // note.create, folder.create, entry.rename, entry.move, entry.trash, entry.reveal, app.open_url, settings.set,
 // workspace.save, recent.remove, code.run, code.cancel, repl.eval, repl.reset, links.complete, links.headings, links.resolve, links.backlinks,
-// links.opened, search.query, tags.list, tags.complete, selftest.done and (self-test only) selftest.touch. An unknown
+// links.opened, search.query, tags.list, tags.complete, scripts.list, scripts.start, scripts.run, scripts.toggle, scripts.new,
+// scripts.reveal, scripts.log.clear, code.complete, code.diagnose, selftest.done and (self-test only) selftest.touch. An unknown
 // method, a missing or wrong parameter, or a failing handler all end in an `error` answer; nothing
 // here panics on bad input. All paths are vault-relative with `/` (vault.validate_rel), and the
 // ones that change something may not name a hidden entry (a part that starts with `.`).
@@ -36,6 +37,7 @@
 //   entry.trash {path}                   -> {tree}         (moved to `<vault>/.trash/<path>`)
 //   entry.reveal {path}                  -> null           (shows it in the system's file manager)
 //   app.open_url {url}                   -> null           (http, https or mailto only: the system's browser)
+//   app.ready {tz?}                      `tz` is the page's UTC offset in seconds east (`vault.today()` uses it)
 //
 // Colibri code in notes (the `Runner` of shell/, a Vm of its own per run; the standard library without
 // fs/os/process/net, plus the `vault` module scoped to the open vault):
@@ -50,6 +52,40 @@
 // "stderr", or "result" for the value of a console expression, `= 2 : int`) and `code.done {id, ok, ms, error?, line?}`
 // at the end (`error` is the rendered diagnostic or panic, `line` the line of it in the source given).
 // The settings `code_timeout` (seconds, 1 to 60) and `code_allow_write` (`vault.write`) apply to every run.
+//
+// Vault scripts (scripts.colibri): `*.colibri` files in `<vault>/.colibri/scripts/`, run by the same Runner (a Vm of
+// its own per run, the same sandbox and limits as blocks, `code_timeout`). A header of `//` lines at the top says when:
+//   // @name Word count            the name shown (default: the file name)
+//   // @description ...            one line
+//   // @palette                    "Script: <name>" in the command palette
+//   // @hotkey Ctrl+Alt+W          a key (needs Ctrl or Alt, or is an F-key); a clash is reported, the key is not bound
+//   // @on note.saved              hooks: app.start, note.opened, note.saved, note.created, note.renamed, note.deleted
+//   // @every 10m                  a timer: <n>s, <n>m or <n>h, at least 10 s (less is raised, with a problem noted)
+// A script is a program (top-level statements, then `fn main()`). It may `import event` (`event.name()`: what started
+// it, one of the hooks, `timer`, `palette`, `hotkey`, `manual`; `event.path()` and `event.old_path()` the note it
+// concerns, if any) and `import app` (`app.notify(text)`, `app.status(text)`, `app.open(path)`, at most 50 calls a
+// run). `vault.today()` is today's date, `YYYY-MM-DD`. Blocks and the console see `event` (name `block` or `console`)
+// and `app` too. Hooks fire for what the user does in the app (save, create, rename or move, trash, open), never for
+// what scripts write or for changes by other programs. Guards: one run of a script at a time (a hook that comes
+// meanwhile waits, only the latest is kept; a timer is skipped and logged; a manual run is refused), and per script,
+// hook and note at most one run every 2 s (events within the gap are merged into one run that follows it). The
+// scripts folder is read again when its files change (a pump turn looks about every 1.5 s, the page's saves at once).
+// The state (which scripts are off) is `<vault>/.colibri/scripts.json`: {"disabled": [ids]}.
+//   scripts.list {}                      -> {scripts: [Script], log: [Entry], dir}
+//                                           Script {id, file, name, description, palette, hotkey, hotkey_bound, hooks,
+//                                           every, every_label, problems, enabled, running, last: {ok, at, ms, trigger}|null}
+//                                           Entry {n, at, script, name, trigger, kind: ok|error|skipped, output, error, ms}
+//                                           (the log keeps the last 500 entries; output is cut at 20000 characters)
+//   scripts.start {}                     -> null   the vault is on screen: the `app.start` scripts run (once per open)
+//   scripts.run {id, trigger?, path?}    -> null   runs now ("manual", "palette" or "hotkey"); `path` is the note on screen
+//   scripts.toggle {id, enabled}         -> null   on or off (kept in scripts.json); a disabled script runs only by hand
+//   scripts.new {name}                   -> Script the file is written from a template (the folder is made)
+//   scripts.reveal {}                    -> null   the scripts folder in the file manager
+//   scripts.log.clear {}                 -> null
+//   code.complete {source, offset}       -> [{label, kind, detail?, apply?}]   completions of the Colibri language server
+//                                           at `offset` (UTF-16 units, like the page's strings) of `source`; `vault`, `event`
+//                                           and `app` are known; the page filters by what was typed
+//   code.diagnose {source}               -> [{from, to, severity, message}]    compile errors and warnings of `source`
 //
 // The link index (links.colibri) is built when a vault opens, a few notes per pump turn; the `links.*`
 // methods and renames finish the build first. It follows note.write / note.create / entry.* and the
@@ -108,6 +144,10 @@
 //                                        about every 200 ms
 //   code.output {id, kind, text}         output of a Colibri run or console entry
 //   code.done {id, ok, ms, error?, line?} a run or console entry ended
+//   scripts.changed {scripts}            the list of scripts changed (a file, a toggle, a run started or ended)
+//   scripts.log {entry}                  a script run ended (or was skipped): one Entry
+//   app.notify {script, text}            a script asks for a message; app.status {script, text} for the status bar
+//                                        (empty text clears it); app.open {script, path} to open a note
 import changes
 import config
 import fileops
@@ -118,6 +158,7 @@ import links
 import search
 import path
 import process
+import scripts
 import shell
 import time
 import vault
@@ -165,6 +206,12 @@ pub class App {
     search_due: float
     /// Runs the code of the notes and the console (a Vm of its own for each).
     runner: shell.Runner
+    /// The vault's scripts (scripts.colibri): which exist, what runs when, the log.
+    scripts: scripts.Engine
+    /// The language server for the editor's completions, started by the first `code.complete`.
+    completer: shell.Completer?
+    /// True from the moment a vault is opened until the page asks for the `app.start` scripts.
+    start_due: bool
 }
 
 /// A new app state from the saved config.
@@ -190,6 +237,9 @@ pub fn new_app(selftest: bool) -> App {
         links_due: 0.0,
         search_due: 0.0,
         runner: shell.Runner.start(),
+        scripts: scripts.new_engine(),
+        completer: none,
+        start_due: false,
     }
 }
 
@@ -546,6 +596,7 @@ fn tags_complete(app: App, params: json.Value) -> Result[json.Value] {
 fn links_opened(app: App, params: json.Value) -> Result[json.Value] {
     let rel = vault.validate_rel(str_param(params, "path")?)?
     links.opened(app.index, rel)
+    fire_hook(app, "note.opened", rel, "")
     return ok(json.Value.null())
 }
 
@@ -562,6 +613,8 @@ pub fn open_vault(app: App, p: str) -> Result[vault.Vault] {
     start_index(app, v)
     start_watching(app, v)
     announce_vault_root(app)
+    scripts.open(app.scripts, v.path, time.now())
+    app.start_due = true
     app.recent = config.recent_add(app.recent, p, time.unix())
     // The vault is open even when the list cannot be saved.
     save_config(app) or |e| {
@@ -656,20 +709,253 @@ pub fn poll_watcher(app: App) {
     }
 }
 
-/// Hands the runner's events on to the page: output as `code.output`, the end as `code.done`.
-/// The pump calls it on every turn.
+/// The id of the script a run belongs to (`script:<id>:<n>`), or "" for any other run.
+fn script_of_run(run_id: str) -> str {
+    let rest = run_id.strip_prefix("script:") or {
+        return ""
+    }
+    let (id, _) = rest.rsplit_once(":") or (rest, "")
+    return id
+}
+
+/// Hands the runner's events on to the page: output as `code.output`, the end as `code.done`, the `app` calls
+/// of a script as `app.notify`, `app.status` and `app.open`. The runs of scripts go to the log instead
+/// (`scripts.log`). The pump calls it on every turn.
 pub fn poll_runner(app: App) {
     while let some(text) = app.runner.poll() {
         let doc = json.parse(text) or {
             continue
         }
         let kind = (doc.get("kind") or json.Value.null()).as_str() or ""
-        if kind == "done" {
+        let id = (doc.get("id") or json.Value.null()).as_str() or ""
+        if kind == "app" {
+            app_call(app, id, doc)
+        } else if id.starts_with("script:") {
+            script_event(app, id, kind, doc)
+        } else if kind == "done" {
             push_event(app, "code.done", text)
         } else {
             push_event(app, "code.output", text)
         }
     }
+}
+
+/// A script (or block, or console entry) called `app.notify`, `app.status` or `app.open`.
+fn app_call(app: App, run_id: str, doc: json.Value) {
+    let action = (doc.get("action") or json.Value.null()).as_str() or ""
+    let text = (doc.get("text") or json.Value.null()).as_str() or ""
+    let who = script_of_run(run_id)
+    let m = Map[str, json.Value]()
+    m["script"] = json.Value.str(who)
+    if action == "notify" || action == "status" {
+        m["text"] = json.Value.str(text)
+    } else if action == "open" {
+        // Only a path inside the vault; anything else is dropped.
+        if vault.validate_rel(text).is_err() {
+            return
+        }
+        m["path"] = json.Value.str(text)
+    } else {
+        return
+    }
+    push_event(app, "app." + action, json.Value.map(m).to_json() or "{{}}")
+}
+
+/// The output or the end of a script's run.
+fn script_event(app: App, run_id: str, kind: str, doc: json.Value) {
+    let e = app.scripts
+    if kind == "stdout" || kind == "stderr" {
+        let _ = scripts.output(e, run_id, (doc.get("text") or json.Value.null()).as_str() or "")
+        return
+    }
+    if kind != "done" {
+        return
+    }
+    let good = (doc.get("ok") or json.Value.null()).as_bool() or false
+    let ms = (doc.get("ms") or json.Value.null()).as_float() or 0.0
+    let why = (doc.get("error") or json.Value.null()).as_str() or ""
+    if let some(entry) = scripts.finish(e, run_id, good, ms, why, time.now()) {
+        let m = Map[str, json.Value]()
+        m["entry"] = scripts.entry_value(entry)
+        push_event(app, "scripts.log", json.Value.map(m).to_json() or "{{}}")
+        scripts_changed(app)
+        // What waited for this script may start now.
+        start_all(app, scripts.tick(e, time.now()))
+    }
+}
+
+// ---- vault scripts ----------------------------------------------------------------------------------
+
+/// Sends the list of scripts to the page.
+fn scripts_changed(app: App) {
+    let m = Map[str, json.Value]()
+    m["scripts"] = scripts.scripts_value(app.scripts)
+    push_event(app, "scripts.changed", json.Value.map(m).to_json() or "{{}}")
+}
+
+/// Starts one run the engine decided on. A run the runner refuses is logged as an error.
+fn start_launch(app: App, l: scripts.Launch) {
+    let ctx = Map[str, json.Value]()
+    ctx["event"] = json.Value.str(l.trigger)
+    ctx["path"] = json.Value.str(l.path)
+    ctx["old_path"] = json.Value.str(l.old_path)
+    let started = app.runner.run_script(
+        l.run_id,
+        l.source,
+        code_root(app),
+        app.settings.code_timeout,
+        app.settings.code_allow_write,
+        json.Value.map(ctx).to_json() or "{{}}",
+    )
+    if let err(why) = started {
+        let entry = scripts.failed_to_start(app.scripts, l, "{why}", time.now())
+        let m = Map[str, json.Value]()
+        m["entry"] = scripts.entry_value(entry)
+        push_event(app, "scripts.log", json.Value.map(m).to_json() or "{{}}")
+    }
+}
+
+fn start_all(app: App, launches: List[scripts.Launch]) {
+    if launches.is_empty() {
+        return
+    }
+    for l in launches {
+        start_launch(app, l)
+    }
+    scripts_changed(app)
+}
+
+/// Something happened that scripts may ask for (`hook`: see scripts.hook_names; `note` the path it concerns).
+fn fire_hook(app: App, hook: str, note: str, old: str) {
+    if app.current.is_none() {
+        return
+    }
+    start_all(app, scripts.dispatch(app.scripts, hook, note, old, time.now()))
+}
+
+/// The pump's part: looks at the scripts folder, and starts the timers and the hooks that waited.
+pub fn poll_scripts(app: App) {
+    if app.current.is_none() {
+        return
+    }
+    let now = time.now()
+    if scripts.poll_scan(app.scripts, now) {
+        scripts_changed(app)
+    }
+    start_all(app, scripts.tick(app.scripts, now))
+}
+
+/// Notes that were renamed or moved: `before` are the notes that were at or under `from`.
+fn fire_moves(app: App, from: str, to: str, before: List[str]) {
+    if from == to || !scripts.wants(app.scripts, "note.renamed") {
+        return
+    }
+    let mut n = 0
+    for old in before {
+        let now_at = if old == from { to } else { to + old[from.len()..old.len()] }
+        fire_hook(app, "note.renamed", now_at, old)
+        n += 1
+        if n >= 50 {
+            break
+        }
+    }
+}
+
+fn scripts_list(app: App) -> Result[json.Value] {
+    let _ = need_vault(app)?
+    let _ = scripts.scan(app.scripts, time.now())
+    return ok(scripts.list_value(app.scripts))
+}
+
+/// scripts.start: the page shows the vault: the `app.start` scripts run (once per opened vault).
+fn scripts_start(app: App) -> Result[json.Value] {
+    let _ = need_vault(app)?
+    if app.start_due {
+        app.start_due = false
+        fire_hook(app, "app.start", "", "")
+    }
+    return ok(json.Value.null())
+}
+
+/// scripts.run {id, trigger?, path?}
+fn scripts_run(app: App, params: json.Value) -> Result[json.Value] {
+    let _ = need_vault(app)?
+    let id = str_param(params, "id")?
+    let trigger = opt_str_param(params, "trigger")? or "manual"
+    if trigger != "manual" && trigger != "palette" && trigger != "hotkey" {
+        return err(error("`trigger` must be manual, palette or hotkey"))
+    }
+    let note = opt_str_param(params, "path")? or ""
+    if note != "" {
+        vault.validate_rel(note)?
+    }
+    let l = scripts.run_now(app.scripts, id, trigger, note, time.now())?
+    start_all(app, [l])
+    return ok(json.Value.null())
+}
+
+/// scripts.toggle {id, enabled}
+fn scripts_toggle(app: App, params: json.Value) -> Result[json.Value] {
+    let _ = need_vault(app)?
+    let id = str_param(params, "id")?
+    let on = (params.get("enabled") or json.Value.null()).as_bool() or {
+        return err(error("parameter `enabled` must be true or false"))
+    }
+    scripts.set_enabled(app.scripts, id, on, time.now())?
+    scripts_changed(app)
+    return ok(json.Value.null())
+}
+
+/// scripts.new {name}
+fn scripts_new(app: App, params: json.Value) -> Result[json.Value] {
+    let _ = need_vault(app)?
+    let s = scripts.new_script(app.scripts, str_param(params, "name")?, time.now())?
+    scripts_changed(app)
+    return ok(scripts.script_value(app.scripts, s))
+}
+
+/// scripts.reveal: the scripts folder in the file manager (made when it is missing).
+fn scripts_reveal(app: App) -> Result[json.Value] {
+    let v = need_vault(app)?
+    fs.create_dir(path.join(path.from_native(v.path), scripts.SCRIPTS_DIR))?
+    let (program, argv) = fileops.open_folder_command(v, scripts.SCRIPTS_DIR)?
+    if app.live {
+        let child = process.spawn(program, argv).context("cannot start `{program}`")?
+        let _ = go reap(child)
+    }
+    return ok(json.Value.null())
+}
+
+/// code.complete {source, offset}
+fn code_complete(app: App, params: json.Value) -> Result[json.Value] {
+    let source = str_param(params, "source")?
+    let offset = (params.get("offset") or json.Value.null()).as_int() or {
+        return err(error("parameter `offset` must be a whole number"))
+    }
+    if source.len() > 400000 {
+        return ok(json.Value.list([]))
+    }
+    let c = completer(app)?
+    return json.parse(c.complete(source, offset)?)
+}
+
+/// code.diagnose {source}
+fn code_diagnose(app: App, params: json.Value) -> Result[json.Value] {
+    let source = str_param(params, "source")?
+    if source.len() > 400000 {
+        return ok(json.Value.list([]))
+    }
+    let c = completer(app)?
+    return json.parse(c.diagnose(source)?)
+}
+
+fn completer(app: App) -> Result[shell.Completer] {
+    if let some(c) = app.completer {
+        return ok(c)
+    }
+    let c = shell.Completer.start()?
+    app.completer = some(c)
+    return ok(c)
 }
 
 /// The folder code runs in: the open vault, or none.
@@ -847,6 +1133,9 @@ fn selftest_touch(app: App, params: json.Value) -> Result[json.Value] {
 /// Runs the method; the error of a failing one becomes the `error` answer.
 fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
     if method == "app.ready" {
+        if let some(tz) = (params.get("tz") or json.Value.null()).as_int() {
+            app.runner.set_timezone(tz)
+        }
         return app_ready(app)
     } else if method == "app.pick_folder" {
         return pick_folder()
@@ -866,6 +1155,8 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         return ok(json.Value.null())
     } else if method == "vault.close" {
         app.runner.repl_reset()
+        scripts.close(app.scripts)
+        app.start_due = false
         app.current = none
         app.watcher = none
         app.index = links.new_index()
@@ -899,7 +1190,15 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
             )
         }
         changes.remember(app.writes, rel, out.mtime)
-        index_put(app, rel, text)
+        if fileops.is_script_file(rel) {
+            // A script was edited: it is read again at once (and its hooks are not the notes' business).
+            if scripts.scan(app.scripts, time.now()) {
+                scripts_changed(app)
+            }
+        } else {
+            index_put(app, rel, text)
+            fire_hook(app, "note.saved", rel, "")
+        }
         return ok(object([("mtime", json.Value.float(out.mtime))]))
     } else if method == "note.create" {
         let v = need_vault(app)?
@@ -908,6 +1207,7 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         let made = fileops.create_note(v, folder, opt_str_param(params, "name")?, text)?
         changes.remember(app.writes, made.path, made.mtime)
         index_put(app, made.path, text)
+        fire_hook(app, "note.created", made.path, "")
         return with_tree(
             app,
             v,
@@ -927,6 +1227,7 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         let to = fileops.rename(v, rel, str_param(params, "new_name")?)?
         moved(app, v, rel, to)
         let r = relink(app, v, rel, to, before, update)
+        fire_moves(app, rel, to, before)
         return with_tree(
             app,
             v,
@@ -945,6 +1246,7 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         let to = fileops.move_to(v, rel, opt_str_param(params, "to_folder")? or "")?
         moved(app, v, rel, to)
         let r = relink(app, v, rel, to, before, update)
+        fire_moves(app, rel, to, before)
         return with_tree(
             app,
             v,
@@ -957,12 +1259,24 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
     } else if method == "entry.trash" {
         let v = need_vault(app)?
         let rel = str_param(params, "path")?
+        let mut gone: List[str] = []
+        if scripts.wants(app.scripts, "note.deleted") {
+            gone = links.paths_under(need_index(app)?, rel)
+        }
         fileops.trash(v, rel)?
         changes.forget_below(app.writes, rel)
         links.remove_under(app.index, rel)
         search.remove_under(app.store, rel)
         links_changed(app)
         search_changed(app)
+        let mut n = 0
+        for old in gone {
+            fire_hook(app, "note.deleted", old, "")
+            n += 1
+            if n >= 50 {
+                break
+            }
+        }
         return with_tree(app, v, [])
     } else if method == "entry.reveal" {
         let v = need_vault(app)?
@@ -1005,6 +1319,25 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         return tags_list(app)
     } else if method == "tags.complete" {
         return tags_complete(app, params)
+    } else if method == "scripts.list" {
+        return scripts_list(app)
+    } else if method == "scripts.start" {
+        return scripts_start(app)
+    } else if method == "scripts.run" {
+        return scripts_run(app, params)
+    } else if method == "scripts.toggle" {
+        return scripts_toggle(app, params)
+    } else if method == "scripts.new" {
+        return scripts_new(app, params)
+    } else if method == "scripts.reveal" {
+        return scripts_reveal(app)
+    } else if method == "scripts.log.clear" {
+        scripts.clear_log(app.scripts)
+        return ok(json.Value.null())
+    } else if method == "code.complete" {
+        return code_complete(app, params)
+    } else if method == "code.diagnose" {
+        return code_diagnose(app, params)
     } else if method == "selftest.done" {
         return selftest_done(app, params)
     }

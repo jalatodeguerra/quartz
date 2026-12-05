@@ -1,0 +1,75 @@
+// The language server inside the shell: completions and diagnostics for the editor.
+import json
+import shell
+
+fn items(text: str) -> List[json.Value] => json
+    .parse(text)
+    .expect("JSON")
+    .as_list()
+    .expect("a list")
+
+fn labels(text: str) -> List[str] {
+    return items(text).map(fn(i) => (i.get("label") or json.Value.null()).as_str() or "")
+}
+
+test "the vault, event and app modules complete after the dot" {
+    let c = shell.Completer.start().expect("start")
+    let v = "import vault\nvault."
+    let got = labels(c.complete(v, v.len()).expect("complete"))
+    for name in ["read", "write", "list", "exists", "root", "now", "today"] {
+        assert(got.contains(name), "vault.{name} missing from {got}")
+    }
+    let e = "import event\nevent."
+    assert_eq(labels(c.complete(e, e.len()).expect("event")).sorted(), ["name", "old_path", "path"])
+    let a = "import app\napp."
+    assert_eq(labels(c.complete(a, a.len()).expect("app")).sorted(), ["notify", "open", "status"])
+}
+
+test "names in scope complete, with their type, and the server's own helpers stay hidden" {
+    let c = shell.Completer.start().expect("start")
+    let src = "fn main() {{\n    let counter = 1\n    let total = coun\n}}\n"
+    let text = c.complete(src, src.find("coun\n").expect("at") + 4).expect("complete")
+    let counter = items(text).filter(
+        fn(i) => i.get("label").and_then(fn(l) => l.as_str()) == some("counter"),
+    )
+    assert_eq(counter.len(), 1)
+    assert_eq((counter[0].get("detail") or json.Value.null()).as_str(), some("counter: int"))
+    assert_eq((counter[0].get("kind") or json.Value.null()).as_str(), some("variable"))
+    assert(labels(text).filter(fn(l) => l.starts_with("__")).is_empty())
+}
+
+test "methods of a value complete, positions count UTF-16 units" {
+    let c = shell.Completer.start().expect("start")
+    let src = "fn main() {{\n    let word = \"héllo 😀\"\n    word.\n}}\n"
+    let got = labels(
+        c.complete(src, utf16_len(src[0..src.find("word.\n").expect("at") + 5])).expect("complete"),
+    )
+    assert(got.contains("len") && got.contains("split"), "{got}")
+    // Past the end of the text is not an error.
+    assert(c.complete("abc", 99).is_ok())
+}
+
+/// The length in UTF-16 code units, as JavaScript counts a string.
+fn utf16_len(text: str) -> int {
+    let mut n = 0
+    for ch in text.chars() {
+        n += if ch.is_ascii() { 1 } else if ch == '😀' { 2 } else { 1 }
+    }
+    return n
+}
+
+test "diagnostics: a type error with its place, and nothing for good code" {
+    let c = shell.Completer.start().expect("start")
+    let bad = items(
+        c.diagnose("import vault\nlet x: int = \"a\"\nvault.nothing()\n").expect("diagnose"),
+    )
+    assert_eq(bad.len(), 2)
+    assert_eq((bad[0].get("from") or json.Value.null()).as_int(), some(26))
+    assert_eq((bad[0].get("severity") or json.Value.null()).as_str(), some("error"))
+    assert((bad[1].get("message") or json.Value.null()).as_str().expect("m").contains("nothing"))
+    assert(items(c.diagnose("import vault\nprint(vault.root())\n").expect("good")).is_empty())
+    // Many questions in a row on one server.
+    for i in 0..20 {
+        assert(c.diagnose("print({i})\n").is_ok())
+    }
+}

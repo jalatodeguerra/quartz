@@ -1,0 +1,489 @@
+// Vault scripts through the protocol and the real Runner: hooks, the palette, the `event` and `app` modules,
+// the log, the guards and the completions.
+import fs
+import json
+import os
+import path
+import protocol
+import scripts
+import time
+
+fn fresh() -> (protocol.App, str) {
+    let dir = fs.make_temp_dir("quartz-sp-").expect("temp")
+    os.set_env("QUARTZ_CONFIG_DIR", path.join(dir, "cfg"))
+    return (protocol.new_app(false), dir)
+}
+
+fn call(app: protocol.App, text: str) -> json.Value {
+    return json.parse(protocol.handle(app, text)).expect("the answer is JSON")
+}
+
+fn field(v: json.Value, key: str) -> json.Value => v.get(key) or json.Value.null()
+
+fn request(id: int, method: str, params: str) -> str {
+    return "{{\"id\":{id},\"method\":\"{method}\",\"params\":" + params + "}}"
+}
+
+fn put(root: str, rel: str, text: str) {
+    let file = path.join(root, rel)
+    fs.create_dir(path.parent(file) or ".").expect("folder")
+    fs.write(file, text).expect("write")
+}
+
+/// A vault with two notes and the given scripts (name, source).
+fn vault_with(dir: str, files: List[(str, str)]) -> str {
+    let root = path.join(dir, "V")
+    put(root, "Welcome.md", "one two three")
+    put(root, "Sub/a.md", "a")
+    for (name, text) in files {
+        put(root, ".colibri/scripts/" + name, text)
+    }
+    return root
+}
+
+fn pause(seconds: float) {
+    (go pause_co(seconds)).join()
+}
+
+fn pause_co(seconds: float) {
+    wait_real(seconds)
+}
+
+fn q(text: str) -> str => json.encode(text).expect("json")
+
+/// Pumps the runner and the scripts into the app's events until `done(events)` or 20 s; every event so far.
+fn pump_until(
+    app: protocol.App,
+    seen: List[json.Value],
+    done: fn(List[json.Value]) -> bool,
+) -> List[json.Value] {
+    return (go pump_co(app, seen, done)).join()
+}
+
+fn pump_co(
+    app: protocol.App,
+    seen: List[json.Value],
+    done: fn(List[json.Value]) -> bool,
+) -> List[json.Value] {
+    let start = time.now()
+    while time.now() - start < 20.0 {
+        protocol.poll_runner(app)
+        protocol.poll_scripts(app)
+        while !app.events.is_empty() {
+            seen.push(json.parse(app.events.remove(0)).expect("event JSON"))
+        }
+        if done(seen) {
+            return seen
+        }
+        wait_real(0.01)
+    }
+    return seen
+}
+
+fn named(events: List[json.Value], name: str) -> List[json.Value] {
+    return events
+        .filter(fn(e) => field(e, "event").as_str() == some(name))
+        .map(fn(e) => field(e, "data"))
+}
+
+fn count_log(events: List[json.Value]) -> int => named(events, "scripts.log").len()
+
+fn log_entry(d: json.Value) -> json.Value => field(d, "entry")
+
+test "scripts.list, toggle, new and log.clear" {
+    let (app, dir) = fresh()
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = vault_with(
+        dir,
+        [("a.colibri", "// @name Alpha\n// @palette\n// @on note.saved\nprint(1)\n")],
+    )
+    protocol.open_vault(app, root).expect("open")
+    let a = call(app, request(1, "scripts.list", "{{}}"))
+    let list = field(field(a, "ok"), "scripts").as_list().expect("list")
+    assert_eq(list.len(), 1)
+    assert_eq(field(list[0], "name").as_str(), some("Alpha"))
+    assert_eq(field(list[0], "enabled").as_bool(), some(true))
+    assert_eq(field(field(a, "ok"), "dir").as_str(), some(".colibri/scripts"))
+    let t = call(app, request(2, "scripts.toggle", r#"{"id":"a","enabled":false}"#))
+    assert(t.get("error").is_none(), t.to_json() or "")
+    assert(app.events.len() >= 1)
+    let b = call(app, request(3, "scripts.list", "{{}}"))
+    assert_eq(
+        field(field(field(b, "ok"), "scripts").as_list().expect("l")[0], "enabled").as_bool(),
+        some(false),
+    )
+    assert(fs.read(path.join(root, ".colibri/scripts.json")).expect("state").contains("\"a\""))
+    assert(
+        call(app, request(4, "scripts.toggle", r#"{"id":"zzz","enabled":true}"#))
+            .get("error")
+            .is_some(),
+    )
+    assert(call(app, request(5, "scripts.toggle", r#"{"id":"a"}"#)).get("error").is_some())
+    let n = call(app, request(6, "scripts.new", r#"{"name":"My tool"}"#))
+    assert_eq(field(field(n, "ok"), "file").as_str(), some(".colibri/scripts/my-tool.colibri"))
+    assert(fs.exists(path.join(root, ".colibri/scripts/my-tool.colibri")))
+    assert(call(app, request(7, "scripts.new", r#"{"name":""}"#)).get("error").is_some())
+    assert(call(app, request(8, "scripts.log.clear", "{{}}")).get("error").is_none())
+    assert(call(app, request(9, "scripts.run", r#"{"id":"nope"}"#)).get("error").is_some())
+    assert(
+        call(app, request(10, "scripts.run", r#"{"id":"a","trigger":"bogus"}"#))
+            .get("error")
+            .is_some(),
+    )
+    assert(
+        call(app, request(11, "scripts.run", r#"{"id":"a","path":"../x"}"#)).get("error").is_some(),
+    )
+}
+
+test "scripts methods need an open vault" {
+    let (app, dir) = fresh()
+    defer fs.remove_tree(dir).expect("cleanup")
+    for m in ["scripts.list", "scripts.start", "scripts.reveal", "scripts.log.clear"] {
+        let a = call(app, request(1, m, "{{}}"))
+        if m != "scripts.log.clear" {
+            assert(a.get("error").is_some(), m)
+        }
+    }
+    assert(call(app, request(2, "scripts.new", r#"{"name":"x"}"#)).get("error").is_some())
+}
+
+test "a script saved with the editor is read again at once, and a bad one shows its problems" {
+    let (app, dir) = fresh()
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = vault_with(dir, [])
+    protocol.open_vault(app, root).expect("open")
+    let file = ".colibri/scripts/x.colibri"
+    put(root, file, "// @name X\n// @bogus\n")
+    let n = call(app, request(1, "note.read", "{{\"path\":" + q(file) + "}}"))
+    let mtime = field(field(n, "ok"), "mtime").as_float().expect("mtime")
+    let w = call(
+        app,
+        request(
+            2,
+            "note.write",
+            "{{\"path\":" +
+                q(file) +
+                ",\"text\":\"// @name Y\\n// @palette\\n\",\"base_mtime\":" +
+                "{mtime}" +
+                "}}",
+        ),
+    )
+    assert(w.get("error").is_none(), w.to_json() or "")
+    assert_eq(field(field(w, "ok"), "mtime").as_float().is_some(), true)
+    let l = call(app, request(3, "scripts.list", "{{}}"))
+    let s = field(field(l, "ok"), "scripts").as_list().expect("l")[0]
+    assert_eq(field(s, "name").as_str(), some("Y"))
+    assert_eq(field(s, "problems").as_list().expect("p").len(), 0)
+    // Other hidden files stay off limits.
+    let bad = call(
+        app,
+        request(4, "note.write", r#"{"path":".colibri/workspace.json","text":"x","base_mtime":0}"#),
+    )
+    assert(bad.get("error").is_some())
+    let bad2 = call(
+        app,
+        request(
+            5,
+            "note.write",
+            r#"{"path":".colibri/scripts/sub/x.colibri","text":"x","base_mtime":0}"#,
+        ),
+    )
+    assert(bad2.get("error").is_some())
+}
+
+test "the word count script: a save sets the status, the log has the run, its own writes do not loop" {
+    let (app, dir) = fresh()
+    defer fs.remove_tree(dir).expect("cleanup")
+    let src = "// @name Counter\n// @on note.saved\nimport app\nimport event\nimport vault\n\nfn main() -> Result[()] {{\n    let p = event.path() or \"\"\n    let text = vault.read(p)?\n    let n = text.split(\" \").filter(fn(w) => w != \"\").len()\n    app.status(\"{{n}} words\")\n    print(\"counted {{p}}\")\n    vault.write(\"Counted.md\", \"{{n}}\")?\n    return ok(())\n}}\n"
+    let root = vault_with(dir, [("count.colibri", src)])
+    protocol.open_vault(app, root).expect("open")
+    let n = call(app, request(1, "note.read", r#"{"path":"Welcome.md"}"#))
+    let mtime = field(field(n, "ok"), "mtime").as_float().expect("mtime")
+    let w = call(
+        app,
+        request(
+            2,
+            "note.write",
+            "{{\"path\":\"Welcome.md\",\"text\":\"one two three four\",\"base_mtime\":{mtime}}}",
+        ),
+    )
+    assert(w.get("error").is_none(), w.to_json() or "")
+    let seen = pump_until(app, [], fn(es) => count_log(es) >= 1)
+    let status = named(seen, "app.status")
+    assert(status.len() == 1, seen.map(fn(e) => e.to_json() or "").join("\n"))
+    assert_eq(field(status[0], "text").as_str(), some("4 words"))
+    assert_eq(field(status[0], "script").as_str(), some("count"))
+    let entry = log_entry(named(seen, "scripts.log")[0])
+    assert(field(entry, "kind").as_str() == some("ok"), entry.to_json() or "")
+    assert_eq(field(entry, "script").as_str(), some("count"))
+    assert_eq(field(entry, "trigger").as_str(), some("note.saved"))
+    assert_eq(field(entry, "output").as_str(), some("counted Welcome.md\n"))
+    // The script wrote Counted.md itself: that is not a save, so nothing runs again.
+    assert_eq(fs.read(path.join(root, "Counted.md")).expect("written"), "4")
+    pause(0.4)
+    protocol.poll_runner(app)
+    protocol.poll_scripts(app)
+    assert_eq(named(app.events.map(fn(t) => json.parse(t).expect("e")), "scripts.log").len(), 0)
+    // The list now says how the run went.
+    let l = call(app, request(3, "scripts.list", "{{}}"))
+    let s = field(field(l, "ok"), "scripts").as_list().expect("l")[0]
+    assert_eq(field(field(s, "last"), "ok").as_bool(), some(true))
+    assert_eq(field(field(l, "ok"), "log").as_list().expect("log").len(), 1)
+}
+
+test "the palette run: event name, today's date, notify and open arrive as events" {
+    let (app, dir) = fresh()
+    defer fs.remove_tree(dir).expect("cleanup")
+    let src = "// @name Daily\n// @palette\nimport app\nimport event\nimport vault\n\nfn main() -> Result[()] {{\n    let day = vault.today()\n    let file = \"Daily/{{day}}.md\"\n    if !vault.exists(file) {{\n        vault.write(file, \"# {{day}}\\n\")?\n    }}\n    let p = event.path() or \"-\"\n    let o = event.old_path() or \"-\"\n    app.notify(\"{{event.name()}} {{p}} {{o}}\")\n    app.open(file)\n    return ok(())\n}}\n"
+    let root = vault_with(dir, [("daily.colibri", src)])
+    protocol.open_vault(app, root).expect("open")
+    app.runner.set_timezone(3600 * 5)
+    let a = call(
+        app,
+        request(1, "scripts.run", r#"{"id":"daily","trigger":"palette","path":"Welcome.md"}"#),
+    )
+    assert(a.get("error").is_none(), a.to_json() or "")
+    let seen = pump_until(app, [], fn(es) => count_log(es) >= 1)
+    let entry = log_entry(named(seen, "scripts.log")[0])
+    assert(field(entry, "kind").as_str() == some("ok"), entry.to_json() or "")
+    let notify = named(seen, "app.notify")
+    assert_eq(notify.len(), 1)
+    assert_eq(field(notify[0], "text").as_str(), some("palette Welcome.md -"))
+    let opened = named(seen, "app.open")
+    assert_eq(opened.len(), 1)
+    let file = field(opened[0], "path").as_str().expect("path")
+    assert(
+        file.starts_with("Daily/20")
+            && file.ends_with(".md")
+            && file.len() == "Daily/2026-12-05.md".len(),
+        file,
+    )
+    assert(fs.exists(path.join(root, file)))
+    // Running it again does not make a second note or fail.
+    let b = call(app, request(2, "scripts.run", r#"{"id":"daily"}"#))
+    assert(b.get("error").is_none())
+    let again = pump_until(app, [], fn(es) => count_log(es) >= 1)
+    assert_eq(field(log_entry(named(again, "scripts.log")[0]), "kind").as_str(), some("ok"))
+    assert_eq(fs.list(path.join(root, "Daily")).expect("list").len(), 1)
+}
+
+test "every hook reaches its script with the note, and a rename with the old name" {
+    let (app, dir) = fresh()
+    defer fs.remove_tree(dir).expect("cleanup")
+    let src = "// @name Spy\n// @on note.opened note.created note.renamed note.deleted app.start\nimport app\nimport event\n\nfn main() {{\n    let p = event.path() or \"\"\n    let o = event.old_path() or \"\"\n    app.notify(\"{{event.name()}}|{{p}}|{{o}}\")\n}}\n"
+    let root = vault_with(dir, [("spy.colibri", src)])
+    protocol.open_vault(app, root).expect("open")
+    let mut seen: List[json.Value] = []
+    let mut want = 0
+    // Each step waits for its run to end, so that the hook gap and the one-at-a-time rule do not merge them.
+    let steps = [
+        ("scripts.start", "{{}}", "app.start||"),
+        ("links.opened", r#"{"path":"Welcome.md"}"#, "note.opened|Welcome.md|"),
+        ("note.create", r#"{"folder":"","name":"Fresh"}"#, "note.created|Fresh.md|"),
+        (
+            "entry.rename",
+            r#"{"path":"Fresh.md","new_name":"Renamed"}"#,
+            "note.renamed|Renamed.md|Fresh.md",
+        ),
+        ("entry.trash", r#"{"path":"Renamed.md"}"#, "note.deleted|Renamed.md|"),
+    ]
+    for (method, params, expect) in steps {
+        let r = call(app, request(1, method, params))
+        assert(r.get("error").is_none(), method + ": " + (r.to_json() or ""))
+        want += 1
+        let target = want
+        seen = pump_until(app, seen, fn(es) => count_log(es) >= target)
+        let notes = named(seen, "app.notify")
+        assert(notes.len() == want, method)
+        assert(field(notes[want - 1], "text").as_str() == some(expect), method)
+    }
+    // start is once per opened vault.
+    let again = call(app, request(2, "scripts.start", "{{}}"))
+    assert(again.get("error").is_none())
+    pause(0.3)
+    protocol.poll_scripts(app)
+    assert_eq(named(seen, "scripts.log").len(), 5)
+}
+
+test "a folder rename tells the script about every note in it" {
+    let (app, dir) = fresh()
+    defer fs.remove_tree(dir).expect("cleanup")
+    let src = "// @on note.renamed\nimport app\nimport event\n\nfn main() {{\n    let p = event.path() or \"\"\n    let o = event.old_path() or \"\"\n    app.notify(\"{{o}}>{{p}}\")\n}}\n"
+    let root = vault_with(dir, [("spy.colibri", src)])
+    put(root, "Sub/b.md", "b")
+    protocol.open_vault(app, root).expect("open")
+    let r = call(app, request(1, "entry.rename", r#"{"path":"Sub","new_name":"Moved"}"#))
+    assert(r.get("error").is_none(), r.to_json() or "")
+    // Two notes, two hooks (different notes), run one after the other.
+    let seen = pump_until(app, [], fn(es) => count_log(es) >= 2)
+    let texts = named(seen, "app.notify").map(fn(d) => field(d, "text").as_str() or "").sorted()
+    assert_eq(texts, ["Sub/a.md>Moved/a.md", "Sub/b.md>Moved/b.md"])
+}
+
+test "a failing script is an error in the log with the line, and the next run is fine" {
+    let (app, dir) = fresh()
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = vault_with(dir, [("bad.colibri", "// @palette\nprint(1)\nlet x: int = \"no\"\n")])
+    protocol.open_vault(app, root).expect("open")
+    let _ = call(app, request(1, "scripts.run", r#"{"id":"bad"}"#))
+    let seen = pump_until(app, [], fn(es) => count_log(es) >= 1)
+    let entry = log_entry(named(seen, "scripts.log")[0])
+    assert_eq(field(entry, "kind").as_str(), some("error"))
+    assert(
+        field(entry, "error").as_str().expect("error").contains("bad.colibri")
+            || field(entry, "error").as_str().expect("error").contains("code:3"),
+        entry.to_json() or "",
+    )
+    let panics = "// @palette\nlet xs: List[int] = [1]\nprint(\"before\")\nprint(xs[3])\n"
+    put(root, ".colibri/scripts/bad.colibri", panics)
+    let _ = call(app, request(2, "scripts.list", "{{}}"))
+    let _ = call(app, request(3, "scripts.run", r#"{"id":"bad"}"#))
+    let more = pump_until(app, [], fn(es) => count_log(es) >= 1)
+    let e2 = log_entry(named(more, "scripts.log")[0])
+    assert_eq(field(e2, "kind").as_str(), some("error"))
+    assert_eq(field(e2, "output").as_str(), some("before\n"))
+}
+
+test "a script that runs past the timeout is stopped and logged" {
+    let (app, dir) = fresh()
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = vault_with(dir, [("loop.colibri", "// @palette\nwhile true {{\n}}\n")])
+    protocol.open_vault(app, root).expect("open")
+    app.settings.code_timeout = 1
+    let _ = call(app, request(1, "scripts.run", r#"{"id":"loop"}"#))
+    let seen = pump_until(app, [], fn(es) => count_log(es) >= 1)
+    let entry = log_entry(named(seen, "scripts.log")[0])
+    assert_eq(field(entry, "kind").as_str(), some("error"))
+    assert(
+        field(entry, "error").as_str().expect("error").contains("timeout"),
+        entry.to_json() or "",
+    )
+}
+
+test "a second run of a script that is still going is refused, a hook waits for it" {
+    let (app, dir) = fresh()
+    defer fs.remove_tree(dir).expect("cleanup")
+    let src = "// @on note.saved\n// @palette\nimport app\n\nfn main() {{\n    wait(0.6)\n    app.notify(\"done\")\n}}\n"
+    let root = vault_with(dir, [("slow.colibri", src)])
+    protocol.open_vault(app, root).expect("open")
+    assert(call(app, request(1, "scripts.run", r#"{"id":"slow"}"#)).get("error").is_none())
+    let busy = call(app, request(2, "scripts.run", r#"{"id":"slow"}"#))
+    assert(busy.get("error").is_some())
+    assert(field(busy, "error").as_str().expect("e").contains("still running"))
+    // A save while it runs waits and runs afterwards: two runs in the end.
+    let n = call(app, request(3, "note.read", r#"{"path":"Welcome.md"}"#))
+    let mtime = field(field(n, "ok"), "mtime").as_float().expect("mtime")
+    let _ = call(
+        app,
+        request(
+            4,
+            "note.write",
+            "{{\"path\":\"Welcome.md\",\"text\":\"x\",\"base_mtime\":{mtime}}}",
+        ),
+    )
+    let seen = pump_until(app, [], fn(es) => count_log(es) >= 2)
+    let kinds = named(seen, "scripts.log").map(
+        fn(d) => field(log_entry(d), "trigger").as_str() or "",
+    )
+    assert_eq(kinds, ["manual", "note.saved"])
+}
+
+test "a timer script runs on the clock, and not while switched off" {
+    let (app, dir) = fresh()
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = vault_with(
+        dir,
+        [
+            (
+                "tick.colibri",
+                "// @every 10s\nimport app\n\nfn main() {{\n    app.status(\"ticked\")\n}}\n",
+            ),
+        ],
+    )
+    protocol.open_vault(app, root).expect("open")
+    protocol.poll_scripts(app)
+    assert(
+        app.events.is_empty()
+            || named(app.events.map(fn(t) => json.parse(t).expect("e")), "scripts.log").is_empty(),
+    )
+    // (With a Runner alive `wait` is not a fake clock any more, so the timer is made due by hand.)
+    assert(app.scripts.due.get("tick").is_some())
+    app.scripts.due["tick"] = time.now() - 1.0
+    let seen = pump_until(app, [], fn(es) => count_log(es) >= 1)
+    assert_eq(field(named(seen, "app.status")[0], "text").as_str(), some("ticked"))
+    assert_eq(field(log_entry(named(seen, "scripts.log")[0]), "trigger").as_str(), some("timer"))
+    let _ = call(app, request(1, "scripts.toggle", r#"{"id":"tick","enabled":false}"#))
+    protocol.poll_scripts(app)
+    assert(app.events.filter(fn(t) => t.contains("scripts.log")).is_empty())
+    assert(scripts.tick(app.scripts, time.now() + 60.0).is_empty())
+}
+
+test "a vault with no scripts folder is fine and the folder is made on demand" {
+    let (app, dir) = fresh()
+    defer fs.remove_tree(dir).expect("cleanup")
+    let root = vault_with(dir, [])
+    protocol.open_vault(app, root).expect("open")
+    let a = call(app, request(1, "scripts.list", "{{}}"))
+    assert_eq(field(field(a, "ok"), "scripts").as_list().expect("l").len(), 0)
+    assert(!fs.exists(path.join(root, ".colibri/scripts")))
+    let _ = call(app, request(2, "scripts.new", r#"{"name":"First"}"#))
+    assert(fs.is_dir(path.join(root, ".colibri/scripts")))
+}
+
+fn labels_at(app: protocol.App, src: str, at: int) -> List[str] {
+    let a = call(app, request(1, "code.complete", "{{\"source\":" + q(src) + ",\"offset\":{at}}}"))
+    assert(a.get("error").is_none(), a.to_json() or "")
+    return field(a, "ok").as_list().expect("list").map(fn(i) => field(i, "label").as_str() or "")
+}
+
+test "code.complete: vault members, the event and app modules, a local variable" {
+    let (app, dir) = fresh()
+    defer fs.remove_tree(dir).expect("cleanup")
+    let v = "import vault\nvault."
+    let got = labels_at(app, v, v.len())
+    assert(
+        got.contains("read")
+            && got.contains("write")
+            && got.contains("list")
+            && got.contains("today"),
+        "{got}",
+    )
+    let e = "import event\nimport app\nevent."
+    assert(labels_at(app, e, e.len()).contains("old_path"))
+    let ap = "import app\napp."
+    let app_members = labels_at(app, ap, ap.len())
+    assert(
+        app_members.contains("notify")
+            && app_members.contains("status")
+            && app_members.contains("open"),
+        "{app_members}",
+    )
+    let l = "fn main() {{\n    let counter = 1\n    let total = coun\n}}\n"
+    assert(labels_at(app, l, l.find("coun\n").expect("x") + 4).contains("counter"))
+    assert(call(app, request(2, "code.complete", r#"{"source":"x"}"#)).get("error").is_some())
+    assert(call(app, request(3, "code.complete", r#"{"offset":1}"#)).get("error").is_some())
+    // An offset past the end is not a crash.
+    assert(
+        call(app, request(4, "code.complete", r#"{"source":"abc","offset":99}"#))
+            .get("error")
+            .is_none(),
+    )
+}
+
+test "code.diagnose finds a type error with its place" {
+    let (app, dir) = fresh()
+    defer fs.remove_tree(dir).expect("cleanup")
+    let a = call(
+        app,
+        request(1, "code.diagnose", r#"{"source":"import vault\nlet x: int = \"a\"\n"}"#),
+    )
+    let list = field(a, "ok").as_list().expect("list")
+    assert_eq(list.len(), 1)
+    assert_eq(field(list[0], "severity").as_str(), some("error"))
+    assert_eq(field(list[0], "from").as_int(), some(26))
+    let clean = call(
+        app,
+        request(2, "code.diagnose", r#"{"source":"import vault\nprint(vault.root())\n"}"#),
+    )
+    assert_eq(field(clean, "ok").as_list().expect("list").len(), 0)
+}

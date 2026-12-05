@@ -55,6 +55,20 @@ pub fn check_visible(rel: str) -> Result[str] {
     return ok(rel)
 }
 
+/// Whether `rel` is a script of the vault (`.colibri/scripts/<name>.colibri`): the one kind of hidden
+/// file the page may save, because scripts are edited like notes (see scripts.colibri).
+pub fn is_script_file(rel: str) -> bool {
+    let prefix = ".colibri/scripts/"
+    if !rel.starts_with(prefix) || !rel.ends_with(".colibri") {
+        return false
+    }
+    let name = rel[prefix.len()..rel.len()]
+    return name != ".colibri"
+        && !name.contains("/")
+        && !name.starts_with(".")
+        && vault.validate_rel(rel).is_ok()
+}
+
 /// Checks that no folder on the way to `rel` (the last part is not looked at) is a link: a link
 /// could lead out of the vault. Parts that do not exist yet are fine.
 fn check_no_links(v: vault.Vault, rel: str) -> Result[()] {
@@ -223,7 +237,11 @@ pub fn create_folder(v: vault.Vault, parent: str, name: str?) -> Result[str] {
 /// result says `conflict`. A file that is gone is written again (the page's text must not be lost).
 /// When the disk already holds exactly this text, nothing is written and it is not a conflict.
 pub fn write_note(v: vault.Vault, rel: str, text: str, base_mtime: float) -> Result[WriteOutcome] {
-    check_target(v, rel)?
+    if is_script_file(rel) {
+        check_no_links(v, rel)?
+    } else {
+        check_target(v, rel)?
+    }
     let full = abs_of(v, rel)
     if let ok(info) = fs.stat_follow(full) {
         if info.kind != "file" {
@@ -357,6 +375,26 @@ pub fn reveal_command(v: vault.Vault, rel: str) -> Result[(str, List[str])] {
         return ok(("open", ["-R", full]))
     }
     return ok(("xdg-open", [path.parent(full) or path.from_native(v.path)]))
+}
+
+/// What to start to show the folder `rel` itself (not its place in the parent) in the file manager.
+/// `rel` may be hidden (the scripts folder is), so only the links on the way are checked.
+pub fn open_folder_command(v: vault.Vault, rel: str) -> Result[(str, List[str])] {
+    vault.validate_rel(rel)?
+    check_no_links(v, rel)?
+    let full = abs_of(v, rel)
+    let info = fs.stat(full).context("cannot find `{rel}`")?
+    if info.kind != "dir" {
+        return err(error("`{rel}` is not a folder"))
+    }
+    let platform = os.platform()
+    if platform == "windows" {
+        return ok(("explorer", [full.replace("/", "\\")]))
+    }
+    if platform == "macos" {
+        return ok(("open", [full]))
+    }
+    return ok(("xdg-open", [full]))
 }
 
 /// What to start to open a link in the system's browser (or mail program). Only `http://`,
