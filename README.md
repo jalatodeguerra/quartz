@@ -3,20 +3,26 @@
 A lightweight, Obsidian-like markdown editor for Windows, written mostly in
 [Colibri](https://github.com/jalatodeguerra/Colibri) with a small Rust shell that owns the window.
 
-Milestone 2 is the app shell: a window with a file tree, tabs and settings over a vault (a folder of
-notes). Colibri is the backend; the page in `ui/` is the front end.
+Milestone 3 makes it an editor: a window with a file tree, tabs and settings over a vault (a folder of
+notes), notes you can edit and save, and files you can create, rename, move and delete. Colibri is the
+backend; the page in `ui/` is the front end.
 
 ## How it fits together
 
-- `shell/` is a Rust binding crate (tao window + wry WebView, and the native folder dialog from `rfd`).
-  The window lives on its own thread. Colibri never blocks on it: `Window.poll()` returns the next
-  message from the page, `Window.send(json)` pushes one to the page. `shell.pick_folder(title)` shows
-  the folder dialog on a worker thread, so Colibri's other coroutines keep running while it is open.
-- `main.colibri` parses the arguments, opens the window and runs the pump (polls every 16 ms).
+- `shell/` is a Rust binding crate (tao window + wry WebView, the native folder dialog from `rfd`, and
+  the file watcher from `notify`). The window lives on its own thread. Colibri never blocks on it:
+  `Window.poll()` returns the next message from the page, `Window.send(json)` pushes one to the page.
+  `shell.pick_folder(title)` shows the folder dialog on a worker thread, so Colibri's other
+  coroutines keep running while it is open. `Watcher.start(folder)` watches the open vault on a
+  thread of its own and `poll()` returns the next batch of changed paths.
+- `main.colibri` parses the arguments, opens the window and runs the pump (every 16 ms: the page's
+  messages, the watcher's batches, the events for the page).
 - `protocol.colibri` is the request/response/event protocol and the method handlers (a comment at its
   top documents the messages); `vault.colibri` checks paths, lists the tree, reads notes and keeps
   `<vault>/.colibri/workspace.json`; `config.colibri` holds the settings, the recent vaults and the
-  config folder; `fsutil.colibri` writes files atomically (temp file, then rename).
+  config folder; `fileops.colibri` saves notes and creates, renames, moves and trashes entries;
+  `changes.colibri` decides which watcher reports are news; `fsutil.colibri` writes files atomically
+  (`<name>.quartz-tmp`, then rename).
 - `ui/` is the page, served to the WebView from disk through a `quartz` protocol.
 - `sample-vault/` is a small vault for trying the app and for the self-test.
 
@@ -31,6 +37,21 @@ below do).
 | `--vault=PATH` | open this vault at start |
 | `--ui=DIR` | use another UI folder (default `./ui`) |
 | `--selftest` | run the self-test (below) |
+
+## Editing, saving and outside changes
+
+- A note is saved atomically, and only when the file on disk still has the modification time the page
+  last saw. If another program changed it meanwhile nothing is overwritten: the page gets the disk
+  text and keeps its own as a `<name> (conflict <date time>).md` note.
+- New notes are `Untitled.md`, `Untitled 1.md`, ... and new folders `New folder`, `New folder 1`, ...
+  Names may not be empty, start with `.`, or contain `/ \ : * ? " < > |`. Links in notes are not
+  rewritten when a note is renamed (milestone 5).
+- Delete moves an entry to `<vault>/.trash/` (keeping its path; a name already there gets ` 1`, ` 2`,
+  ...). It is hidden like every dot folder; empty it by hand.
+- The open vault is watched (`notify`): when another program creates, deletes, renames or edits files,
+  the page gets `tree.changed` / `note.changed` events within about 200 ms. Dot folders (`.colibri`,
+  `.trash`, `.git`) and the app's own temporary files (`*.quartz-tmp`) are ignored, and so are the
+  app's own writes (it remembers the modification time of every note it wrote).
 
 ## Where the app keeps its files
 
@@ -66,9 +87,11 @@ On Linux or macOS: `tools/setup.sh`, then `tools/run.sh`.
 
 ## Self-test
 
-Opens `sample-vault/` (or `--vault=`) with a throw-away config folder, lets the page drive the app
-(tree, tabs, panels, settings, quick switcher), and prints `QUARTZ OK` and exits 0. Anything else prints
-`QUARTZ FAILED: reason` and exits 1 (also when the page does not report within 20 s):
+Copies `sample-vault/` (or the `--vault=` folder) to a temporary folder, opens that copy with a
+throw-away config folder, lets the page drive the app (tree, tabs, panels, settings, quick switcher,
+editing, file operations, an outside change through the self-test-only `selftest.touch`), and prints
+`QUARTZ OK` and exits 0. The copy is deleted at the end; the original is never touched. Anything else
+prints `QUARTZ FAILED: reason` and exits 1 (also when the page does not report within 30 s):
 
 ```powershell
 tools\run.ps1 --selftest
@@ -79,7 +102,7 @@ Headless on Linux: `xvfb-run -a tools/run.sh --selftest`.
 ## Tests
 
 ```
-colibri test .                    # paths, tree, settings, recent list, request dispatch (no window)
+colibri test .                    # paths, tree, settings, file operations, own-write logic, the watcher
 colibri bindings --check          # shell.cbi is up to date
 ```
 

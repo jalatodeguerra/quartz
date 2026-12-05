@@ -1,0 +1,360 @@
+// What the page can do to the files of a vault: save a note, create, rename, move and trash notes
+// and folders, and say where an entry is for the file manager. Every path comes from the page, so
+// each one is checked with `vault.validate_rel`, must not name anything hidden (a part that starts
+// with `.`: `.colibri`, `.trash`, `.git`), and must not go through a link to another place. The
+// functions return the new vault-relative paths; the protocol adds the tree and the own-write
+// bookkeeping (changes.colibri).
+import fs
+import fsutil
+import os
+import path
+import str
+import vault
+
+/// The folder of deleted entries, at the top of the vault.
+pub const TRASH = ".trash"
+
+/// The longest name an entry may have (bytes). Real file systems allow about 255.
+const MAX_NAME = 200
+
+/// How many numbered names are tried before giving up.
+const MAX_TRIES = 10000
+
+/// The result of saving a note: either it was written (`conflict` false, `mtime` is the new
+/// modification time) or the file changed on disk meanwhile (`conflict` true, nothing was written,
+/// `disk_text` and `mtime` are what is on disk now).
+pub struct WriteOutcome {
+    conflict: bool
+    mtime: float
+    disk_text: str
+}
+
+/// A note that was just created.
+pub struct Created {
+    path: str
+    mtime: float
+}
+
+fn abs_of(v: vault.Vault, rel: str) -> str => path.join(path.from_native(v.path), rel)
+
+/// Whether anything is at `p`, a link itself included (a broken link counts).
+fn present(p: str) -> bool => fs.stat(p).is_ok()
+
+/// Checks a path for a change: valid, and no part of it hidden.
+pub fn check_visible(rel: str) -> Result[str] {
+    vault.validate_rel(rel)?
+    for part in rel.split("/") {
+        if part.starts_with(".") {
+            return err(
+                error(
+                    "`{rel}` is hidden or private: names that start with `.` cannot be changed here",
+                ),
+            )
+        }
+    }
+    return ok(rel)
+}
+
+/// Checks that no folder on the way to `rel` (the last part is not looked at) is a link: a link
+/// could lead out of the vault. Parts that do not exist yet are fine.
+fn check_no_links(v: vault.Vault, rel: str) -> Result[()] {
+    let parts = rel.split("/")
+    let mut cur = path.from_native(v.path)
+    let mut i = 0
+    while i < parts.len() - 1 {
+        cur = path.join(cur, parts[i])
+        if let ok(info) = fs.stat(cur) {
+            if info.kind == "symlink" {
+                return err(error("`{rel}` goes through a link, which is not allowed"))
+            }
+        }
+        i += 1
+    }
+    return ok(())
+}
+
+/// A path to change: visible and with no links on the way.
+fn check_target(v: vault.Vault, rel: str) -> Result[str] {
+    check_visible(rel)?
+    check_no_links(v, rel)?
+    return ok(rel)
+}
+
+/// A folder of the vault as the page names it: `""` is the vault itself. It must exist.
+fn check_folder(v: vault.Vault, rel: str) -> Result[str] {
+    if rel == "" {
+        return ok("")
+    }
+    check_target(v, rel)?
+    // The last part is a folder, and must not be a link either.
+    let info = fs.stat(abs_of(v, rel)).context("there is no folder `{rel}`")?
+    if info.kind != "dir" {
+        return err(error("`{rel}` is not a folder"))
+    }
+    return ok(rel)
+}
+
+fn join_rel(dir: str, name: str) -> str {
+    if dir == "" {
+        return name
+    }
+    return dir + "/" + name
+}
+
+fn parent_rel(rel: str) -> str {
+    let cut = rel.rfind("/") or {
+        return ""
+    }
+    return rel[0..cut]
+}
+
+fn base_name(rel: str) -> str {
+    let cut = rel.rfind("/") or {
+        return rel
+    }
+    return rel[cut + 1..rel.len()]
+}
+
+fn is_md(name: str) -> bool => name.to_lower().ends_with(".md")
+
+/// `name` with `.md` added when it does not end with it.
+pub fn with_md(name: str) -> str {
+    if is_md(name) {
+        return name
+    }
+    return name + ".md"
+}
+
+/// Names Windows cannot use for a file, whatever the extension (`CON.md` is as bad as `CON`).
+fn reserved(name: str) -> bool {
+    let first = name.split(".")[0].trim_end().to_upper()
+    if ["CON", "PRN", "AUX", "NUL"].contains(first) {
+        return true
+    }
+    if first.len() == 4 && (first.starts_with("COM") || first.starts_with("LPT")) {
+        let digit = first[3..4]
+        return digit >= "1" && digit <= "9"
+    }
+    return false
+}
+
+/// Checks a name the user typed for an entry and gives it back without the space around it. Not
+/// allowed: nothing at all, `/ \ : * ? " < > |` and control characters, a leading `.` (hidden), a
+/// trailing `.` or space and the names Windows reserves (the vault must open on any system).
+pub fn validate_name(name: str) -> Result[str] {
+    let n = name.trim()
+    if n == "" {
+        return err(error("the name is empty"))
+    }
+    if n.len() > MAX_NAME {
+        return err(error("the name is too long"))
+    }
+    for c in n.chars() {
+        if "/\\:*?\"<>|".contains("{c}") || str.ord(c) < 32 || str.ord(c) == 127 {
+            return err(
+                error(
+                    "the name `{n}` must not contain `/ \\ : * ? \" < > |` or control characters",
+                ),
+            )
+        }
+    }
+    if n.starts_with(".") {
+        return err(error("the name `{n}` must not start with `.`"))
+    }
+    if n.ends_with(".") {
+        return err(error("the name `{n}` must not end with `.`"))
+    }
+    if reserved(n) {
+        return err(error("`{n}` is a name the system reserves"))
+    }
+    return ok(n)
+}
+
+/// The first of `stem ext`, `stem 1 ext`, `stem 2 ext`, ... that is not in `dir` yet (`ext` with its
+/// dot, or empty).
+fn free_name(dir: str, stem: str, ext: str) -> Result[str] {
+    let mut n = 0
+    while n < MAX_TRIES {
+        let name = if n == 0 { stem + ext } else { "{stem} {n}{ext}" }
+        if !present(path.join(dir, name)) {
+            return ok(name)
+        }
+        n += 1
+    }
+    return err(error("no free name for `{stem}`"))
+}
+
+fn mtime_of(p: str) -> Result[float] => ok(fs.stat_follow(p)?.modified)
+
+/// Creates the note `name` (default `Untitled`; `.md` is added when missing) in `folder` with
+/// `text`. When the name is taken the next free `name 1.md`, `name 2.md` is used instead.
+pub fn create_note(v: vault.Vault, folder: str, name: str?, text: str) -> Result[Created] {
+    let dir = check_folder(v, folder)?
+    let mut stem = "Untitled"
+    if let some(given) = name {
+        let clean = validate_name(with_md(given.trim()))?
+        stem = clean[0..clean.len() - 3]
+    }
+    if stem == "" {
+        return err(error("the name is empty"))
+    }
+    let file = free_name(abs_of(v, dir), stem, ".md")?
+    let rel = join_rel(dir, file)
+    let full = abs_of(v, rel)
+    fsutil.write_atomic(full, text).context("cannot create `{rel}`")?
+    return ok(Created { path: rel, mtime: mtime_of(full)? })
+}
+
+/// Creates a folder `name` (default `New folder`, then `New folder 1`, ...) in `parent`.
+pub fn create_folder(v: vault.Vault, parent: str, name: str?) -> Result[str] {
+    let dir = check_folder(v, parent)?
+    let mut stem = "New folder"
+    if let some(given) = name {
+        stem = validate_name(given)?
+    }
+    let made = free_name(abs_of(v, dir), stem, "")?
+    let rel = join_rel(dir, made)
+    fs.create_dir(abs_of(v, rel)).context("cannot create `{rel}`")?
+    return ok(rel)
+}
+
+/// Saves a note. `base_mtime` is the modification time the page last saw (0 for a note that must
+/// not exist yet). When the file on disk is newer or older than that, nothing is written and the
+/// result says `conflict`. A file that is gone is written again (the page's text must not be lost).
+/// When the disk already holds exactly this text, nothing is written and it is not a conflict.
+pub fn write_note(v: vault.Vault, rel: str, text: str, base_mtime: float) -> Result[WriteOutcome] {
+    check_target(v, rel)?
+    let full = abs_of(v, rel)
+    if let ok(info) = fs.stat_follow(full) {
+        if info.kind != "file" {
+            return err(error("`{rel}` is not a file"))
+        }
+        let disk = vault.read_note(v, rel)?
+        if (info.modified - base_mtime).abs() > 0.000001 {
+            if disk.text == text {
+                return ok(WriteOutcome { conflict: false, mtime: info.modified, disk_text: "" })
+            }
+            return ok(WriteOutcome { conflict: true, mtime: info.modified, disk_text: disk.text })
+        }
+    }
+    // A file that is gone (deleted since it was read) is written again.
+    fsutil.write_atomic(full, text).context("cannot save `{rel}`")?
+    return ok(WriteOutcome { conflict: false, mtime: mtime_of(full)?, disk_text: "" })
+}
+
+/// Renames an entry within its folder. A `.md` note keeps its `.md` when the new name leaves it
+/// out. Returns the new path. The target must not exist (a change of case only is fine).
+pub fn rename(v: vault.Vault, rel: str, new_name: str) -> Result[str] {
+    check_target(v, rel)?
+    let full = abs_of(v, rel)
+    let info = fs.stat(full).context("cannot find `{rel}`")?
+    let mut name = validate_name(new_name)?
+    if info.kind != "dir" && is_md(base_name(rel)) {
+        name = validate_name(with_md(name))?
+    }
+    let dir = parent_rel(rel)
+    let target = join_rel(dir, name)
+    if target == rel {
+        return ok(rel)
+    }
+    let to = abs_of(v, target)
+    if present(to) {
+        // On a system that ignores case `to` may be the entry itself under another spelling.
+        let same_spelling_ignoring_case = target.to_lower() == rel.to_lower()
+        let listed = fs.list(abs_of(v, dir))?
+        if !same_spelling_ignoring_case || listed.contains(name) {
+            return err(error("`{name}` exists already"))
+        }
+    }
+    fs.rename(full, to).context("cannot rename `{rel}`")?
+    return ok(target)
+}
+
+/// Moves an entry into `to_folder` (`""` for the top of the vault). Returns the new path. A folder
+/// cannot go into itself or below itself, and the target must not exist.
+pub fn move_to(v: vault.Vault, rel: str, to_folder: str) -> Result[str] {
+    check_target(v, rel)?
+    let dir = check_folder(v, to_folder)?
+    let full = abs_of(v, rel)
+    let info = fs.stat(full).context("cannot find `{rel}`")?
+    if info.kind == "dir" && (dir == rel || dir.starts_with(rel + "/")) {
+        return err(error("a folder cannot be moved into itself"))
+    }
+    if parent_rel(rel) == dir {
+        return ok(rel)
+    }
+    let target = join_rel(dir, base_name(rel))
+    if present(abs_of(v, target)) {
+        return err(error("`{base_name(rel)}` exists already in the target folder"))
+    }
+    fs.rename(full, abs_of(v, target)).context("cannot move `{rel}`")?
+    return ok(target)
+}
+
+/// The place in the trash for the entry `rel`: `.trash/<rel>`; when that is taken ` 1`, ` 2` is
+/// added before the extension. A folder of the trash path that is a file there (an older deleted
+/// note of the same name) is numbered the same way. Returns the path inside the vault.
+fn trash_place(v: vault.Vault, rel: str, is_folder: bool) -> Result[str] {
+    let parts = rel.split("/")
+    let mut cur_rel = TRASH
+    let mut i = 0
+    while i < parts.len() - 1 {
+        let mut cand = parts[i]
+        let mut n = 0
+        while present(abs_of(v, join_rel(cur_rel, cand)))
+            && !fs.is_dir(abs_of(v, join_rel(cur_rel, cand))) {
+            n += 1
+            if n > MAX_TRIES {
+                return err(error("no free place in the trash"))
+            }
+            cand = "{parts[i]} {n}"
+        }
+        cur_rel = join_rel(cur_rel, cand)
+        i += 1
+    }
+    let last = parts[parts.len() - 1]
+    let mut stem = last
+    let mut ext_part = ""
+    if !is_folder {
+        if let some(dot) = last.rfind(".") {
+            if dot > 0 {
+                stem = last[0..dot]
+                ext_part = last[dot..last.len()]
+            }
+        }
+    }
+    let dir_abs = abs_of(v, cur_rel)
+    let name = free_name(dir_abs, stem, ext_part)?
+    return ok(join_rel(cur_rel, name))
+}
+
+/// Moves an entry into `<vault>/.trash/` keeping its relative path. Returns where it went.
+pub fn trash(v: vault.Vault, rel: str) -> Result[str] {
+    check_target(v, rel)?
+    let full = abs_of(v, rel)
+    let info = fs.stat(full).context("cannot find `{rel}`")?
+    let place = trash_place(v, rel, info.kind == "dir")?
+    let to = abs_of(v, place)
+    if let some(dir) = path.parent(to) {
+        fs.create_dir(dir).context("cannot make the trash folder")?
+    }
+    fs.rename(full, to).context("cannot move `{rel}` to the trash")?
+    return ok(place)
+}
+
+/// What to start to show the entry in the system's file manager: the program and its arguments.
+/// Windows selects the entry in Explorer, macOS in Finder; elsewhere the folder that holds it is
+/// opened (there is no common way to select).
+pub fn reveal_command(v: vault.Vault, rel: str) -> Result[(str, List[str])] {
+    check_target(v, rel)?
+    let full = abs_of(v, rel)
+    fs.stat(full).context("cannot find `{rel}`")?
+    let platform = os.platform()
+    if platform == "windows" {
+        return ok(("explorer", ["/select," + full.replace("/", "\\")]))
+    }
+    if platform == "macos" {
+        return ok(("open", ["-R", full]))
+    }
+    return ok(("xdg-open", [path.parent(full) or path.from_native(v.path)]))
+}

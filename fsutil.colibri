@@ -2,6 +2,10 @@
 import fs
 import path
 
+/// The ending of the temporary file of `write_atomic`: `notes.md` is written as `notes.md.quartz-tmp`,
+/// a name the vault watcher (shell/src/lib.rs) knows to ignore.
+pub const TMP_SUFFIX = ".quartz-tmp"
+
 /// Writes `text` to `file` so that a crash or a full disk never leaves half a file behind: the text
 /// goes to a temporary file in the same folder (the same file system), which then replaces `file`
 /// by a rename. The folder of `file` is created when it is missing.
@@ -11,11 +15,31 @@ pub fn write_atomic(file: str, text: str) -> Result[()] {
             fs.create_dir(dir)?
         }
     }
-    let tmp = file + ".tmp"
+    let tmp = file + TMP_SUFFIX
     fs.write(tmp, text)?
     fs.rename(tmp, file) or |e| {
         let _ = fs.remove(tmp)
         return err(e)
+    }
+    return ok(())
+}
+
+/// Copies the folder `from` to `to` with everything in it (files and folders; links are skipped).
+/// Names that start with `.` are left out. `to` is created when it is missing.
+pub fn copy_tree(from: str, to: str) -> Result[()] {
+    fs.create_dir(to)?
+    for name in fs.list(from)? {
+        if name.starts_with(".") {
+            continue
+        }
+        let src = path.join(from, name)
+        let dst = path.join(to, name)
+        let info = fs.stat(src)?
+        if info.kind == "dir" {
+            copy_tree(src, dst)?
+        } else if info.kind == "file" {
+            fs.copy(src, dst)?
+        }
     }
     return ok(())
 }
