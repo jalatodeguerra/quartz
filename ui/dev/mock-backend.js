@@ -3,10 +3,12 @@
 //
 // Open ui/index.html through any static server. Add ?selftest to start the self-test flow, and
 // ?vault=1 to auto-open the sample vault the way a real backend does with "open last vault".
-// window.__mock exposes the call log and state for tests.
+// It simulates mtimes (note.write conflicts), the file watcher (note.changed, tree.changed after our own
+// operations and after outside changes) and the trash. window.__mock exposes the call log, the files and
+// `outside` helpers (write, create, remove) that change the "disk" behind the UI's back, for tests.
 
 const SAMPLE = {
-  "Welcome.md": "# Welcome to Quartz\n\nQuartz is a small, fast notes app. Your notes are plain **markdown** files in a folder.\n\n- Press `Ctrl+O` to jump to any note\n- Browse the file tree on the left\n- See [[Getting started]] for the basics\n\n> Editing arrives in a later milestone: notes open read-only for now.\n",
+  "Welcome.md": "# Welcome to Quartz\n\nQuartz is a small, fast notes app. Your notes are plain **markdown** files in a folder.\n\n- Press `Ctrl+O` to jump to any note\n- Browse the file tree on the left\n- See [[Getting started]] for the basics\n\n> Notes are editable: changes save by themselves.\n",
   "Getting started.md": "# Getting started\n\n1. Open a folder as a vault\n2. Pick a note from the tree\n3. Open several notes in tabs\n\n```js\nconsole.log(\"hello\");\n```\n",
   "Inbox.md": "# Inbox\n\n- [ ] Read the roadmap\n- [x] Open the sample vault\n- [ ] Try the quick switcher\n",
   "logo.png": null,
@@ -18,6 +20,9 @@ const SAMPLE = {
 };
 
 const VERSION = "0.2.0";
+const MTIME0 = 1796400000.5;
+const TEXT_EXT = /\.(md|txt)$/i;
+const BAD_NAME = /[\/\\:*?"<>|]/;
 
 export function createMockBackend(deliver) {
   if (window.ipc) throw new Error("mock backend must not load inside the real app");
@@ -34,25 +39,39 @@ export function createMockBackend(deliver) {
   ];
   const workspaces = new Map();
   let openVaultPath = null;
-  const mtime = 1796400000.5;
+
+  // The "disk": files (path -> { text | null for binary, mtime }), folders that exist on their own, the trash.
+  let tick = 0;
+  const nextMtime = () => MTIME0 + ++tick;
+  const files = new Map();
+  const folders = new Set();
+  const trash = new Map();
+  for (const [p, text] of Object.entries(SAMPLE)) files.set(p, { text, mtime: MTIME0 });
+
+  const parentOf = (p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "");
+  const nameOf = (p) => p.slice(p.lastIndexOf("/") + 1);
+  const isFolder = (p) => p === "" || folders.has(p) || [...files.keys()].some((f) => f.startsWith(p + "/"));
+  const exists = (p) => files.has(p) || (p !== "" && isFolder(p));
 
   function buildTree() {
     const root = [];
-    const folders = new Map([["", { children: root }]]);
-    const paths = Object.keys(SAMPLE).sort();
+    const byPath = new Map([["", { children: root }]]);
+    const all = new Set(folders);
+    for (const p of files.keys()) for (let d = parentOf(p); d; d = parentOf(d)) all.add(d);
+    for (const f of folders) for (let d = parentOf(f); d; d = parentOf(d)) all.add(d);
     function folder(path) {
-      if (folders.has(path)) return folders.get(path);
-      const parent = folder(path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
-      const node = { name: path.split("/").pop(), path, kind: "folder", ext: "", children: [] };
+      if (byPath.has(path)) return byPath.get(path);
+      const parent = folder(parentOf(path));
+      const node = { name: nameOf(path), path, kind: "folder", ext: "", children: [] };
       parent.children.push(node);
-      folders.set(path, node);
+      byPath.set(path, node);
       return node;
     }
-    for (const p of paths) {
-      const dir = p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "";
-      const name = p.split("/").pop();
+    for (const d of [...all].sort()) folder(d);
+    for (const p of [...files.keys()].sort()) {
+      const name = nameOf(p);
       const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
-      folder(dir).children.push({ name, path: p, kind: "file", ext });
+      folder(parentOf(p)).children.push({ name, path: p, kind: "file", ext });
     }
     const sortRec = (nodes) => {
       nodes.sort((a, b) => (a.kind !== b.kind ? (a.kind === "folder" ? -1 : 1) : a.name.toLowerCase().localeCompare(b.name.toLowerCase())));
@@ -73,6 +92,42 @@ export function createMockBackend(deliver) {
 
   function checkRel(p) {
     if (typeof p !== "string" || !p || p.startsWith("/") || p.includes("\\") || p.split("/").some((s) => s === ".." || s === "")) throw new Error("invalid path: " + p);
+  }
+  function needVault() {
+    if (!openVaultPath) throw new Error("no vault open");
+  }
+  function checkName(name) {
+    if (typeof name !== "string" || !name.trim()) throw new Error("The name can't be empty.");
+    if (BAD_NAME.test(name)) throw new Error('A name can\'t contain / \\ : * ? " < > |');
+    if (name.startsWith(".")) throw new Error("A name can't start with a dot.");
+  }
+  function checkFolder(p) {
+    if (p !== "") { checkRel(p); if (!isFolder(p)) throw new Error("Folder not found: " + p); }
+  }
+  function joinPath(folder, name) {
+    return folder ? folder + "/" + name : name;
+  }
+  /** First free "base.ext", "base 1.ext", ... in a folder. */
+  function freeName(folder, base, ext) {
+    for (let i = 0; ; i++) {
+      const name = i ? `${base} ${i}${ext}` : base + ext;
+      if (!exists(joinPath(folder, name))) return name;
+    }
+  }
+
+  // Events the real backend sends: the watcher echo after our own changes, and outside changes.
+  const emit = (event, data) => setTimeout(() => deliver(JSON.stringify({ event, data })), 0);
+  const emitTreeSoon = () => setTimeout(() => emit("tree.changed", { tree: buildTree() }), 60);
+  function emitChanged(path) {
+    const f = files.get(path);
+    if (!f || f.text === null || !TEXT_EXT.test(path)) return;
+    setTimeout(() => emit("note.changed", { path, text: f.text, mtime: f.mtime }), 40);
+  }
+
+  function rebase(from, to) {
+    const mv = (p) => (p === from ? to : p.startsWith(from + "/") ? to + p.slice(from.length) : p);
+    for (const [p, f] of [...files]) if (mv(p) !== p) { files.delete(p); files.set(mv(p), f); }
+    for (const p of [...folders]) if (mv(p) !== p) { folders.delete(p); folders.add(mv(p)); }
   }
 
   const handlers = {
@@ -100,15 +155,115 @@ export function createMockBackend(deliver) {
       return null;
     },
     "vault.tree"() {
-      if (!openVaultPath) throw new Error("no vault open");
+      needVault();
       return { tree: buildTree() };
     },
     "note.read"({ path }) {
-      if (!openVaultPath) throw new Error("no vault open");
+      needVault();
       checkRel(path);
-      if (!(path in SAMPLE)) throw new Error("File not found: " + path);
-      if (SAMPLE[path] === null) throw new Error("Not a text file: " + path);
-      return { path, text: SAMPLE[path], mtime };
+      const f = files.get(path);
+      if (!f) throw new Error("File not found: " + path);
+      if (f.text === null) throw new Error("Not a text file: " + path);
+      return { path, text: f.text, mtime: f.mtime };
+    },
+    "note.write"({ path, text, base_mtime }) {
+      needVault();
+      checkRel(path);
+      if (typeof text !== "string") throw new Error("text must be a string");
+      const f = files.get(path);
+      if (!f) {
+        if (base_mtime !== 0) throw new Error("File not found: " + path);
+        checkFolder(parentOf(path));
+        const created = { text, mtime: nextMtime() };
+        files.set(path, created);
+        emitTreeSoon();
+        return { mtime: created.mtime };
+      }
+      if (f.text === null) throw new Error("Not a text file: " + path);
+      if (f.mtime !== base_mtime) return { conflict: true, disk_text: f.text, mtime: f.mtime };
+      f.text = text;
+      f.mtime = nextMtime();
+      return { mtime: f.mtime };
+    },
+    "note.create"({ folder = "", name, text = "" }) {
+      needVault();
+      checkFolder(folder);
+      let file;
+      if (name === undefined || name === null || name === "") file = freeName(folder, "Untitled", ".md");
+      else {
+        checkName(name);
+        const m = /^(.*?)(\.(md|txt))?$/i.exec(name);
+        file = freeName(folder, m[1], m[2] || ".md");
+      }
+      const path = joinPath(folder, file);
+      const f = { text, mtime: nextMtime() };
+      files.set(path, f);
+      emitTreeSoon();
+      return { path, mtime: f.mtime, tree: buildTree() };
+    },
+    "folder.create"({ parent = "", name }) {
+      needVault();
+      checkFolder(parent);
+      let n;
+      if (name === undefined || name === null || name === "") n = freeName(parent, "New folder", "");
+      else { checkName(name); n = freeName(parent, name, ""); }
+      const path = joinPath(parent, n);
+      folders.add(path);
+      emitTreeSoon();
+      return { path, tree: buildTree() };
+    },
+    "entry.rename"({ path, new_name }) {
+      needVault();
+      checkRel(path);
+      if (!exists(path)) throw new Error("Not found: " + path);
+      checkName(new_name);
+      let name = new_name.trim();
+      if (files.has(path) && /\.md$/i.test(path) && !/\.md$/i.test(name)) name += ".md";
+      const to = joinPath(parentOf(path), name);
+      if (to !== path && exists(to)) throw new Error(`"${name}" already exists in this folder.`);
+      if (to !== path) rebase(path, to);
+      emitTreeSoon();
+      return { path: to, tree: buildTree() };
+    },
+    "entry.move"({ path, to_folder }) {
+      needVault();
+      checkRel(path);
+      if (!exists(path)) throw new Error("Not found: " + path);
+      checkFolder(to_folder);
+      if (isFolder(path) && !files.has(path) && (to_folder === path || to_folder.startsWith(path + "/"))) throw new Error("A folder can't be moved into itself.");
+      const to = joinPath(to_folder, nameOf(path));
+      if (to === path) return { path, tree: buildTree() };
+      if (exists(to)) throw new Error(`"${nameOf(path)}" already exists in ${to_folder || "the vault root"}.`);
+      rebase(path, to);
+      emitTreeSoon();
+      return { path: to, tree: buildTree() };
+    },
+    "entry.trash"({ path }) {
+      needVault();
+      checkRel(path);
+      if (!exists(path)) throw new Error("Not found: " + path);
+      const inside = (p) => p === path || p.startsWith(path + "/");
+      for (const [p, f] of [...files]) {
+        if (!inside(p)) continue;
+        let dest = ".trash/" + p;
+        for (let i = 1; trash.has(dest); i++) dest = ".trash/" + p.replace(/(\.[^./]*)?$/, ` ${i}$1`);
+        trash.set(dest, f);
+        files.delete(p);
+      }
+      for (const p of [...folders]) if (inside(p)) folders.delete(p);
+      emitTreeSoon();
+      return { tree: buildTree() };
+    },
+    "entry.reveal"({ path }) {
+      needVault();
+      checkRel(path);
+      if (!exists(path)) throw new Error("Not found: " + path);
+      return null;
+    },
+    "selftest.touch"({ path, text }) {
+      needVault();
+      outside.write(path, text);
+      return null;
     },
     "settings.set"({ key, value }) {
       if (!SETTING_KEYS.includes(key)) throw new Error("Unknown setting: " + key);
@@ -118,7 +273,7 @@ export function createMockBackend(deliver) {
       return { ...settings };
     },
     "workspace.save"(ws) {
-      if (!openVaultPath) throw new Error("no vault open");
+      needVault();
       workspaces.set(openVaultPath, JSON.parse(JSON.stringify(ws)));
       return null;
     },
@@ -132,7 +287,24 @@ export function createMockBackend(deliver) {
     },
   };
 
-  const mock = { calls: log, settings, workspaces, selftest: null, handlers };
+  // Changes made behind the UI's back (another program, a sync tool), with the watcher events they cause.
+  const outside = {
+    // silent: true skips the note.changed event (a watcher that has not noticed yet).
+    write(path, text, { silent = false } = {}) {
+      checkRel(path);
+      const f = files.get(path);
+      if (f) { f.text = text; f.mtime = nextMtime(); }
+      else { files.set(path, { text, mtime: nextMtime() }); emitTreeSoon(); }
+      if (!silent) emitChanged(path);
+    },
+    remove(path) {
+      files.delete(path);
+      for (const p of [...folders]) if (p === path || p.startsWith(path + "/")) folders.delete(p);
+      emitTreeSoon();
+    },
+  };
+
+  const mock = { calls: log, settings, workspaces, selftest: null, handlers, files, folders, trash, outside, text: (p) => (files.get(p) || {}).text };
   window.__mock = mock;
 
   return function postMessage(text) {

@@ -1,4 +1,5 @@
 // Tiny DOM helpers.
+import { request } from "./backend.js";
 
 /** el("button.ic.ic-30", { "aria-label": "x", onclick: fn }, child, "text") */
 export function el(spec, attrs = {}, ...children) {
@@ -34,12 +35,17 @@ export function html(markup) {
   return t.content.firstElementChild;
 }
 
-/** Shows an error (or notice) bottom right for a few seconds. */
-export function toast(message) {
+const TOAST_MS = { error: 6000, info: 3500, warn: 9000 };
+const TOAST_ICON = { error: '<path d="M6 3v4M6 9v.01"/>', info: '<path d="m2 6 3 3 5-6"/>', warn: '<path d="M6 2.5v4M6 9v.01"/>' };
+
+/** Shows a message bottom right for a few seconds. kind: "error" (default), "info" or "warn". */
+export function toast(message, kind = "error") {
   const root = document.getElementById("toasts");
-  const node = el("div.toast", { role: "status" }, String(message));
+  const node = el("div.toast." + kind, { role: "status" },
+    el("span.toast-ic", { html: `<svg width="14" height="14" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">${TOAST_ICON[kind] || TOAST_ICON.info}</svg>` }),
+    el("span", {}, String(message)));
   root.append(node);
-  setTimeout(() => node.remove(), 6000);
+  setTimeout(() => node.remove(), TOAST_MS[kind] || 6000);
 }
 
 /** Resolves when predicate() is truthy; rejects after timeoutMs. */
@@ -54,4 +60,30 @@ export function waitFor(predicate, what, timeoutMs = 4000) {
       setTimeout(poll, 30);
     })();
   });
+}
+
+/** Copies text to the clipboard (async API first, then the old execCommand route). */
+export async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (e) {
+    const ta = el("textarea", { style: "position:fixed;left:-9999px;top:0", "aria-hidden": "true" });
+    ta.value = text;
+    document.body.append(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (err) { ok = false; }
+    ta.remove();
+    return ok;
+  }
+}
+
+/** Opens the OS file manager on a vault-relative entry. */
+export async function revealEntry(path) {
+  try {
+    await request("entry.reveal", { path });
+  } catch (e) {
+    toast("Could not open the file manager: " + e.message);
+  }
 }

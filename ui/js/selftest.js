@@ -1,9 +1,11 @@
 // UI side of the self-test flow (colibri run . -- --selftest): drives the real UI through its normal code
 // paths, then reports with selftest.done {ok, detail}. Any exception means ok: false.
 import { request } from "./backend.js";
-import { state } from "./state.js";
+import { state, setTree } from "./state.js";
 import { waitFor } from "./dom.js";
-import { currentText } from "./editor.js";
+import { currentText, insertText, isDirty, shownPath } from "./editor.js";
+import { openFile } from "./tabs.js";
+import { doRename, doMove, doTrash } from "./fileops.js";
 
 const $ = (sel) => document.querySelector(sel);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -46,6 +48,9 @@ export async function runSelftest({ note }) {
     await waitFor(() => !$(".overlay"), "the quick switcher to close");
 
     assert(state.active === note, "the note should still be active");
+
+    // 6. Milestone 3: create, edit, autosave, outside change, rename, move, trash.
+    await editAndFiles();
     result = { ok: true, detail: "ui selftest passed" };
   } catch (e) {
     result = { ok: false, detail: String(e && e.message ? e.message : e) };
@@ -55,6 +60,43 @@ export async function runSelftest({ note }) {
   } catch (e) {
     /* backend is gone already */
   }
+}
+
+async function editAndFiles() {
+  const created = await request("note.create", { folder: "" });
+  setTree(created.tree);
+  let path = created.path;
+  openFile(path);
+  await waitFor(() => shownPath() === path, "the new note in the editor");
+
+  // Typing marks the tab dirty at once; the autosave writes it and clears the dot.
+  const typed = "Selftest line one.\n";
+  insertText(typed);
+  assert(isDirty(path), "the note should be dirty right after typing");
+  await waitFor(() => $(`.tab[data-path="${path}"].dirty`), "the dirty dot on the tab");
+  await waitFor(() => !isDirty(path), "the autosave to finish", 5000);
+  assert(!$(`.tab[data-path="${path}"].dirty`), "the dirty dot should be gone after saving");
+  const onDisk = await request("note.read", { path });
+  assert(onDisk.text === typed, `the autosaved text on disk is ${JSON.stringify(onDisk.text)}`);
+
+  // An outside edit of the open, clean note shows up in the editor.
+  const outside = "Changed outside the app.\n";
+  await request("selftest.touch", { path, text: outside });
+  await waitFor(() => currentText() === outside, "the note.changed reload of the outside edit", 3000);
+  assert(!isDirty(path), "a reloaded note should not be dirty");
+
+  // Rename, move into Projects/, trash: the tab follows each step.
+  path = await doRename(path, "Selftest renamed.md");
+  assert(state.files.has(path) && state.tabs.includes(path) && state.active === path, "the tab should follow the rename to " + path);
+  await waitFor(() => currentText() === outside && shownPath() === path, "the renamed note in the editor");
+  path = await doMove(path, "Projects");
+  assert(path === "Projects/Selftest renamed.md" && state.tabs.includes(path) && state.active === path, "the tab should follow the move to " + path);
+  assert((await request("note.read", { path })).text === outside, "the moved note keeps its text");
+  await doTrash(path);
+  assert(!state.files.has(path), "the trashed note should be gone from the tree");
+  assert(!state.tabs.includes(path), "the trashed note's tab should be closed");
+  const tree = await request("vault.tree", {});
+  assert(!JSON.stringify(tree.tree).includes("Selftest renamed"), "the trashed note should be gone from the backend tree");
 }
 
 function esc() {

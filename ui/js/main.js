@@ -6,7 +6,9 @@ import { initPanels, toggleLeft, toggleRight } from "./panels.js";
 import { initShell } from "./shell.js";
 import { initTabs, setNewTabHandler, closeTab } from "./tabs.js";
 import { initTree, setLeaveVaultHandler } from "./tree.js";
-import { initEditor } from "./editor.js";
+import { initEditor, saveActive, flushAll } from "./editor.js";
+import { initFileOps, createNote, renameActive, defaultFolder } from "./fileops.js";
+import { isMenuOpen, closeMenu } from "./menu.js";
 import { initWelcome, setOpenVaultHandler } from "./welcome.js";
 import { openSettings, applySettings } from "./settings.js";
 import { openSwitcher } from "./switcher.js";
@@ -50,6 +52,8 @@ async function openVault(path) {
 
 async function leaveVault() {
   closeModal();
+  closeMenu();
+  await flushAll();
   await flush();
   setEnabled(false);
   try {
@@ -68,14 +72,21 @@ async function leaveVault() {
 }
 
 function onKeydown(e) {
+  if (e.key === "F2" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (state.vault && state.active && !isModalOpen() && !isMenuOpen()) { e.preventDefault(); renameActive(); }
+    return;
+  }
   const hk = matchHotkey(e);
   if (!hk) return;
   const inVault = !!state.vault;
   if (hk.id === "settings") { e.preventDefault(); openSettings(); return; }
   if (!inVault || (isModalOpen() && hk.id !== "switcher")) return;
+  if (isMenuOpen()) closeMenu();
   e.preventDefault();
   if (hk.id === "switcher") { if (isModalOpen()) closeModal(); else openSwitcher(); }
   else if (hk.id === "close-tab" && state.active) closeTab(state.active);
+  else if (hk.id === "save") saveActive();
+  else if (hk.id === "new-note") createNote(defaultFolder());
   else if (hk.id === "left") toggleLeft();
   else if (hk.id === "right") toggleRight();
 }
@@ -92,6 +103,7 @@ async function boot() {
   initShell();
   initTabs();
   initTree();
+  initFileOps();
   initEditor(openSwitcher);
   initWelcome();
   initWorkspace();

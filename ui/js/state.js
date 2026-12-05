@@ -1,5 +1,5 @@
 // Shared UI state plus a minimal topic based change notification.
-// Topics: "settings", "recent", "vault", "tree", "tabs", "active", "layout", "expanded".
+// Topics: "settings", "recent", "vault", "tree", "tabs", "active", "layout", "expanded", "dirty".
 
 export const state = {
   version: "",
@@ -10,6 +10,7 @@ export const state = {
   files: new Map(), // rel path -> Node (files and folders), rebuilt from tree
   tabs: [], // rel paths
   active: null,
+  deleted: new Set(), // open tab paths whose file is gone from the tree (kept because they have unsaved edits)
   expanded: new Set(), // rel folder paths
   leftW: 260,
   rightW: 280,
@@ -30,7 +31,7 @@ export function emit(topic) {
   for (const fn of [...(subs.get(topic) || [])]) fn();
 }
 
-/** Replaces the file tree and rebuilds the path index. Hook for the file watcher in later milestones. */
+/** Replaces the file tree and rebuilds the path index. Called for every tree the backend sends. */
 export function setTree(tree) {
   state.tree = tree;
   state.files = new Map();
@@ -46,4 +47,22 @@ export function setTree(tree) {
 export function fileTitle(path) {
   const name = path.split("/").pop();
   return name.replace(/\.md$/i, "");
+}
+
+export function dirName(path) {
+  const i = path.lastIndexOf("/");
+  return i < 0 ? "" : path.slice(0, i);
+}
+
+export function baseName(path) {
+  return path.slice(path.lastIndexOf("/") + 1);
+}
+
+/** Every folder node in the tree, depth first, with its depth. */
+export function folderList() {
+  const out = [];
+  (function walk(nodes, depth) {
+    for (const n of nodes) if (n.kind === "folder") { out.push({ node: n, depth }); walk(n.children || [], depth + 1); }
+  })(state.tree, 0);
+  return out;
 }
