@@ -1,0 +1,5 @@
+[package]
+name = "quartz"
+
+[rust-dependencies]
+shell = { path = "shell/" }

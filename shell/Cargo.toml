@@ -1,0 +1,12 @@
+[package]
+name = "quartz-shell"
+description = "Rust side of Quartz: a native window with a WebView, driven by polling from Colibri"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# Must be the crates.io requirement: `colibri` patches it to the engine source (COLIBRI_SOURCE).
+colibri-runtime = "0.1"
+tao = "0.38"
+wry = "0.58"
