@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <title>Quartz</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+  <div id="app">
+    <!-- Title bar: the logo on the welcome screen, panel toggles + tabs in a vault -->
+    <header id="titlebar">
+      <div id="title-welcome" class="title-welcome"></div>
+      <div id="title-app" class="title-app" hidden>
+        <div id="title-left" class="title-left"></div>
+        <div id="tabs" class="tabs" role="tablist" aria-label="Open notes"></div>
+        <div class="title-right"></div>
+      </div>
+    </header>
+
+    <section id="welcome" class="welcome" hidden></section>
+
+    <div id="shell" class="shell" hidden>
+      <nav id="ribbon" class="ribbon" aria-label="Ribbon"></nav>
+      <aside id="left" class="panel panel-left" aria-label="Left panel"></aside>
+      <div id="rs-left" class="rs" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Resize left panel, use arrow keys"></div>
+      <main id="main" class="main">
+        <div id="crumbs" class="crumbs"></div>
+        <div id="editor-host" class="editor-host"></div>
+        <div id="note-msg" class="note-msg" hidden></div>
+        <div id="empty" class="note-msg" hidden></div>
+      </main>
+      <div id="rs-right" class="rs" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Resize right panel, use arrow keys"></div>
+      <aside id="right" class="panel panel-right" aria-label="Right panel"></aside>
+    </div>
+
+    <div id="modal-root"></div>
+    <div id="toasts" class="toasts" aria-live="polite"></div>
+  </div>
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>

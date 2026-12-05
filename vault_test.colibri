@@ -1,0 +1,158 @@
+// Path validation, the tree, notes and the workspace, on a throw-away folder.
+import fs
+import json
+import path
+import vault
+
+/// A new empty folder, and the folder removed again by the caller.
+fn scratch() -> str => fs.make_temp_dir("quartz-test-").expect("a temp folder")
+
+fn write(root: str, rel: str, text: str) {
+    let file = path.join(root, rel)
+    fs.create_dir(path.parent(file) or ".").expect("folder")
+    fs.write(file, text).expect("write")
+}
+
+test "good relative paths are accepted" {
+    for p in ["a.md", "Projects/Quartz/ideas.md", "a b/c d.md", "a/.hidden", "..a/b..", "é/ü.md"] {
+        assert_eq(vault.validate_rel(p) or "REJECTED", p)
+    }
+}
+
+test "bad paths are rejected" {
+    let bad = [
+        "",
+        "/",
+        "/etc/passwd",
+        "C:/Windows",
+        "C:\\Windows",
+        "a\\b.md",
+        "..",
+        "../x.md",
+        "a/../b.md",
+        "a/..",
+        "./a.md",
+        "a/./b.md",
+        "a//b.md",
+        "a/",
+        "a/b/",
+        "//server/share",
+        "a\0b.md",
+        "file.md:stream",
+    ]
+    for p in bad {
+        assert(vault.validate_rel(p).is_err(), "should be rejected: {json.encode(p) or p}")
+    }
+}
+
+test "the tree sorts folders first, ignoring case, and hides dot entries" {
+    let root = scratch()
+    defer fs.remove_tree(root).expect("cleanup")
+    write(root, "b.md", "b")
+    write(root, "A.md", "a")
+    write(root, "c.txt", "c")
+    write(root, "Zeta/inner.md", "z")
+    write(root, "alpha/Deep/x.md", "x")
+    write(root, "alpha/y.PNG", "y")
+    write(root, ".colibri/workspace.json", "{{}}")
+    write(root, ".git/config", "")
+    write(root, "alpha/.trash/gone.md", "")
+    let tree = vault.tree(root).expect("tree")
+    assert_eq(tree.map(fn(n) => n.name), ["alpha", "Zeta", "A.md", "b.md", "c.txt"])
+    let alpha = tree[0]
+    assert_eq(alpha.kind, "folder")
+    assert_eq(alpha.path, "alpha")
+    assert_eq(alpha.children.map(fn(n) => n.path), ["alpha/Deep", "alpha/y.PNG"])
+    assert_eq(alpha.children[1].ext, "png")
+    assert_eq(alpha.children[0].children[0].path, "alpha/Deep/x.md")
+    assert_eq(tree[2].ext, "md")
+    assert_eq(tree[2].kind, "file")
+}
+
+test "node values carry children for folders only" {
+    let root = scratch()
+    defer fs.remove_tree(root).expect("cleanup")
+    write(root, "f/a.md", "")
+    let tree = vault.tree(root).expect("tree")
+    let folder = vault.node_value(tree[0])
+    assert(folder.get("children").is_some())
+    let file = vault.node_value(tree[0].children[0])
+    assert(file.get("children").is_none())
+    assert_eq((file.get("ext") or json.Value.null()).as_str(), some("md"))
+}
+
+test "an empty or missing vault folder" {
+    let root = scratch()
+    defer fs.remove_tree(root).expect("cleanup")
+    assert_eq(vault.tree(root).expect("tree").len(), 0)
+    assert(vault.tree(path.join(root, "nope")).is_err())
+}
+
+test "opening a vault creates .colibri and refuses a file" {
+    let root = scratch()
+    defer fs.remove_tree(root).expect("cleanup")
+    write(root, "n.md", "x")
+    let v = vault.open(root).expect("open")
+    assert(fs.is_dir(path.join(root, ".colibri")))
+    assert_eq(v.name, path.file_name(root).expect("name"))
+    assert(vault.open(path.join(root, "n.md")).is_err())
+    assert(vault.open(path.join(root, "missing")).is_err())
+}
+
+test "reading notes" {
+    let root = scratch()
+    defer fs.remove_tree(root).expect("cleanup")
+    write(root, "Welcome.md", "Welcome to Quartz\nhéllo")
+    write(root, "sub/n.md", "x")
+    fs.write_bytes(path.join(root, "bin.dat"), Bytes([255, 254, 0, 1])).expect("bytes")
+    let v = vault.open(root).expect("open")
+    let note = vault.read_note(v, "Welcome.md").expect("read")
+    assert_eq(note.path, "Welcome.md")
+    assert_eq(note.text, "Welcome to Quartz\nhéllo")
+    assert(note.mtime > 0.0)
+    assert_eq(vault.read_note(v, "sub/n.md").expect("read").text, "x")
+    assert(vault.read_note(v, "sub").is_err(), "a folder is not a note")
+    assert(vault.read_note(v, "missing.md").is_err())
+    assert(vault.read_note(v, "bin.dat").is_err(), "binary is an error")
+    assert(vault.read_note(v, "../outside.md").is_err())
+    assert(vault.read_note(v, "/etc/passwd").is_err())
+}
+
+test "the workspace round trips, and bad ones are refused" {
+    let root = scratch()
+    defer fs.remove_tree(root).expect("cleanup")
+    let v = vault.open(root).expect("open")
+    assert(vault.load_workspace(v).is_none())
+    let ws = vault.Workspace {
+        tabs: ["a.md", "d/b.md"],
+        active: some("d/b.md"),
+        left_width: 300,
+        right_width: 250,
+        left_open: false,
+        right_open: true,
+        expanded: ["d"],
+    }
+    vault.save_workspace(v, ws).expect("save")
+    assert_eq(vault.load_workspace(v), some(ws))
+    assert(!fs.exists(path.join(root, ".colibri/workspace.json.tmp")), "no temp file is left")
+    let doc = json
+        .parse(
+            r#"{"tabs":["../x.md"],"active":null,"left_width":1,"right_width":1,"left_open":true,"right_open":true,"expanded":[]}"#,
+        )
+        .expect("json")
+    assert(vault.parse_workspace(doc).is_err())
+    let wrong = json.parse(r#"{"tabs":"a.md"}"#).expect("json")
+    assert(vault.parse_workspace(wrong).is_err())
+    let partial = json.parse(r#"{"tabs":["a.md"],"active":null}"#).expect("json")
+    let got = vault.parse_workspace(partial).expect("partial is fine")
+    assert_eq(got.left_width, 260)
+    assert_eq(got.active, none)
+}
+
+test "a damaged workspace file reads as none" {
+    let root = scratch()
+    defer fs.remove_tree(root).expect("cleanup")
+    let v = vault.open(root).expect("open")
+    write(root, ".colibri/workspace.json", "{{not json")
+    assert(vault.load_workspace(v).is_none())
+}

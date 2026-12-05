@@ -1,0 +1,107 @@
+// Quartz: a markdown vault editor. Opens a window and answers its page.
+//
+//   colibri run .                       the window, until it is closed
+//   colibri run . -- --vault=PATH       open this vault at start
+//   colibri run . -- --ui=some/folder   another UI folder (default: ./ui)
+//   colibri run . -- --selftest         headless-friendly check: prints QUARTZ OK and exits 0
+//
+// The UI folder and the sample vault are resolved against the current folder (`colibri run .` from
+// the package folder, which `tools/run.ps1` makes sure of), because a Colibri program has no way to
+// ask where its own files are (see the README).
+import args
+import fs
+import os
+import path
+import protocol
+import shell
+import time
+
+/// How long the self-test may take before it fails.
+const SELFTEST_SECONDS = 20.0
+
+/// A path made absolute against the current folder.
+fn absolute(p: str) -> Result[str] {
+    let clean = path.from_native(p)
+    if path.is_absolute(clean) {
+        return ok(clean)
+    }
+    return ok(path.normalize(path.join(os.cwd()?, clean)))
+}
+
+/// Drains the page's messages ~60 times a second and answers them, then sends the events that are
+/// waiting. While a handler waits (the folder dialog) the other coroutines keep running.
+fn pump(win: shell.Window, app: protocol.App) {
+    while win.is_open() {
+        while let some(text) = win.poll() {
+            win.send(protocol.handle(app, text)) or print("send failed")
+        }
+        while !app.events.is_empty() {
+            win.send(app.events.remove(0)) or print("send failed")
+        }
+        wait_real(0.016)
+    }
+}
+
+/// Ends the self-test: closes the window when the page reported (or after the time limit).
+fn judge(win: shell.Window, app: protocol.App) {
+    let start = time.now()
+    while win.is_open() && !app.done {
+        if time.now() - start > SELFTEST_SECONDS {
+            app.done_detail = "no result from the page after {SELFTEST_SECONDS} s"
+            break
+        }
+        wait_real(0.05)
+    }
+    if !app.done && app.done_detail == "" {
+        app.done_detail = "the window was closed before the page reported"
+    }
+    win.close()
+}
+
+fn main() -> Result[()] {
+    args.check(["selftest"], ["ui", "vault"])?
+    let selftest = args.flag("selftest")
+
+    // The self-test must not touch the real config: use a throw-away folder unless one is given.
+    let mut scratch: str? = none
+    if selftest && (os.env("QUARTZ_CONFIG_DIR") or "") == "" {
+        let dir = fs.make_temp_dir("quartz-selftest-")?
+        os.set_env("QUARTZ_CONFIG_DIR", dir)
+        scratch = some(dir)
+    }
+    defer {
+        if let some(dir) = scratch {
+            let _ = fs.remove_tree(dir)
+        }
+    }
+
+    let ui = args.value("ui") or path.join(os.cwd()?, "ui")
+    let mut vault_arg: str? = none
+    if let some(v) = args.value("vault") {
+        vault_arg = some(absolute(v)?)
+    } else if selftest {
+        vault_arg = some(absolute("sample-vault")?)
+    }
+
+    let app = protocol.new_app(selftest)
+    protocol.boot(app, vault_arg)
+
+    let win = shell.Window.open("Quartz", ui, 1200, 780)?
+    let p = go pump(win, app)
+    if !selftest {
+        p.join()
+        return ok(())
+    }
+
+    // The self-test ends the program itself: the pump may be stuck in a dialog nobody can answer.
+    (go judge(win, app)).join()
+    if app.done && app.done_ok {
+        if app.done_detail != "" {
+            print("self-test: {app.done_detail}")
+        }
+        print("QUARTZ OK")
+        os.exit(0)
+    }
+    print("QUARTZ FAILED: {app.done_detail}")
+    os.exit(1)
+}

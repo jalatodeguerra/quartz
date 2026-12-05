@@ -1,0 +1,112 @@
+// Quartz UI entry point: boot state from the backend, wire modules together.
+import * as backend from "./backend.js";
+import { state, emit, setTree } from "./state.js";
+import { el, toast } from "./dom.js";
+import { initPanels, toggleLeft, toggleRight } from "./panels.js";
+import { initShell } from "./shell.js";
+import { initTabs, setNewTabHandler, closeTab } from "./tabs.js";
+import { initTree, setLeaveVaultHandler } from "./tree.js";
+import { initEditor } from "./editor.js";
+import { initWelcome, setOpenVaultHandler } from "./welcome.js";
+import { openSettings, applySettings } from "./settings.js";
+import { openSwitcher } from "./switcher.js";
+import { isModalOpen, closeModal } from "./modal.js";
+import { matchHotkey } from "./hotkeys.js";
+import { initWorkspace, restore, setEnabled, flush } from "./workspace.js";
+import { runSelftest } from "./selftest.js";
+
+function showScreen(name) {
+  const app = name === "app";
+  document.getElementById("welcome").hidden = app;
+  document.getElementById("title-welcome").hidden = app;
+  document.getElementById("shell").hidden = !app;
+  document.getElementById("title-app").hidden = !app;
+}
+
+async function enterVault(vault) {
+  setEnabled(false);
+  state.vault = { path: vault.path, name: vault.name };
+  emit("vault");
+  setTree(vault.tree);
+  restore(vault.workspace);
+  // Keep the welcome list in step with what the backend did (vault moved to the front of recent).
+  state.recent = [{ path: vault.path, name: vault.name, opened_at: Date.now() / 1000, exists: true }, ...state.recent.filter((r) => r.path !== vault.path)].slice(0, 10);
+  emit("recent");
+  emit("tabs");
+  emit("expanded");
+  emit("layout");
+  emit("active");
+  showScreen("app");
+  setEnabled(true);
+}
+
+async function openVault(path) {
+  try {
+    await enterVault(await backend.request("vault.open", { path }));
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+async function leaveVault() {
+  closeModal();
+  await flush();
+  setEnabled(false);
+  try {
+    await backend.request("vault.close", {});
+  } catch (e) {
+    toast(e.message);
+  }
+  state.vault = null;
+  state.tabs = [];
+  state.active = null;
+  setTree([]);
+  emit("vault");
+  emit("tabs");
+  emit("active");
+  showScreen("welcome");
+}
+
+function onKeydown(e) {
+  const hk = matchHotkey(e);
+  if (!hk) return;
+  const inVault = !!state.vault;
+  if (hk.id === "settings") { e.preventDefault(); openSettings(); return; }
+  if (!inVault || (isModalOpen() && hk.id !== "switcher")) return;
+  e.preventDefault();
+  if (hk.id === "switcher") { if (isModalOpen()) closeModal(); else openSwitcher(); }
+  else if (hk.id === "close-tab" && state.active) closeTab(state.active);
+  else if (hk.id === "left") toggleLeft();
+  else if (hk.id === "right") toggleRight();
+}
+
+async function boot() {
+  await backend.init();
+  const ready = await backend.request("app.ready", {});
+  state.version = ready.version;
+  state.settings = ready.settings;
+  state.recent = ready.recent;
+  applySettings();
+
+  initPanels();
+  initShell();
+  initTabs();
+  initTree();
+  initEditor(openSwitcher);
+  initWelcome();
+  initWorkspace();
+  setNewTabHandler(openSwitcher);
+  setOpenVaultHandler(openVault);
+  setLeaveVaultHandler(leaveVault);
+  document.addEventListener("keydown", onKeydown);
+
+  if (ready.vault) await enterVault(ready.vault);
+  else showScreen("welcome");
+  emit("settings");
+
+  if (ready.selftest) runSelftest(ready.selftest);
+}
+
+boot().catch((e) => {
+  document.body.replaceChildren(el("pre", { style: "padding:24px;color:#F87171;white-space:pre-wrap" }, "Quartz could not start: " + e.message));
+});

@@ -1,0 +1,298 @@
+// The messages between the page and Colibri, and what Colibri does with them. No window and no
+// clock of its own in here: `handle` takes the text of a message and gives the text of the answer,
+// so the tests (protocol_test.colibri) drive it directly. The page's side is ui/js/backend.js.
+//
+// Page to Colibri, through `window.ipc.postMessage(text)`, a request:
+//     {"id": 7, "method": "vault.open", "params": {...}}          (`params` is an object)
+// Colibri to page, through `window.quartz.receive(text)`:
+//     {"id": 7, "ok": <result>}                                   the answer to a request
+//     {"id": 7, "error": "what went wrong"}                       ... when it failed
+//     {"event": "name", "data": {...}}                            unsolicited (none yet; see `event`)
+//
+// Methods: app.ready, app.pick_folder, vault.open, vault.close, vault.tree, note.read,
+// settings.set, workspace.save, recent.remove, selftest.done. An unknown method, a missing or wrong
+// parameter, or a failing handler all end in an `error` answer; nothing here panics on bad input.
+import config
+import fs
+import json
+import path
+import shell
+import time
+import vault
+
+pub const VERSION = "0.2.0"
+
+/// What the self-test asks of the page: open this note.
+const SELFTEST_NOTE = "Welcome.md"
+
+/// The state behind the page. A class, so that the pump and the tests share one value.
+pub class App {
+    settings: config.Settings
+    recent: List[config.Recent]
+    /// The open vault, if any.
+    current: vault.Vault?
+    /// True when run with `--selftest`.
+    selftest: bool
+    /// Set by `selftest.done`.
+    done: bool
+    done_ok: bool
+    done_detail: str
+    /// Events waiting to be sent to the page (see `event`).
+    events: List[str]
+}
+
+/// A new app state from the saved config.
+pub fn new_app(selftest: bool) -> App {
+    let c = config.load()
+    return App {
+        settings: c.settings,
+        recent: c.recent,
+        current: none,
+        selftest: selftest,
+        done: false,
+        done_ok: false,
+        done_detail: "",
+        events: [],
+    }
+}
+
+fn jstr(s: str) -> str => json.encode(s) or "\"\""
+
+/// The text of an `ok` answer. `result_json` is the JSON text of the result.
+pub fn ok_response(id_json: str, result_json: str) -> str {
+    return "{{\"id\":" + id_json + ",\"ok\":" + result_json + "}}"
+}
+
+pub fn error_response(id_json: str, message: str) -> str {
+    return "{{\"id\":" + id_json + ",\"error\":" + jstr(message) + "}}"
+}
+
+/// The text of an event for the page: `data_json` is the JSON text of its data.
+pub fn event(name: str, data_json: str) -> str {
+    return "{{\"event\":" + jstr(name) + ",\"data\":" + data_json + "}}"
+}
+
+/// Queues an event; the pump sends what is queued.
+pub fn push_event(app: App, name: str, data_json: str) {
+    app.events.push(event(name, data_json))
+}
+
+fn to_value[T](x: T) -> Result[json.Value] => json.parse(json.encode(x)?)
+
+fn object(entries: List[(str, json.Value)]) -> json.Value {
+    let m = Map[str, json.Value]()
+    for (k, v) in entries {
+        m[k] = v
+    }
+    return json.Value.map(m)
+}
+
+fn str_param(params: json.Value, key: str) -> Result[str] {
+    let v = params.get(key) or {
+        return err(error("missing parameter `{key}`"))
+    }
+    return ok(
+        v.as_str() or {
+            return err(error("parameter `{key}` must be a string"))
+        },
+    )
+}
+
+fn need_vault(app: App) -> Result[vault.Vault] {
+    return ok(
+        app.current or {
+            return err(error("no vault is open"))
+        },
+    )
+}
+
+fn save_config(app: App) -> Result[()] {
+    return config.save(config.Config { settings: app.settings, recent: app.recent })
+}
+
+fn vault_value(v: vault.Vault) -> Result[json.Value] {
+    let tree = vault.tree(v.path)?
+    let ws = vault.load_workspace(v)
+    let ws_value = match ws {
+        some(w) => to_value(w)?
+        none    => json.Value.null()
+    }
+    return ok(
+        object(
+            [
+                ("path", json.Value.str(v.path)),
+                ("name", json.Value.str(v.name)),
+                ("tree", vault.nodes_value(tree)),
+                ("workspace", ws_value),
+            ],
+        ),
+    )
+}
+
+/// Opens the vault at `p` (an absolute path) and makes it the first of the recent list.
+pub fn open_vault(app: App, p: str) -> Result[vault.Vault] {
+    if !path.is_absolute(path.from_native(p)) {
+        return err(error("the vault path must be absolute: `{p}`"))
+    }
+    let v = vault.open(p)?
+    app.current = some(v)
+    app.recent = config.recent_add(app.recent, p, time.unix())
+    // The vault is open even when the list cannot be saved.
+    save_config(app) or |e| {
+        print("cannot save the config: {e}")
+    }
+    return ok(v)
+}
+
+/// Opens what the app starts with: the vault named on the command line, else (when the setting is
+/// on) the last one, if it is still there. A failure is printed and leaves the welcome screen.
+pub fn boot(app: App, vault_arg: str?) {
+    if let some(p) = vault_arg {
+        if let err(e) = open_vault(app, p) {
+            print("cannot open the vault `{p}`: {e}")
+        }
+        return
+    }
+    if app.selftest || !app.settings.open_last_vault || app.recent.is_empty() {
+        return
+    }
+    let last = app.recent[0].path
+    if fs.is_dir(path.from_native(last)) {
+        if let err(e) = open_vault(app, last) {
+            print("cannot open the last vault `{last}`: {e}")
+        }
+    }
+}
+
+fn app_ready(app: App) -> Result[json.Value] {
+    let vault_value_or_null = match app.current {
+        some(v) => vault_value(v)?
+        none    => json.Value.null()
+    }
+    let selftest = if app.selftest {
+        object([("note", json.Value.str(SELFTEST_NOTE))])
+    } else {
+        json.Value.null()
+    }
+    return ok(
+        object(
+            [
+                ("version", json.Value.str(VERSION)),
+                ("settings", to_value(app.settings)?),
+                ("recent", to_value(config.recent_views(app.recent))?),
+                ("vault", vault_value_or_null),
+                ("selftest", selftest),
+            ],
+        ),
+    )
+}
+
+fn pick_folder() -> Result[json.Value] {
+    // Runs on a worker thread: the other coroutines go on while the dialog is open.
+    let picked = shell.pick_folder("Open a vault")
+    let value = match picked {
+        some(p) => json.Value.str(p)
+        none    => json.Value.null()
+    }
+    return ok(object([("path", value)]))
+}
+
+fn set_setting(app: App, params: json.Value) -> Result[json.Value] {
+    let key = str_param(params, "key")?
+    let value = params.get("value") or {
+        return err(error("missing parameter `value`"))
+    }
+    let next = config.apply(app.settings, key, value)?
+    let before = app.settings
+    app.settings = next
+    save_config(app) or |e| {
+        app.settings = before
+        return err(e.context("cannot save the settings"))
+    }
+    return to_value(app.settings)
+}
+
+fn selftest_done(app: App, params: json.Value) -> Result[json.Value] {
+    if !app.selftest {
+        return err(error("not in self-test mode"))
+    }
+    let passed = (params.get("ok") or json.Value.null()).as_bool() or {
+        return err(error("parameter `ok` must be true or false"))
+    }
+    app.done_ok = passed
+    app.done_detail = (params.get("detail") or json.Value.null()).as_str() or ""
+    app.done = true
+    return ok(json.Value.null())
+}
+
+/// Runs the method; the error of a failing one becomes the `error` answer.
+fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
+    if method == "app.ready" {
+        return app_ready(app)
+    } else if method == "app.pick_folder" {
+        return pick_folder()
+    } else if method == "vault.open" {
+        let p = str_param(params, "path")?
+        let v = open_vault(app, p)?
+        return vault_value(v)
+    } else if method == "vault.close" {
+        app.current = none
+        return ok(json.Value.null())
+    } else if method == "vault.tree" {
+        let v = need_vault(app)?
+        return ok(object([("tree", vault.nodes_value(vault.tree(v.path)?))]))
+    } else if method == "note.read" {
+        let v = need_vault(app)?
+        let note = vault.read_note(v, str_param(params, "path")?)?
+        return to_value(note)
+    } else if method == "settings.set" {
+        return set_setting(app, params)
+    } else if method == "workspace.save" {
+        let v = need_vault(app)?
+        let ws = vault.parse_workspace(params)?
+        vault.save_workspace(v, ws)?
+        return ok(json.Value.null())
+    } else if method == "recent.remove" {
+        let p = str_param(params, "path")?
+        let before = app.recent
+        app.recent = config.recent_remove(app.recent, p)
+        save_config(app) or |e| {
+            app.recent = before
+            return err(e.context("cannot save the recent list"))
+        }
+        return ok(object([("recent", to_value(config.recent_views(app.recent))?)]))
+    } else if method == "selftest.done" {
+        return selftest_done(app, params)
+    }
+    return err(error("unknown method `{method}`"))
+}
+
+/// Answers one message from the page: the text of the answer. Text that is not a request, or has
+/// no usable `method`, gets an `error` answer (with `"id": null` when there is no id to echo).
+pub fn handle(app: App, text: str) -> str {
+    let doc = json.parse(text) or |e| {
+        return error_response("null", "the message is not JSON: {e}")
+    }
+    let id_json = (doc.get("id") or json.Value.null()).to_json() or "null"
+    let method = (doc.get("method") or json.Value.null()).as_str() or {
+        return error_response(id_json, "the request has no `method`")
+    }
+    let params = doc.get("params") or json.Value.map(Map[str, json.Value]())
+    if params.is_null() {
+        return handle_with(app, id_json, method, json.Value.map(Map[str, json.Value]()))
+    }
+    if params.kind() != "map" {
+        return error_response(id_json, "`params` must be an object")
+    }
+    return handle_with(app, id_json, method, params)
+}
+
+fn handle_with(app: App, id_json: str, method: str, params: json.Value) -> str {
+    let result = route(app, method, params) or |e| {
+        return error_response(id_json, "{e}")
+    }
+    let body = result.to_json() or |e| {
+        return error_response(id_json, "{e}")
+    }
+    return ok_response(id_json, body)
+}
