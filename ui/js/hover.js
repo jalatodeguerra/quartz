@@ -22,7 +22,7 @@ import { livePreview, sourceLinks } from "./preview.js";
 import { codeStyle, previewProse, sourceProse } from "./highlight.js";
 import { theme, currentText, shownPath } from "./editor.js";
 import { gotoNote, followNode, localTarget } from "./links.js";
-import { parseWikiTarget } from "./notes.js";
+import { parseWikiTarget, resolveImage, IMAGE_EXT } from "./notes.js";
 import { findHeading, findBlockLines, blockIdOf } from "./headings.js";
 
 const OPEN_MS = 400;
@@ -56,6 +56,7 @@ async function describe(node, level) {
   if (node.dataset.wiki !== undefined) {
     const raw = node.dataset.wiki;
     const { page, heading, block } = parseWikiTarget(raw);
+    if (IMAGE_EXT.test(page)) return imageInfo(page, from);
     let path = null;
     try {
       path = (await request("links.resolve", { target: raw, from })).path;
@@ -65,10 +66,20 @@ async function describe(node, level) {
     return { path, heading, block, line: 0, label: page || fileTitle(from) };
   }
   const url = node.dataset.url;
+  if (IMAGE_EXT.test(url.replace(/[?#].*$/, ""))) return imageInfo(url, from);
   const local = localTarget(url, from);
   if (!local) return null; // an address on the web: nothing to preview
   const block = local.heading.startsWith("^") ? local.heading.slice(1) : "";
   return { path: local.path, heading: block ? "" : local.heading, block, line: 0, label: fileTitle(url.replace(/#.*$/, "").replace(/%20/g, " ")) };
+}
+
+/** A link to a picture: { image: { url, rel }, label } (url null when the file is not in the vault). */
+function imageInfo(target, from) {
+  const found = resolveImage(target, from);
+  const name = target.replace(/[?#].*$/, "").split("/").pop();
+  let label = name;
+  try { label = decodeURIComponent(name); } catch (e) { /* as written */ }
+  return { path: null, image: found || { url: null, rel: null }, label };
 }
 
 // ---- the popover ---------------------------------------------------------------------------------------------
@@ -124,6 +135,29 @@ async function show(node, level, at) {
   const mine = ++seq;
   const pop = el("div.hover-pop", { "data-level": String(level), role: "dialog", "aria-label": "Preview of " + info.label });
   const item = { el: pop, view: null, anchor: node, path: info.path, token: mine };
+  if (info.image) {
+    item.path = info.image.rel;
+    const open = info.image.rel ? () => { closeAll(); gotoNote(info.image.rel); } : null;
+    const head = open
+      ? el("button.hover-title", { type: "button", title: "Open " + info.image.rel, onclick: open }, el("span.hover-name", {}, info.label), dirName(info.image.rel) ? el("span.hover-dir", {}, dirName(info.image.rel)) : null)
+      : el("span.hover-title.static", {}, info.label);
+    const body = el("div.hover-image");
+    pop.classList.add("has-image");
+    pop.append(el("div.hover-head", {}, head), body);
+    if (!info.image.url) {
+      pop.classList.add("missing");
+      body.replaceChildren(el("div.hover-missing", {}, "Image not found."));
+      mount(pop, item, node, at);
+      return;
+    }
+    const img = el("img", { alt: info.label, draggable: "false" });
+    img.addEventListener("load", () => { if (item.el.isConnected) place(pop, node, at); });
+    img.addEventListener("error", () => { body.replaceChildren(el("div.hover-missing", {}, "Can't load this image.")); });
+    img.src = info.image.url;
+    body.append(img);
+    mount(pop, item, node, at);
+    return;
+  }
   if (!info.path) {
     pop.classList.add("missing");
     pop.append(

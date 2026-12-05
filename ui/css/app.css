@@ -480,3 +480,25 @@ button.hover-title:hover { background: var(--hover); color: var(--acc); }
 .hkwrap .btn { padding: 3px 10px; font-size: 12.5px; }
 .srow .txt { width: 220px; height: 30px; padding: 0 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--input); color: var(--text); font-family: var(--mono); font-size: 12.5px; }
 .srow .txt:focus-visible { outline: 2px solid var(--acc); outline-offset: 0; }
+
+/* Image viewer (imageview.js) and the picture in a hover preview */
+.image-view { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.image-view[hidden] { display: none; }
+.iv-stage { flex: 1 1 auto; min-height: 0; display: flex; overflow: auto; outline: none; user-select: none;
+  background-color: var(--panel);
+  background-image: linear-gradient(45deg, var(--code) 25%, transparent 25%, transparent 75%, var(--code) 75%), linear-gradient(45deg, var(--code) 25%, transparent 25%, transparent 75%, var(--code) 75%);
+  background-size: 20px 20px; background-position: 0 0, 10px 10px; cursor: zoom-in; }
+.iv-stage.pan { cursor: grab; }
+.iv-stage.pan.grabbing { cursor: grabbing; }
+.iv-img { display: block; margin: auto; flex: 0 0 auto; max-width: none; image-rendering: auto; box-shadow: 0 2px 14px rgba(0, 0, 0, 0.25); }
+.iv-img[hidden] { display: none; }
+.iv-err { margin: auto; color: var(--muted); font-size: 13px; }
+.iv-foot { flex: 0 0 auto; display: flex; align-items: center; gap: 14px; height: 30px; padding: 0 12px; border-top: 1px solid var(--border); background: var(--chrome); color: var(--muted); font-size: 12px; }
+.iv-name { color: var(--soft); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.iv-spacer { flex: 1 1 auto; }
+.iv-zoom { min-width: 40px; text-align: center; font-variant-numeric: tabular-nums; }
+.iv-btn { display: inline-flex; align-items: center; justify-content: center; height: 22px; min-width: 22px; padding: 0 6px; border-radius: 5px; color: var(--muted); font-size: 12px; }
+.iv-btn:hover { background: var(--hover); color: var(--text); }
+.hover-image { display: flex; align-items: center; justify-content: center; padding: 10px; background-color: var(--panel); min-height: 60px; }
+.hover-image img { display: block; max-width: 360px; max-height: 240px; object-fit: contain; }
+.hover-pop.has-image { width: auto; max-width: 400px; }

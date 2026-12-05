@@ -13,6 +13,7 @@ import { state, on, emit, fileTitle, dirName, baseName, setTree, scriptStatusTex
 import { request, onEvent } from "./backend.js";
 import { el, toast } from "./dom.js";
 import { icon, fileIcon, fileKind, isPreviewable } from "./icons.js";
+import { initImageView, showImage, hideImage } from "./imageview.js";
 import { isModalOpen } from "./modal.js";
 import { menuAt } from "./menu.js";
 import { markdownSupport } from "./md-lang.js";
@@ -46,7 +47,7 @@ const previewExt = () => (state.settings.live_preview !== false
   : [sourceLinks, syntaxHighlighting(sourceProse), EditorView.editorAttributes.of({ class: "cm-source" })]);
 
 let view = null;
-let host, empty, msg, crumbs, bar;
+let host, empty, msg, crumbs, bar, imageHost;
 const lineNumbersSlot = new Compartment();
 const previewSlot = new Compartment();
 const docs = new Map(); // path -> entry
@@ -395,6 +396,8 @@ export function initEditor(openSwitcher) {
   host = document.getElementById("editor-host");
   empty = document.getElementById("empty");
   msg = document.getElementById("note-msg");
+  imageHost = document.getElementById("image-view");
+  initImageView(imageHost);
   crumbs = document.getElementById("crumbs");
   view = new EditorView({ parent: host });
   setCodeHost({ path: () => (shown ? shown.path : null), apply: applyEffects });
@@ -454,6 +457,8 @@ function prune() {
 
 function setMode(mode) {
   host.hidden = mode !== "doc";
+  imageHost.hidden = mode !== "image";
+  if (mode !== "image") hideImage();
   msg.hidden = mode !== "msg";
   empty.hidden = mode !== "empty";
   crumbs.hidden = mode === "empty";
@@ -492,6 +497,12 @@ async function show() {
   if (!path) return setMode("empty");
   renderCrumbs(path);
   const node = state.files.get(path);
+  if (node && fileKind(node.ext) === "image") {
+    setMode("image");
+    showImage(path);
+    if (!isModalOpen()) imageHost.querySelector(".iv-stage").focus({ preventScroll: true });
+    return;
+  }
   if (node && !isPreviewable(node.ext)) {
     msg.replaceChildren(el("span", { html: icon(fileKind(node.ext) === "pdf" ? "pdf" : "image", 36, "", 1.4) }), el("span", {}, "This kind of file can't be previewed yet."));
     return setMode("msg");

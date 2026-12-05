@@ -28,7 +28,7 @@ const SAMPLE = {
 };
 
 const VERSION = "0.2.0";
-const IMAGE_FILE = /\.(png|jpe?g|gif|webp|avif|bmp|svg)$/i;
+const IMAGE_FILE = /\.(png|jpe?g|gif|webp|avif|bmp|svg|ico)$/i;
 
 /**
  * Where the page loads a vault file from. The real app serves the open vault under /vault/ (see
