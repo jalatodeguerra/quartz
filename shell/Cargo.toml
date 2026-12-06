@@ -27,8 +27,8 @@ png = "0.18"
 # from crates.io (the runner patches it), so these two are path dependencies on the same engine
 # checkout the patch uses (`.engine/colibri`, made by tools/setup; with COLIBRI_SOURCE elsewhere, link
 # `.engine/colibri` to it).
-colibri-std = { path = "../.engine/colibri/crates/colibri-std" }
-colibri-syntax = { path = "../.engine/colibri/crates/colibri-syntax" }
+colibri-std = "0.1"
+colibri-syntax = "0.1"
 # The completions and diagnostics of the Colibri language server, run in this process (`complete.rs`), and
 # the JSON the context of a script run arrives in.
 colibri-lsp = { path = "../.engine/colibri/crates/colibri-lsp" }

@@ -877,8 +877,7 @@ pub fn new_script(e: Engine, name: str, now: float) -> Result[Script] {
             return err(error("too many scripts called `{base}`"))
         }
     }
-    fsutil
-        .write_atomic(path.join(dir, id + ".colibri"), template(shown))
+    fsutil.write_atomic(path.join(dir, id + ".colibri"), template(shown))
         .context("cannot write the script")?
     e.sig = ""
     let _ = scan(e, now)

@@ -157,8 +157,7 @@ test "an endless loop ends at the timeout" {
 
 test "a coroutine that waits too long is stopped too" {
     let r = shell.Runner.start()
-    r
-        .run("t6b", "fn slow() {{\n    wait_real(100.0)\n}}\ngo slow()\n", "", 1, true)
+    r.run("t6b", "fn slow() {{\n    wait_real(100.0)\n}}\ngo slow()\n", "", 1, true)
         .expect("queued")
     let run = collect(r, "t6b", 10.0)
     assert(!run.good)
@@ -344,14 +343,13 @@ test "writes can be turned off, and no vault means errors" {
     let root = make_vault()
     defer fs.remove_tree(root).expect("cleanup")
     let r = shell.Runner.start()
-    r
-        .run(
-            "w",
-            "import vault\nprint(vault.write(\"x.md\", \"x\").is_err())\nprint(vault.read(\"Welcome.md\").is_ok())\n",
-            root,
-            5,
-            false,
-        )
+    r.run(
+        "w",
+        "import vault\nprint(vault.write(\"x.md\", \"x\").is_err())\nprint(vault.read(\"Welcome.md\").is_ok())\n",
+        root,
+        5,
+        false,
+    )
         .expect("queued")
     let run = collect(r, "w", 10.0)
     assert_eq(run.out, "true\ntrue\n")

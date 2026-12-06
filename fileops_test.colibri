@@ -61,8 +61,7 @@ test "note.write: a normal save, a conflict, and a new file" {
     // Someone else wrote since: nothing is overwritten, the page gets the disk text.
     put(root, "a.md", "theirs")
     fs.set_modified(path.join(root, "a.md"), first.mtime + 100.0).expect("touch")
-    let clash = fileops
-        .write_note(v, "a.md", "mine", saved.mtime)
+    let clash = fileops.write_note(v, "a.md", "mine", saved.mtime)
         .expect("conflict is not an error")
     assert(clash.conflict)
     assert_eq(clash.disk_text, "theirs")
@@ -120,8 +119,7 @@ test "note.create numbers the names" {
     assert_eq(read(root, "Projects/Plan.md"), "p")
     assert(a.mtime > 0.0)
     // The conflict copy name the page uses.
-    let c = fileops
-        .create_note(v, "", some("Plan (conflict 2026-12-05 1432).md"), "z")
+    let c = fileops.create_note(v, "", some("Plan (conflict 2026-12-05 1432).md"), "z")
         .expect("conflict copy")
     assert_eq(c.path, "Plan (conflict 2026-12-05 1432).md")
     // Bad names and folders.

@@ -249,11 +249,10 @@ test "own writes and own operations are not announced; the tree event is sent on
     // Somebody else adds a note and edits another: both events, tree first.
     fs.write(path.join(root, "Projects/Other.md"), "o").expect("outside write")
     fs.write(path.join(root, "Welcome.md"), "changed outside").expect("outside write")
-    fs
-        .set_modified(
-            path.join(root, "Welcome.md"),
-            fs.stat(path.join(root, "Welcome.md")).expect("stat").modified + 10.0,
-        )
+    fs.set_modified(
+        path.join(root, "Welcome.md"),
+        fs.stat(path.join(root, "Welcome.md")).expect("stat").modified + 10.0,
+    )
         .expect("touch")
     protocol.apply_batch(
         app,

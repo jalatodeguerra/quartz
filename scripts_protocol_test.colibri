@@ -81,8 +81,7 @@ fn pump_co(
 }
 
 fn named(events: List[json.Value], name: str) -> List[json.Value] {
-    return events
-        .filter(fn(e) => field(e, "event").as_str() == some(name))
+    return events.filter(fn(e) => field(e, "event").as_str() == some(name))
         .map(fn(e) => field(e, "data"))
 }
 

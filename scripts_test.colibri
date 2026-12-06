@@ -138,8 +138,7 @@ test "a changed, added or removed script file is noticed, an untouched folder is
     defer fs.remove_tree(root).expect("cleanup")
     let now = time.now()
     assert(!scripts.scan(e, now))
-    fs
-        .write(path.join(root, ".colibri/scripts/a.colibri"), "// @name Second, and longer\n")
+    fs.write(path.join(root, ".colibri/scripts/a.colibri"), "// @name Second, and longer\n")
         .expect("write")
     assert(scripts.scan(e, now))
     assert_eq(e.scripts[0].header.name, "Second, and longer")

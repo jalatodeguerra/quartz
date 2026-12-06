@@ -41,10 +41,9 @@ test "the own-write table compares modification times" {
 }
 
 test "batches are read, bad ones refused" {
-    let got = changes
-        .parse_batch(
-            r#"[{"path":"a.md","structural":true},{"path":"d/é.txt","structural":false},{"path":""}]"#,
-        )
+    let got = changes.parse_batch(
+        r#"[{"path":"a.md","structural":true},{"path":"d/é.txt","structural":false},{"path":""}]"#,
+    )
         .expect("batch")
     assert_eq(got.len(), 3)
     assert_eq(got[0].path, "a.md")
