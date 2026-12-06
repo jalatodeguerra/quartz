@@ -89,7 +89,7 @@ kbd { font: 12px var(--mono); padding: 2px 8px; border: 1px solid var(--border);
 .tabs::-webkit-scrollbar-button { display: none; }
 .tab { height: 30px; flex: 0 0 168px; display: flex; align-items: center; border-radius: 6px; color: var(--muted); }
 .tab:hover { background: var(--hover); }
-.tab.active { background: var(--bg); color: var(--text); font-weight: 500; box-shadow: 0 0 0 1px var(--border); }
+.tab.active { border-radius: 6px 6px 0 0; background: var(--bg); color: var(--text); font-weight: 500; box-shadow: inset 1px 0 0 var(--border), inset -1px 0 0 var(--border), inset 0 1px 0 var(--border); }
 .tab-main { flex: 1; min-width: 0; height: 30px; padding: 0 4px 0 10px; display: flex; align-items: center; gap: 7px; }
 .tab-title { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tab-close { flex: 0 0 22px; height: 22px; margin-right: 4px; border-radius: 4px; }
@@ -520,8 +520,7 @@ button.hover-title:hover { background: var(--hover); color: var(--acc); }
 .pane-head { display: none; }
 .panes.split .pane-head { display: flex; flex: 0 0 40px; height: 40px; background: var(--chrome); border-bottom: 1px solid var(--border); min-width: 0; }
 .panes.split .pane-head .tabs { flex: 1 1 0; }
-/* The focused pane: its active tab carries the accent; the other pane's active tab is quieter. */
-.panes.split .pane.focused .tab.active { box-shadow: 0 0 0 1px var(--border), inset 0 -2px 0 var(--acc); }
+/* The focused pane keeps its active tab as is; the other pane's active tab is quieter. */
 .panes.split .pane:not(.focused) .tab.active { background: var(--hover); color: var(--muted); box-shadow: none; }
 .panes.split .pane:not(.focused) .crumbs { opacity: 0.7; }
 .pane-divider { flex: 0 0 7px; position: relative; z-index: 2; background: var(--chrome); outline: none; touch-action: none; }
