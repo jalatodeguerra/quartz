@@ -302,11 +302,11 @@ try {
   await p3.keyboard.press("Escape");
   check((await p3.locator(".menu").count()) === 0, "Esc closes the menu");
   await p3.locator('#left .tnode.folder[data-path="Daily"]').click({ button: "right" });
-  check(JSON.stringify(await menuItems()) === JSON.stringify(["New note", "New folder", "Rename…", "Move to…", "Reveal in File Explorer", "Delete"]), "folder menu items: " + JSON.stringify(await menuItems()));
+  check(JSON.stringify(await menuItems()) === JSON.stringify(["New note", "New database", "New folder", "Rename…", "Move to…", "Reveal in File Explorer", "Delete"]), "folder menu items: " + JSON.stringify(await menuItems()));
   await p3.mouse.click(700, 500); // outside click closes
   check((await p3.locator(".menu").count()) === 0, "outside click closes the menu");
   await p3.locator("#left .tree").click({ button: "right", position: { x: 100, y: 600 } });
-  check(JSON.stringify(await menuItems()) === JSON.stringify(["New note", "New folder"]), "empty area menu items: " + JSON.stringify(await menuItems()));
+  check(JSON.stringify(await menuItems()) === JSON.stringify(["New note", "New database", "New folder"]), "empty area menu items: " + JSON.stringify(await menuItems()));
   await p3.keyboard.press("Escape");
   await tab("Welcome.md").click({ button: "right" });
   check(JSON.stringify(await menuItems()) === JSON.stringify(["Close", "Close others", "Close tabs to the right", "Split right", "Split down", "Move to other pane", "Close pane", "Copy path", "Reveal in File Explorer"]), "tab menu items: " + JSON.stringify(await menuItems()));
@@ -2618,6 +2618,140 @@ try {
   await ps.waitForFunction(() => document.querySelectorAll("#panes .pane").length === 2);
   check((await sv_paneTabs(1)).join() === "Getting started.md" && (await paneActive(1)) === "Getting started.md" && (await ps.locator("#panes.split-down").count()) === 1, "split down restored without the missing note");
   await ps.context().close();
+
+  // ---- databases ----
+  step = "database: opening a .base shows its rows";
+  const pd = await newPage("?vault=1");
+  await pd.waitForSelector("#left .tnode");
+  await pd.locator('#left .tnode.folder[data-path="Projects"]').click();
+  await pd.locator('#left .tnode[data-path="Projects/Projects.base"]').click();
+  await pd.waitForSelector(".bv-table tbody tr");
+  const names = () => pd.locator(".bv-table tbody tr td.bv-name").allInnerTexts();
+  const rowsAre = (list) => pd.waitForFunction((l) => [...document.querySelectorAll(".bv-table tbody tr td.bv-name")].map((t) => t.textContent).join() === l, list.join(), { timeout: 3000 }).catch(() => {});
+  check((await names()).join() === "Roadmap,Overview,Website refresh,Design,Garden notes,Ideas", "rows sorted by priority then due: " + (await names()).join());
+  check((await pd.locator(".bv-count").innerText()) === "6 notes", "the count");
+  check((await pd.locator(".tab.active .tab-title").innerText()) === "Projects", "the tab is named after the database");
+
+  step = "database: header click sorts, shift adds a second sort, the file is saved";
+  await pd.locator('th[data-col="due"] .bv-th').click();
+  await pd.waitForFunction(() => document.querySelector('th[data-col="due"]').getAttribute("aria-sort") === "ascending");
+  await rowsAre(["Website refresh", "Design", "Roadmap", "Overview", "Garden notes", "Ideas"]);
+  check((await names()).join() === "Website refresh,Design,Roadmap,Overview,Garden notes,Ideas", "sorted by due: " + (await names()).join());
+  await pd.locator('th[data-col="due"] .bv-th').click();
+  await pd.waitForFunction(() => document.querySelector('th[data-col="due"]').getAttribute("aria-sort") === "descending");
+  await rowsAre(["Overview", "Roadmap", "Design", "Website refresh", "Garden notes", "Ideas"]);
+  check((await names()).join() === "Overview,Roadmap,Design,Website refresh,Garden notes,Ideas", "descending, missing last: " + (await names()).join());
+  await pd.locator('th[data-col="status"] .bv-th').click({ modifiers: ["Shift"] });
+  await pd.waitForSelector(".bv-sort-n");
+  await pd.waitForTimeout(500);
+  const saved = JSON.parse(await pd.evaluate(() => window.__mock.text("Projects/Projects.base")));
+  check(JSON.stringify(saved.sort) === JSON.stringify([{ key: "due", dir: "desc" }, { key: "status", dir: "asc" }]), "the sort was saved to the file: " + JSON.stringify(saved.sort));
+
+  step = "database: filter bar adds and removes conditions";
+  await pd.locator(".bv-addfilter").click();
+  await pd.locator('.bv-pop input[aria-label="Field"]').fill("status");
+  await pd.locator('.bv-pop select[aria-label="Comparison"]').selectOption("!=");
+  await pd.locator('.bv-pop input[aria-label="Value"]').fill("done");
+  await pd.keyboard.press("Enter");
+  await pd.waitForSelector('.bv-chip[data-filter="status != done"]');
+  await pd.waitForFunction(() => document.querySelectorAll(".bv-table tbody tr").length === 5);
+  check(!(await names()).includes("Website refresh"), "the done note is filtered out");
+  await pd.waitForTimeout(500);
+  check(JSON.parse(await pd.evaluate(() => window.__mock.text("Projects/Projects.base"))).filters.join() === "status != done", "the filter was saved");
+  await pd.locator('.bv-chip[data-filter="status != done"] .bv-chip-x').click();
+  await pd.waitForFunction(() => document.querySelectorAll(".bv-table tbody tr").length === 6);
+
+  step = "database: the column picker lists the keys and toggles columns";
+  await pd.getByRole("button", { name: "Columns" }).click();
+  check((await pd.locator('.bv-col input[data-key="reviewed"]').isChecked()), "reviewed is a column");
+  check((await pd.locator('.bv-col input[data-key="file.folder"]').isChecked()) === false, "file.folder is offered");
+  await pd.locator('.bv-col input[data-key="reviewed"]').uncheck();
+  await pd.waitForFunction(() => !document.querySelector('th[data-col="reviewed"]'));
+  await pd.locator('.bv-pop input[type=search]').fill("pri");
+  check((await pd.locator(".bv-col").count()) === 1, "the picker filters");
+  await pd.locator('.bv-pop input[type=search]').fill("");
+  await pd.locator('.bv-col input[data-key="reviewed"]').check();
+  await pd.waitForSelector('th[data-col="reviewed"]');
+  await pd.keyboard.press("Escape");
+  check((await pd.locator(".bv-pop").count()) === 0, "Esc closes the picker");
+
+  step = "database: editing a cell changes the note's front matter only";
+  const drow = pd.locator('tr[data-path="Projects/Quartz/Design.md"]');
+  await drow.locator('td[data-col="status"]').click();
+  await drow.locator("input.bv-edit").fill("done");
+  await pd.keyboard.press("Enter");
+  await pd.waitForFunction(() => window.__mock.text("Projects/Quartz/Design.md").includes("status: done"));
+  check((await pd.evaluate(() => window.__mock.text("Projects/Quartz/Design.md"))).startsWith("---\nstatus: done\npriority: 2\ndue: 2026-12-10\nreviewed: false\n---\n# Design notes"), "only the status line changed");
+  await drow.locator('td[data-col="priority"]').click();
+  await drow.locator("input.bv-edit").fill("7");
+  await pd.keyboard.press("Tab");
+  await pd.waitForFunction(() => window.__mock.text("Projects/Quartz/Design.md").includes("priority: 7"));
+  await pd.keyboard.press("Escape");
+  await drow.locator('td[data-col="due"]').click();
+  await drow.locator("input.bv-edit").fill("");
+  await pd.keyboard.press("Enter");
+  await pd.waitForFunction(() => !window.__mock.text("Projects/Quartz/Design.md").includes("due:"));
+  await pd.locator('tr[data-path="Projects/Garden notes.md"] td[data-col="reviewed"] input').check();
+  await pd.waitForFunction(() => window.__mock.text("Projects/Garden notes.md").includes("reviewed: true"));
+  await pd.waitForTimeout(400);
+  check((await drow.locator('td[data-col="priority"]').innerText()) === "7", "the table shows the new number");
+
+  step = "database: an open editor follows a cell edit";
+  await pd.locator('#left .tnode[data-path="Projects/Overview.md"]').click();
+  await pd.waitForSelector(".cm-content");
+  await pd.locator('#left .tnode[data-path="Projects/Projects.base"]').click();
+  await pd.waitForSelector(".bv-table");
+  await pd.locator('tr[data-path="Projects/Overview.md"] td[data-col="status"]').click();
+  await pd.locator("input.bv-edit").fill("paused");
+  await pd.keyboard.press("Enter");
+  await pd.waitForFunction(() => window.__mock.text("Projects/Overview.md").includes("status: paused"));
+  await pd.locator('.tab[data-path="Projects/Overview.md"] .tab-main').click();
+  await pd.waitForFunction(() => document.querySelector(".cm-content") && document.querySelector(".cm-content").innerText.includes("paused"));
+
+  step = "database: new row, in the database's folder with the conditions' fields";
+  await pd.locator('.tab[data-path="Projects/Projects.base"] .tab-main').click();
+  await pd.locator(".bv-addfilter").click();
+  await pd.locator('.bv-pop input[aria-label="Field"]').fill("status");
+  await pd.locator('.bv-pop input[aria-label="Value"]').fill("idea");
+  await pd.keyboard.press("Enter");
+  await pd.waitForSelector('.bv-chip[data-filter="status = idea"]');
+  await pd.getByRole("button", { name: "New row" }).click();
+  await pd.waitForSelector('td[data-col="file.name"] input.bv-edit');
+  await pd.locator('td[data-col="file.name"] input.bv-edit').fill("Seed library");
+  await pd.keyboard.press("Enter");
+  await pd.waitForFunction(() => window.__mock.text("Projects/Seed library.md") !== undefined);
+  check((await pd.evaluate(() => window.__mock.text("Projects/Seed library.md"))) === "---\nstatus: idea\n---\n", "the new note has the front matter");
+  await pd.waitForSelector('tr[data-path="Projects/Seed library.md"]');
+  await pd.locator('.bv-chip[data-filter="status = idea"] .bv-chip-x').click();
+
+  step = "database: the table follows changes made outside";
+  await pd.evaluate(() => window.__mock.outside.write("Projects/Garden notes.md", "---\nstatus: outside\npriority: 9\n---\nx\n"));
+  await pd.waitForFunction(() => [...document.querySelectorAll('tr[data-path="Projects/Garden notes.md"] td')].some((t) => t.textContent === "outside"));
+
+  step = "database: split view, Ctrl+click opens the note in the other pane";
+  await pd.keyboard.press("Control+\\");
+  await pd.waitForSelector("#panes.split-right");
+  await pd.waitForFunction(() => document.querySelectorAll(".bv-table").length === 2);
+  check((await pd.locator("#panes .pane").nth(1).locator(".bv-table tbody tr").count()) >= 6, "the second pane shows the table too");
+  await pd.locator("#panes .pane").nth(0).locator('a.bv-link', { hasText: "Roadmap" }).click({ modifiers: ["Control"] });
+  await pd.waitForFunction(() => document.querySelectorAll("#panes .pane")[1].querySelector(".tab.active[data-path='Projects/Quartz/Roadmap.md']"));
+  check((await pd.locator("#panes .pane").nth(0).locator(".tab.active").getAttribute("data-path")) === "Projects/Projects.base", "the first pane keeps the database");
+  // A change made in one pane reaches the other.
+  await pd.locator("#panes .pane").nth(0).locator('th[data-col="priority"] .bv-th').click();
+  await pd.waitForFunction(() => document.querySelectorAll("#panes .pane")[0].querySelector('th[data-col="priority"]').getAttribute("aria-sort") !== "none");
+  await pd.screenshot({ path: `${shots}/database-split.png` });
+
+  step = "database: New database command and the tree menu";
+  await pd.keyboard.press("Control+p");
+  await pd.keyboard.type("new database");
+  await pd.keyboard.press("Enter");
+  await pd.waitForFunction(() => window.__mock.files.has("Projects/Untitled.base") || window.__mock.files.has("Untitled.base"));
+  await pd.waitForSelector(".bv-table");
+  await pd.locator('#left .tnode.folder[data-path="Daily"]').click({ button: "right" });
+  await pd.getByRole("menuitem", { name: "New database" }).click();
+  await pd.waitForFunction(() => window.__mock.files.has("Daily/Untitled.base"));
+  check(JSON.parse(await pd.evaluate(() => window.__mock.text("Daily/Untitled.base"))).folder === "Daily", "the new database is over its folder");
+  await pd.context().close();
 
   step = "selftest flow";
   const page2 = await newPage("?selftest");

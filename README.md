@@ -28,6 +28,7 @@ Colibri is the backend; the page in `ui/` is the front end.
 - **Search**: full-text search of the whole vault (`Ctrl+Shift+F`) with phrases, exclusions and `path:`, `file:`,
   `tag:` filters; results by note with the matching lines.
 - **Tags**: `#tag`, `#nested/tags` and front matter `tags:`; pills in the note, `#` completion, a tag tree with counts.
+- **Databases**: a `.base` file is a table over the front matter of your notes: filters, columns, sorting, editing cells in place (see below).
 - **Colibri in notes**: run ```` ```colibri ```` blocks in place and use a console (below).
 - **Command palette** (`Ctrl+P`): every action by name, recently used first; the hotkeys are listed in Settings.
 - Dark and light themes; settings for font size, line length, line numbers, live preview and more. Your notes stay
@@ -54,6 +55,47 @@ Colibri is the backend; the page in `ui/` is the front end.
 
 Everything else (new folder, move, delete, reveal, fold all, insert table, toggle theme, open or close a vault ...)
 is in the palette, and Settings > Hotkeys lists every command that has a key.
+
+## Databases
+
+The data stays where it is, in each note's YAML front matter (`status: done`, `due: 2026-12-10`, `priority: 2`,
+`reviewed: true`, `tags: [a, b]`). A database is a saved *view* of it: a file with the extension `.base` anywhere in
+the vault. Open it from the tree, the quick switcher or a link (`[[Projects.base]]`) and it shows one row per matching
+note. *New database* (palette, the tree's context menus) makes an `Untitled.base` over the current folder, with the keys
+its notes use as columns.
+
+- Click a header to sort (a second click flips it, a third drops it), **Shift+click** adds a secondary sort; right click
+  a header to move or hide the column, drag its edge to resize. **Columns** lists every front matter key seen in the
+  matching notes and the built-ins. **Filter** adds a condition, the source folder or a tag; a click on a chip edits it.
+- Click a cell to edit that value in the note: **Enter** or leaving saves, **Esc** cancels, **Tab** goes on; true/false
+  is a checkbox, a list is comma separated text, empty removes the field. Only that field's lines change (other keys,
+  comments, line endings and the body stay as they were); a note with no front matter gets a block. The write is an
+  ordinary note save (it is refused when the file changed meanwhile, and an open editor shows the change).
+- The note's name opens it (**Ctrl+click** opens it in the other pane when the editor is split). **+ New row** makes a
+  note in the database's folder with the `key = value` conditions already in its front matter.
+- Changes to columns, sort, filters and widths are written back to the `.base` file.
+
+```json
+{
+  "name": "Projects",
+  "folder": "Projects",
+  "tag": "project",
+  "filters": ["status != done", "due < 2026-12-31", "priority >= 2", "owner exists"],
+  "columns": ["file.name", "status", "priority", "due"],
+  "sort": [{"key": "priority", "dir": "asc"}, {"key": "due", "dir": "asc"}],
+  "widths": {"file.name": 220}
+}
+```
+
+`folder` (with its subfolders; `""` is the whole vault) and `tag` (or a tag below it) choose the notes; `filters` narrow
+them. A condition is `KEY OP VALUE` with `=`, `!=`, `<`, `<=`, `>`, `>=` or `contains`, or `KEY exists` / `KEY missing`.
+Keys are front matter keys (case does not matter) or `file.name`, `file.folder`, `file.path`, `file.mtime` and
+`file.tags`. Two numbers compare as numbers, `true`/`false` as booleans, anything else as text without regard to case
+(so ISO dates compare right). A list is equal to a value when one of its items is. A note without the key never matches
+(except for `!=` and `missing`). Sorting puts numbers before text and notes without a value last, whichever way it goes.
+The front matter reader understands plain and quoted scalars, inline lists `[a, b]` and block lists; nested maps are
+shown as text and left alone. `sample-vault/Projects/Projects.base` is an example. Backend: `frontmatter.colibri`,
+`base.colibri`; the messages (`base.*`, `note.set_field`, `note.remove_field`) are documented in `protocol.colibri`.
 
 ## How it fits together
 

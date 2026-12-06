@@ -1,3 +1,9 @@
+---
+status: active
+priority: 1
+due: 2026-12-31
+reviewed: true
+---
 # Projects
 
 | Project | Status |

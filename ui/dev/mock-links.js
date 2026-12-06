@@ -678,7 +678,7 @@ export function health(idx, files) {
   const attachments = [];
   let fileCount = 0;
   for (const [p, f] of files) {
-    if (isMd(p) || p.split("/").some((x) => x.startsWith("."))) continue;
+    if (isMd(p) || /\.base$/i.test(p) || p.split("/").some((x) => x.startsWith("."))) continue;
     fileCount++;
     const lower = p.toLowerCase();
     if (usedPaths.has(lower)) continue;

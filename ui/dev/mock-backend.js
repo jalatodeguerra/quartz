@@ -12,6 +12,7 @@ import * as S from "./mock-search.js";
 import { createMockRunner } from "./mock-code.js";
 import { createMockScripts } from "./mock-scripts.js";
 import { createMockNative, captureLine } from "./mock-native.js";
+import * as B from "./mock-base.js";
 
 const SAMPLE = {
   "Welcome.md": "# Welcome to Quartz\n\nQuartz is a small, fast notes app. Your notes are plain **markdown** files in a folder.\n\n- Press `Ctrl+O` to jump to any note\n- Browse the file tree on the left\n- See [[Getting started]] for the basics\n\n> Notes are editable: changes save by themselves.\n",
@@ -22,8 +23,12 @@ const SAMPLE = {
   "logo.png": null,
   "Daily/2026-12-03.md": "# 2026-12-03\n\nWorked on the app shell.\n",
   "Daily/2026-12-04.md": "# 2026-12-04\n\nTabs, tree and the quick switcher.\n",
-  "Projects/Overview.md": "# Projects\n\nA list of what is going on. See [[Roadmap]] and [[Ideas]].\n",
-  "Projects/Quartz/Roadmap.md": "# Roadmap\n\n## Milestones\n\n1. Spike\n2. App shell\n3. Editing\n4. Links and backlinks\n",
+  "Projects/Overview.md": "---\nstatus: active\npriority: 1\ndue: 2026-12-31\nreviewed: true\n---\n# Projects\n\nA list of what is going on. See [[Roadmap]] and [[Ideas]].\n",
+  "Projects/Quartz/Roadmap.md": "---\nstatus: in progress\npriority: 1\ndue: 2026-12-20\nreviewed: true\n---\n# Roadmap\n\n## Milestones\n\n1. Spike\n2. App shell\n3. Editing\n4. Links and backlinks\n",
+  "Projects/Quartz/Design.md": "---\nstatus: review\npriority: 2\ndue: 2026-12-10\nreviewed: false\n---\n# Design notes\n\nThe UI is a web page; the backend is written in Colibri.\n",
+  "Projects/Garden notes.md": "---\nstatus: idea\npriority: 3\nreviewed: false\n---\n# Garden notes\n\nA place for small observations about the garden.\n",
+  "Projects/Website refresh.md": "---\nstatus: done\npriority: 2\ndue: 2026-11-15\nreviewed: true\n---\n# Website refresh\n\nNew colours and a shorter front page. Shipped in November.\n",
+  "Projects/Projects.base": JSON.stringify({ name: "Projects", folder: "Projects", filters: [], columns: ["file.name", "status", "priority", "due", "reviewed"], sort: [{ key: "priority", dir: "asc" }, { key: "due", dir: "asc" }], widths: { "file.name": 200 } }, null, 2) + "\n",
   "Projects/Quartz/Ideas.md": "# Ideas\n\n- Graph view\n- Canvas\n- Daily notes\n\nSome `inline code` and a [link](https://example.com).\n",
 };
 
@@ -39,7 +44,7 @@ export function vaultUrl(rel) {
   return new URL(IMAGE_FILE.test(rel) ? "dev/sample-image.png" : "dev/missing", document.baseURI).href;
 }
 const MTIME0 = 1796400000.5;
-const TEXT_EXT = /\.(md|txt)$/i;
+const TEXT_EXT = /\.(md|txt|base)$/i;
 const BAD_NAME = /[\/\\:*?"<>|]/;
 
 export function createMockBackend(deliver) {
@@ -83,7 +88,7 @@ export function createMockBackend(deliver) {
       "Reading list.md": "# Reading list\n\nBack to [[Welcome]].\n",
       "Daily/2025-01-15.md": "# 2025-01-15\n\n- Wrote the first sketch of the roadmap: [[Projects/Quartz/Roadmap]]\n- Read two chapters from the [[Reading list]]\n",
       "Daily/2025-01-16.md": "---\ntags: [daily, journal/review]\n---\n# 2025-01-16\n\nShort day. Cleaned up [[Ideas]] and moved two items to the roadmap.\n",
-      "Projects/Quartz/Roadmap.md": "# Quartz roadmap\n\n## Done\n\n- Window and messaging spike\n- App shell: file tree, tabs, settings\n\n## Next\n\n1. Editing with live preview\n2. Saving and a file watcher\n3. Search across the vault\n\n## Later\n\nBacklinks and a graph view. See [[Ideas]].\n\nTags: #project/quartz #roadmap\n",
+      "Projects/Quartz/Roadmap.md": "---\nstatus: in progress\npriority: 1\ndue: 2026-12-20\nreviewed: true\n---\n# Quartz roadmap\n\n## Done\n\n- Window and messaging spike\n- App shell: file tree, tabs, settings\n\n## Next\n\n1. Editing with live preview\n2. Saving and a file watcher\n3. Search across the vault\n\n## Later\n\nBacklinks and a graph view. See [[Ideas]].\n\nTags: #project/quartz #roadmap\n",
     };
     for (const [p, text] of Object.entries(fixtures)) files.set(p, { text, mtime: MTIME0 });
     files.set("Projects/diagram.png", { mtime: MTIME0, text: null });
@@ -206,6 +211,49 @@ export function createMockBackend(deliver) {
     return updated;
   }
 
+  const viewParam = (view) => {
+    if (!view || typeof view !== "object" || Array.isArray(view)) throw new Error("parameter `view` must be an object");
+    return view;
+  };
+  /** The keys of a note's tags, lower case with the parents of nested ones, and the tags as written. */
+  const tagKeysOf = (p, text) => {
+    const written = S.parseTags(text);
+    const keys = [];
+    for (const t of written) {
+      const parts = t.split("/");
+      for (let i = 1; i <= parts.length; i++) { const k = parts.slice(0, i).join("/").toLowerCase(); if (!keys.includes(k)) keys.push(k); }
+    }
+    keys.written = written;
+    return keys;
+  };
+  /** note.set_field / note.remove_field: one front matter field of a note, written like note.write. */
+  function noteField({ path, key, value, base_mtime }, remove) {
+    needVault();
+    checkRel(path);
+    if (!/\.md$/i.test(path)) throw new Error(`\`${path}\` is not a note`);
+    const f = files.get(path);
+    if (!f || f.text === null) throw new Error("File not found: " + path);
+    if (typeof key !== "string") throw new Error("parameter `key` must be a string");
+    if (typeof base_mtime !== "number") throw new Error("missing parameter `base_mtime`");
+    let next;
+    if (remove) next = B.removeField(f.text, key);
+    else {
+      if (value === undefined) throw new Error("missing parameter `value`");
+      if (value !== null && typeof value === "object" && !Array.isArray(value)) throw new Error("a field holds text, a number, true or false, or a list of those");
+      if (Array.isArray(value) && value.some((x) => x !== null && typeof x === "object")) throw new Error("a list in a field holds text, numbers, true or false");
+      next = B.setField(f.text, key, value);
+    }
+    if (f.mtime !== base_mtime) return { conflict: true, disk_text: f.text, mtime: f.mtime };
+    if (next === f.text) return { mtime: f.mtime };
+    f.text = next;
+    f.mtime = nextMtime();
+    const mtime = f.mtime;
+    setTimeout(() => emit("note.changed", { path, text: next, mtime }), 30);
+    searchSoon();
+    scripts.hook("note.saved", path);
+    return { mtime };
+  }
+
   const recentNotes = [];
   const index = () => L.build(files);
 
@@ -221,6 +269,65 @@ export function createMockBackend(deliver) {
   const native = createMockNative({ params, settings, deliver, mock: mockHooks });
   const handlers = {
     ...Object.fromEntries(Object.entries(scripts.handlers).map(([k, fn]) => [k, k.startsWith("scripts.") ? (p) => { needVault(); return fn(p); } : fn])),
+    "base.read"({ path }) {
+      needVault();
+      checkRel(path);
+      if (!/\.base$/i.test(path)) throw new Error(`\`${path}\` is not a database (\`.base\`)`);
+      const f = files.get(path);
+      if (!f || f.text === null) throw new Error("File not found: " + path);
+      let view;
+      try { view = B.parseView(f.text, "", parentOf(path)); } catch (e) { throw new Error(`\`${path}\`: ${e.message}`); }
+      view.folder = view.folder || (f.text.trim() ? "" : parentOf(path));
+      return { path, view: B.viewValue(view), mtime: f.mtime };
+    },
+    "base.write"({ path, view, base_mtime }) {
+      needVault();
+      checkRel(path);
+      if (!/\.base$/i.test(path)) throw new Error(`\`${path}\` is not a database (\`.base\`)`);
+      const f = files.get(path);
+      const text = B.encodeView(B.viewOf(viewParam(view)));
+      if (!f) {
+        if (base_mtime !== 0) throw new Error("File not found: " + path);
+        files.set(path, { text, mtime: nextMtime() });
+        emitTreeSoon();
+        return { mtime: files.get(path).mtime };
+      }
+      if (f.mtime !== base_mtime) return { conflict: true, mtime: f.mtime };
+      f.text = text;
+      f.mtime = nextMtime();
+      return { mtime: f.mtime };
+    },
+    "base.query"({ view }) {
+      needVault();
+      return B.query(files, B.viewOf(viewParam(view)), tagKeysOf);
+    },
+    "base.create"({ folder = "", name }) {
+      needVault();
+      checkFolder(folder);
+      const view = { name: "", folder, tag: "", filters: [], columns: B.defaultColumns(files, folder), sort: [], widths: {} };
+      let file;
+      if (name === undefined || name === null || name === "") file = freeName(folder, "Untitled", ".base");
+      else { checkName(name); file = freeName(folder, name.replace(/\.base$/i, ""), ".base"); }
+      const path = joinPath(folder, file);
+      const f = { text: B.encodeView(view), mtime: nextMtime() };
+      files.set(path, f);
+      emitTreeSoon();
+      return { path, mtime: f.mtime, tree: buildTree() };
+    },
+    "base.new_row"({ view, name }) {
+      needVault();
+      const v = B.viewOf(viewParam(view));
+      checkFolder(v.folder);
+      const file = name ? (checkName(name), freeName(v.folder, name.replace(/\.md$/i, ""), ".md")) : freeName(v.folder, "Untitled", ".md");
+      const path = joinPath(v.folder, file);
+      const f = { text: B.newRowText(v), mtime: nextMtime() };
+      files.set(path, f);
+      emitTreeSoon();
+      searchSoon();
+      return { path, mtime: f.mtime, tree: buildTree() };
+    },
+    "note.set_field"(p) { return noteField(p, false); },
+    "note.remove_field"(p) { return noteField(p, true); },
     "search.query"({ q = "", limit = 0, case: matchCase = false, word = false }) {
       needVault();
       if (typeof q !== "string") throw new Error("parameter `q` must be a string");
