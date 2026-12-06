@@ -315,18 +315,18 @@ prints `= 42 : int`; definitions stay until you press Reset or close the vault. 
 Every run gets a fresh Colibri `Vm` on a thread of its own (the console keeps one for its session):
 
 - Sandbox: the std modules that are pure computation (`math`, `json`, `regex`, `str`, `collections`, ...) and a
-  `vault` module (and `event` and `app`, see Vault scripts). No file system, processes, environment, or network (no capabilities are granted).
+  `vault` module (and `event` and `app`, see Vault scripts). No file system, processes, environment, or network (the only capability granted is the clock: `time.unix()`, `datetime.now()`).
 - `vault` (write `import vault` first): `vault.read(path) -> Result[str]`, `vault.write(path, text) -> Result[()]`
   (atomic; creates folders), `vault.list(folder) -> Result[List[str]]` (the `.md` notes below a folder, recursively, as paths relative to the
   vault, sorted; dot folders hidden; `vault.list("") or []` is the usual form), `vault.exists(path) -> bool`, `vault.root() -> str` (the
-  vault's folder, with `/` separators) and `vault.now() -> int` (unix seconds; `time` needs capabilities a run does not have).
+  vault's folder, with `/` separators) and `vault.now() -> int` (unix seconds, the same as `time.unix()`).
   Paths are relative to the vault; `..`, absolute paths, drive letters and links that leave the vault are refused.
 - Limits: a wall-clock timeout (Settings > Colibri, 1 to 60 s, default 5), 256 MB of memory, 1 MB of output, at most 4
   blocks at once. A block that runs too long, uses too much, or panics ends with an error, never a crash of the app.
 - Settings > Colibri also has "Allow vault writes" (default on); when off `vault.write` fails.
 - A block is a complete program: top-level statements run, and `fn main()` is called if there is one.
 
-Building the shell needs the Colibri crates `colibri-std` and `colibri-syntax` by path, so `.engine/colibri` must be a
+Building the shell needs the Colibri crate `colibri-lsp` (completions, `colibri_lsp::Analysis`) by path, so `.engine/colibri` must be a
 real checkout (what `tools/setup.*` makes), not a symlink, and `COLIBRI_SOURCE` must point at it (`tools/run.*` does).
 
 ## Vault scripts
@@ -370,7 +370,7 @@ A script is a program like a block: top-level statements run, then `fn main()` i
   screen for a manual, palette or hotkey run) and `event.old_path() -> str?` (the old path for `note.renamed`).
 - `app`: `app.notify(text)` (a message in the corner of the window), `app.status(text)` (text in the status bar, until
   the script sets another; empty clears it) and `app.open(path)` (opens a note of the vault). At most 50 calls per run.
-- `vault.today() -> str`: today's date as `YYYY-MM-DD`, where you are.
+- `vault.today() -> str`: today's date as `YYYY-MM-DD`, where you are (`datetime.now_local()` is the same moment with the system's time zone).
 
 Blocks in notes and the console know `event` and `app` too (`event.name()` is `block` or `console`).
 

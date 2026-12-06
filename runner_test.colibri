@@ -373,14 +373,24 @@ test "scripts have no fs, os, process, http or net" {
         "import http\nprint(http.get(\"http://127.0.0.1:1\") or \"\")",
         "import net\nprint(\"x\")\nlet c = net.connect(\"127.0.0.1:1\")",
         "import io\nlet l = io.read_line()",
-        "import time\nprint(time.unix())",
-        "import datetime\nprint(datetime.now())",
     ] {
         let run = exec(r, "cap", src, "")
         assert(run.done)
         assert(!run.good, "should have been refused: {src}\n{run.out}")
         assert(run.out == "", "output before the refusal: {src}")
     }
+}
+
+test "scripts may read the clock, and nothing else of the world" {
+    let r = shell.Runner.start()
+    let run = exec(
+        r,
+        "clock",
+        "import time\nimport datetime\nprint(time.unix() > 1000000)\nprint(datetime.now().year >= 2024)\n",
+        "",
+    )
+    assert(run.good, run.error)
+    assert_eq(run.out, "true\ntrue\n")
 }
 
 test "stderr is its own stream" {

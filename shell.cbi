@@ -109,13 +109,12 @@ impl Runner {
 /// The language server of the editor. See the module documentation.
 @host class Completer {}
 impl Completer {
-    /// Starts the server and tells it about the sandbox's modules. An `err` when the scratch folder or the
-    /// server cannot be made.
+    /// Starts the analysis and tells it about the sandbox's modules. An `err` when the thread cannot be made.
     fn start() -> Result[Completer]
     /// The completions at `offset` (a position in `source` counted in UTF-16 code units, as JavaScript counts):
-    /// JSON text of a list of `{"label":..,"kind":..,"detail":..,"apply":..}` (`detail` and `apply` only when
-    /// there are some). `kind` is one of function, method, variable, property, class, interface, enum,
-    /// namespace, keyword, constant, type, text.
+    /// JSON text of a list of `{"label":..,"kind":..,"detail":..}` (`detail` only when there is one). `kind` is
+    /// one of function, method, variable, property, class, interface, enum, namespace, keyword, constant,
+    /// type, text.
     fn complete(self, source: str, offset: int) -> Result[str]
     /// The problems the checker finds in `source`: JSON text of a list of
     /// `{"from":..,"to":..,"severity":"error"|"warning","message":..}` (offsets in UTF-16 code units).
