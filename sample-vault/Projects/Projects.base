@@ -1,0 +1,25 @@
+{
+  "name": "Projects",
+  "folder": "Projects",
+  "filters": [],
+  "columns": [
+    "file.name",
+    "status",
+    "priority",
+    "due",
+    "reviewed"
+  ],
+  "sort": [
+    {
+      "key": "priority",
+      "dir": "asc"
+    },
+    {
+      "key": "due",
+      "dir": "asc"
+    }
+  ],
+  "widths": {
+    "file.name": 200
+  }
+}

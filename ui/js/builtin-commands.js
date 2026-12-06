@@ -6,7 +6,7 @@ import { defineCommand } from "./commands.js";
 import { toggleLeft, toggleRight } from "./panels.js";
 import { closeTab, closeOthers } from "./tabs.js";
 import { splitPane, closePane, moveTabToOther, focusOtherPane } from "./panes.js";
-import { createNote, createFolder, renameEntry, moveEntry, trashEntry, defaultFolder } from "./fileops.js";
+import { createNote, createBase, createFolder, renameEntry, moveEntry, trashEntry, defaultFolder } from "./fileops.js";
 import { saveActive, shownPath, shownView, foldAll, unfoldAll, insertBlock, insertAtCursor } from "./editor.js";
 import { runCursorBlock, runSelection, cursorInBlock, selectedSource } from "./code-blocks.js";
 import { showConsole, clearConsole } from "./console.js";
@@ -38,6 +38,7 @@ export function registerBuiltinCommands({ pickVault, leaveVault }) {
 
   // Notes and files
   def({ id: "new-note", name: "New note", group: "Note", keys: "Ctrl+N", desc: "Create a note next to the current one.", run: () => createNote(defaultFolder()) });
+  def({ id: "new-database", name: "New database", group: "Note", desc: "Create a database (a table over the front matter of notes) in the current folder.", run: () => createBase(defaultFolder()) });
   def({ id: "new-folder", name: "New folder", group: "Note", desc: "Create a folder next to the current note.", run: () => createFolder(defaultFolder()) });
   def({ id: "rename", name: "Rename note", group: "Note", keys: "F2", desc: "Rename the current note.", when: hasNote, run: () => renameEntry(state.active) });
   def({ id: "move-note", name: "Move note to…", group: "Note", desc: "Move the current note to another folder.", when: hasNote, run: () => moveEntry(state.active) });

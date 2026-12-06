@@ -82,7 +82,7 @@ export function scriptStatusText() {
 
 export function fileTitle(path) {
   const name = path.split("/").pop();
-  return name.replace(/\.md$/i, "");
+  return name.replace(/\.(md|base)$/i, "");
 }
 
 export function dirName(path) {

@@ -1,3 +1,9 @@
+---
+status: in progress
+priority: 1
+due: 2026-12-20
+reviewed: true
+---
 # Quartz roadmap
 
 ## Done

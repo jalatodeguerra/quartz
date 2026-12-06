@@ -10,6 +10,10 @@ const PATHS = {
   file: FILE,
   code: FILE + '<path d="m10 13-2 2 2 2M14 17l2-2-2-2"/>',
   pdf: FILE + '<path d="M9 13h1.5a1.5 1.5 0 0 1 0 3H9v-3zM14 16v-3h2M14 14.5h1.5"/>',
+  table: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M9 10v10"/>',
+  columns: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M15 4v16"/>',
+  filter: '<path d="M3 5h18l-7 8v6l-4-2v-4z"/>',
+  "arrow-up": '<path d="M12 19V5M6 11l6-6 6 6"/>',
   image: '<rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>',
   folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
   "folder-open": '<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>',
@@ -54,12 +58,13 @@ export function icon(name, size = 16, cls = "", width = 1.8) {
 const IMAGE = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "avif"]);
 const CODE = new Set(["js", "mjs", "ts", "json", "py", "rs", "css", "html", "htm", "xml", "yml", "yaml", "toml", "sh", "ps1", "bat", "colibri", "cbi", "c", "h", "cpp", "cs", "java", "go", "lua", "sql", "ini"]);
 
-/** "md" | "image" | "pdf" | "code" | "other" for a file extension (lower case, no dot). */
+/** "md" | "image" | "pdf" | "base" | "code" | "other" for a file extension (lower case, no dot). */
 export function fileKind(ext) {
   ext = (ext || "").toLowerCase();
   if (ext === "md" || ext === "markdown") return "md";
   if (IMAGE.has(ext)) return "image";
   if (ext === "pdf") return "pdf";
+  if (ext === "base") return "base";
   if (CODE.has(ext)) return "code";
   return "other";
 }
@@ -76,6 +81,7 @@ export function fileIcon(node, size = 14, expanded = false) {
   if (kind === "md") return icon("note", size, "fi");
   if (kind === "image") return icon("image", size, "fi fi-image");
   if (kind === "pdf") return icon("pdf", size, "fi fi-pdf");
+  if (kind === "base") return icon("table", size, "fi fi-base");
   if (kind === "code") return icon("code", size, "fi fi-code");
   return icon("file", size, "fi");
 }

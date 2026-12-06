@@ -38,7 +38,7 @@ export function localTarget(url, from = state.active) {
   const hash = text.indexOf("#");
   if (hash >= 0) { heading = text.slice(hash + 1); text = text.slice(0, hash); }
   try { text = decodeURIComponent(text); heading = decodeURIComponent(heading); } catch (e) { /* as written */ }
-  if (!/\.md$/i.test(text)) return null;
+  if (!/\.(md|base)$/i.test(text)) return null;
   const out = [];
   const base = text.startsWith("/") ? text.slice(1) : (dirName(from || "") ? dirName(from) + "/" : "") + text;
   for (const part of base.split("/")) {
@@ -57,6 +57,14 @@ export function localTarget(url, from = state.active) {
 export async function followWiki(raw, from = state.active || "") {
   const { page, heading, block } = parseWikiTarget(raw);
   let path = null;
+  if (/\.base$/i.test(page)) {
+    // A database is not a note: the tree finds it by its path or its file name.
+    const lower = page.replace(/^\//, "").toLowerCase();
+    const hit = [...state.files.values()].find((n) => n.kind === "file" && (n.path.toLowerCase() === lower || n.name.toLowerCase() === lower));
+    if (hit && gotoNote(hit.path)) return hit.path;
+    toast("There is no database " + page);
+    return null;
+  }
   try {
     path = (await request("links.resolve", { target: raw, from })).path;
   } catch (e) {

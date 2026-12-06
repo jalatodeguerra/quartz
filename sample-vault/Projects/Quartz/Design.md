@@ -1,3 +1,9 @@
+---
+status: review
+priority: 2
+due: 2026-12-10
+reviewed: false
+---
 # Design notes
 
 The UI is a web page; the backend is written in Colibri and talks to it with JSON messages.

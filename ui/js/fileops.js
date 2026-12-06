@@ -84,6 +84,21 @@ export async function createNote(folder = defaultFolder(), { rename = true } = {
   return res.path;
 }
 
+/** A new database (`Untitled.base`) over the notes of `folder`, opened in a tab. */
+export async function createBase(folder = defaultFolder()) {
+  let res;
+  try {
+    res = await op(() => request("base.create", { folder }));
+  } catch (e) {
+    toast("Could not create the database: " + e.message);
+    return null;
+  }
+  setTree(res.tree);
+  expand(folder);
+  openFile(res.path);
+  return res.path;
+}
+
 export async function createFolder(parent = defaultFolder(), { rename = true } = {}) {
   let res;
   try {

@@ -6,7 +6,7 @@ import { waitFor } from "./dom.js";
 import { currentText, insertText, isDirty, shownPath, shownView, paneTexts } from "./editor.js";
 import { runCommand } from "./commands.js";
 import { evaluate, runSource, showConsole, clearConsole, consoleText, consoleRunning } from "./console.js";
-import { openFile } from "./tabs.js";
+import { openFile, closeTab } from "./tabs.js";
 import { goBack, goForward } from "./history.js";
 import { doRename, doMove, doTrash } from "./fileops.js";
 import { applyTheme, resolvedTheme } from "./theme.js";
@@ -82,6 +82,9 @@ export async function runSelftest({ note, mode }) {
     // 12b. Split view: the same note in two panes shares one document.
     await splitView();
 
+    // 12c. Databases: a .base file as a table, and a front matter change that reaches it.
+    await database();
+
     // 13. Windows integration: Tab in the real WebView, the theme and the quick-capture window.
     await tabKey();
     await systemTheme();
@@ -117,6 +120,25 @@ async function instanceFlow() {
 }
 
 /** Tab types an indent in the editor of the real WebView (CodeMirror's own handling, in any note, with no selection). */
+async function database() {
+  assert(openFile("Projects/Projects.base"), "the sample database should be in the tree");
+  await waitFor(() => document.querySelectorAll(".bv-table tbody tr").length >= 3, "the rows of the database");
+  const names = [...document.querySelectorAll(".bv-table tbody tr td.bv-name")].map((t) => t.textContent);
+  assert(names.includes("Roadmap") && names.includes("Overview"), "the database should list the project notes, got " + JSON.stringify(names));
+  assert(document.querySelector('.bv-table th[data-col="status"]'), "the status column");
+  const q = await request("base.query", { view: { folder: "Projects", columns: ["status"], filters: ["status = review"] } });
+  assert(q.total === 1 && q.rows[0].path === "Projects/Quartz/Design.md", "base.query should find the one note in review: " + JSON.stringify(q));
+  // A field changed through the backend shows up in the open table.
+  const mtime = q.rows[0].mtime;
+  const done = await request("note.set_field", { path: "Projects/Quartz/Design.md", key: "status", value: "selftest", base_mtime: mtime });
+  assert(!done.conflict, "set_field should not conflict");
+  await waitFor(() => [...document.querySelectorAll('tr[data-path="Projects/Quartz/Design.md"] td')].some((t) => t.textContent === "selftest"), "the table to show the new status");
+  const back = await request("note.set_field", { path: "Projects/Quartz/Design.md", key: "status", value: "review", base_mtime: done.mtime });
+  assert(!back.conflict, "the status should be put back");
+  await waitFor(() => [...document.querySelectorAll('tr[data-path="Projects/Quartz/Design.md"] td')].some((t) => t.textContent === "review"), "the table to show the old status again");
+  closeTab("Projects/Projects.base");
+}
+
 async function splitView() {
   const path = shownPath();
   assert(path, "a note should be shown before the split");
@@ -298,7 +320,7 @@ async function searchTagsPalette() {
   const found = await request("search.query", { q: '"across the vault"' });
   assert(found.total === 1 && found.results[0].path === "Projects/Quartz/Roadmap.md", "the phrase should be found in the roadmap: " + JSON.stringify(found));
   const hit = found.results[0].matches[0];
-  assert(hit.line === 12 && hit.text === "3. Search across the vault" && JSON.stringify(hit.ranges) === "[[10,26]]", "the match should be on line 12 with its range: " + JSON.stringify(hit));
+  assert(hit.line === 18 && hit.text === "3. Search across the vault" && JSON.stringify(hit.ranges) === "[[10,26]]", "the match should be on line 18 with its range: " + JSON.stringify(hit));
   assert(typeof found.took_ms === "number", "search.query reports took_ms");
   const plain = await request("search.query", { q: "ROADMAP -tag:#idea" });
   assert(plain.results.length > 0 && plain.results[0].name === "Roadmap" && !plain.results.some((r) => r.path === "Ideas.md"), "a name match comes first and -tag: leaves notes out: " + JSON.stringify(plain.results.map((r) => r.path)));
@@ -321,7 +343,7 @@ async function searchTagsPalette() {
   box.value = '"across the vault"';
   box.dispatchEvent(new Event("input", { bubbles: true }));
   const line = await waitFor(() => $('#search-results .sr-card[data-path="Projects/Quartz/Roadmap.md"] .sr-line'), "the search result");
-  assert(line.querySelector(".sr-ln").textContent === "12" && line.querySelector("mark").textContent === "across the vault", "the result should show line 12 with the match marked");
+  assert(line.querySelector(".sr-ln").textContent === "18" && line.querySelector("mark").textContent === "across the vault", "the result should show line 18 with the match marked");
   await waitFor(() => $("#tags-list .tag-row"), "the tags view");
   line.click();
   await waitFor(() => shownPath() === "Projects/Quartz/Roadmap.md", "the roadmap to open");
