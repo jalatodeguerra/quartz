@@ -72,6 +72,8 @@ function buildInline(view) {
         } else if ((m = /^SetextHeading([12])$/.exec(name))) {
           const last = doc.lineAt(ref.to).number;
           eachLine(ref.from, ref.to, (line, n) => addLine(n === last ? "cm-setext-underline" : "cm-heading cm-h" + m[1], line.from));
+          // The ---/=== underline is hidden while the cursor is off the heading.
+          if (!touches(state, ref.from, ref.to)) for (const mark of node.getChildren("HeaderMark")) add(hide, mark.from, mark.to);
         } else if (name === "StrongEmphasis" || name === "Emphasis" || name === "Strikethrough") {
           if (!touches(state, ref.from, ref.to)) {
             for (const mark of node.getChildren(name === "Strikethrough" ? "StrikethroughMark" : "EmphasisMark")) add(hide, mark.from, mark.to);
