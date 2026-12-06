@@ -33,7 +33,7 @@
 .cm-editor .cm-wikilink-missing { color: var(--muted); opacity: 0.8; text-decoration-style: dashed; text-decoration-color: var(--faint); }
 .cm-editor .cm-olist-mark { color: var(--muted); }
 .cm-editor .cm-bullet { display: inline-block; width: 1.1em; text-align: center; color: var(--muted); }
-.cm-editor .cm-rule { height: 1px; margin: 0.85em 0; background: var(--border); }
+.cm-editor .cm-rule { display: block; height: 2px; margin: 0.85em 0; border-radius: 1px; background: var(--faint); opacity: 0.75; }
 
 /* ---- tasks ---- */
 .cm-editor .cm-task-box {
