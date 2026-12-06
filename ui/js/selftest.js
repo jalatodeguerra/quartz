@@ -3,7 +3,7 @@
 import { request } from "./backend.js";
 import { state, setTree, scriptStatusText } from "./state.js";
 import { waitFor } from "./dom.js";
-import { currentText, insertText, isDirty, shownPath, shownView } from "./editor.js";
+import { currentText, insertText, isDirty, shownPath, shownView, paneTexts } from "./editor.js";
 import { runCommand } from "./commands.js";
 import { evaluate, runSource, showConsole, clearConsole, consoleText, consoleRunning } from "./console.js";
 import { openFile } from "./tabs.js";
@@ -79,6 +79,9 @@ export async function runSelftest({ note, mode }) {
     // 12. Batch A: hover preview, unlinked mentions, the vault health report.
     await hoverHealth();
 
+    // 12b. Split view: the same note in two panes shares one document.
+    await splitView();
+
     // 13. Windows integration: Tab in the real WebView, the theme and the quick-capture window.
     await tabKey();
     await systemTheme();
@@ -114,6 +117,22 @@ async function instanceFlow() {
 }
 
 /** Tab types an indent in the editor of the real WebView (CodeMirror's own handling, in any note, with no selection). */
+async function splitView() {
+  const path = shownPath();
+  assert(path, "a note should be shown before the split");
+  assert(runCommand("split-right"), "the Split right command should run");
+  await waitFor(() => state.panes.length === 2 && document.querySelectorAll("#panes .cm-content").length === 2, "two panes with an editor each");
+  assert(state.split.dir === "right" && state.focus === 1 && state.panes[1].active === path, "the new pane shows the same note and has the focus");
+  const mark = `\nsplit view ${Date.now()}`;
+  insertText(mark);
+  await waitFor(() => paneTexts().every((t) => t.includes(mark.trim())), "the other pane to hold the typed text");
+  await waitFor(() => !isDirty(path), "the note to be saved once");
+  assert((await request("note.read", { path })).text.includes(mark.trim()), "the text typed in one pane should be on disk");
+  assert(runCommand("close-pane"), "the Close pane command should run");
+  await waitFor(() => state.panes.length === 1 && document.querySelectorAll("#panes .cm-content").length === 1, "back to one pane");
+  assert(shownPath() === path, "the note stays shown after closing the pane");
+}
+
 async function tabKey() {
   await openFile("Welcome.md");
   await waitFor(() => shownPath() === "Welcome.md", "Welcome.md");

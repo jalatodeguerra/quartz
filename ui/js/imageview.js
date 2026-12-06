@@ -12,15 +12,17 @@ const MIN = 0.05;
 const MAX = 32;
 const STEP = 1.25;
 
-let host = null;
-let stage, img, foot, nameEl, dimsEl, sizeEl, zoomEl, toggleBtn, errEl;
-let path = null;
-let mode = "fit"; // "fit" or a number (1 = 100 %)
-let reloads = 0;
-let drag = null;
-let dragged = false;
+/** One image viewer inside `container` (every pane of the split view has its own). Returns { show(path), hide(), destroy() }. */
+export function createImageView(container) {
+  let host = null;
+  let stage, img, foot, nameEl, dimsEl, sizeEl, zoomEl, toggleBtn, errEl;
+  let path = null;
+  let mode = "fit"; // "fit" or a number (1 = 100 %)
+  let reloads = 0;
+  let drag = null;
+  let dragged = false;
+  let destroy = () => {};
 
-export function initImageView(container) {
   host = container;
   img = el("img.iv-img", { alt: "", draggable: "false" });
   errEl = el("div.iv-err", { hidden: true });
@@ -73,103 +75,108 @@ export function initImageView(container) {
   const end = () => { drag = null; stage.classList.remove("grabbing"); };
   stage.addEventListener("pointerup", end);
   stage.addEventListener("pointercancel", end);
-  new ResizeObserver(() => { if (mode === "fit" && path) apply(); }).observe(stage);
-  on("tree", () => { if (path && !host.hidden) reload(); });
-  window.addEventListener("focus", () => { if (path && !host.hidden) reload(); });
-}
+  const offTree = on("tree", () => { if (path && !host.hidden) reload(); });
+  const onFocus = () => { if (path && !host.hidden) reload(); };
+  window.addEventListener("focus", onFocus);
+  const ro = new ResizeObserver(() => { if (mode === "fit" && path) apply(); });
+  ro.observe(stage);
+  destroy = () => { offTree(); window.removeEventListener("focus", onFocus); ro.disconnect(); };
 
-function natural() {
-  return { w: img.naturalWidth || 300, h: img.naturalHeight || 150 };
-}
+  function natural() {
+    return { w: img.naturalWidth || 300, h: img.naturalHeight || 150 };
+  }
 
-function fitScale() {
-  const { w, h } = natural();
-  const aw = Math.max(1, stage.clientWidth - 48);
-  const ah = Math.max(1, stage.clientHeight - 48);
-  return Math.min(1, aw / w, ah / h);
-}
+  function fitScale() {
+    const { w, h } = natural();
+    const aw = Math.max(1, stage.clientWidth - 48);
+    const ah = Math.max(1, stage.clientHeight - 48);
+    return Math.min(1, aw / w, ah / h);
+  }
 
-function scale() {
-  return mode === "fit" ? fitScale() : mode;
-}
+  function scale() {
+    return mode === "fit" ? fitScale() : mode;
+  }
 
-function canPan() {
-  return stage.scrollWidth > stage.clientWidth + 1 || stage.scrollHeight > stage.clientHeight + 1;
-}
+  function canPan() {
+    return stage.scrollWidth > stage.clientWidth + 1 || stage.scrollHeight > stage.clientHeight + 1;
+  }
 
-function apply() {
-  if (!img.src) return;
-  const { w, h } = natural();
-  const s = scale();
-  img.style.width = Math.max(1, Math.round(w * s)) + "px";
-  img.style.height = Math.max(1, Math.round(h * s)) + "px";
-  zoomEl.textContent = Math.round(s * 100) + "%";
-  toggleBtn.textContent = mode === "fit" ? "100%" : "Fit";
-  stage.classList.toggle("pan", canPan());
-}
+  function apply() {
+    if (!img.src) return;
+    const { w, h } = natural();
+    const s = scale();
+    img.style.width = Math.max(1, Math.round(w * s)) + "px";
+    img.style.height = Math.max(1, Math.round(h * s)) + "px";
+    zoomEl.textContent = Math.round(s * 100) + "%";
+    toggleBtn.textContent = mode === "fit" ? "100%" : "Fit";
+    stage.classList.toggle("pan", canPan());
+  }
 
-function toggle() {
-  mode = mode === "fit" ? 1 : "fit";
-  apply();
-  if (mode === 1) { stage.scrollLeft = (stage.scrollWidth - stage.clientWidth) / 2; stage.scrollTop = (stage.scrollHeight - stage.clientHeight) / 2; }
-}
+  function toggle() {
+    mode = mode === "fit" ? 1 : "fit";
+    apply();
+    if (mode === 1) { stage.scrollLeft = (stage.scrollWidth - stage.clientWidth) / 2; stage.scrollTop = (stage.scrollHeight - stage.clientHeight) / 2; }
+  }
 
-function zoomBy(factor, cx, cy) {
-  const before = scale();
-  const next = Math.min(MAX, Math.max(MIN, before * factor));
-  const rect = stage.getBoundingClientRect();
-  const px = (cx === undefined ? rect.left + stage.clientWidth / 2 : cx) - rect.left;
-  const py = (cy === undefined ? rect.top + stage.clientHeight / 2 : cy) - rect.top;
-  const fx = (stage.scrollLeft + px) / Math.max(1, stage.scrollWidth);
-  const fy = (stage.scrollTop + py) / Math.max(1, stage.scrollHeight);
-  mode = Math.abs(next - 1) < 0.001 ? 1 : next;
-  apply();
-  stage.scrollLeft = fx * stage.scrollWidth - px;
-  stage.scrollTop = fy * stage.scrollHeight - py;
-}
+  function zoomBy(factor, cx, cy) {
+    const before = scale();
+    const next = Math.min(MAX, Math.max(MIN, before * factor));
+    const rect = stage.getBoundingClientRect();
+    const px = (cx === undefined ? rect.left + stage.clientWidth / 2 : cx) - rect.left;
+    const py = (cy === undefined ? rect.top + stage.clientHeight / 2 : cy) - rect.top;
+    const fx = (stage.scrollLeft + px) / Math.max(1, stage.scrollWidth);
+    const fy = (stage.scrollTop + py) / Math.max(1, stage.scrollHeight);
+    mode = Math.abs(next - 1) < 0.001 ? 1 : next;
+    apply();
+    stage.scrollLeft = fx * stage.scrollWidth - px;
+    stage.scrollTop = fy * stage.scrollHeight - py;
+  }
 
-function formatBytes(n) {
-  if (!Number.isFinite(n)) return "";
-  if (n < 1024) return n + " B";
-  if (n < 1024 * 1024) return (n / 1024).toFixed(n < 10240 ? 1 : 0) + " KB";
-  return (n / 1024 / 1024).toFixed(1) + " MB";
-}
+  function formatBytes(n) {
+    if (!Number.isFinite(n)) return "";
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(n < 10240 ? 1 : 0) + " KB";
+    return (n / 1024 / 1024).toFixed(1) + " MB";
+  }
 
-function renderInfo() {
-  const node = state.files.get(path);
-  nameEl.textContent = path ? path.split("/").pop() : "";
-  dimsEl.textContent = img.naturalWidth ? img.naturalWidth + " × " + img.naturalHeight + " px" : "";
-  const size = node && typeof node.size === "number" ? formatBytes(node.size) : "";
-  sizeEl.textContent = size;
-  sizeEl.hidden = !size;
-}
+  function renderInfo() {
+    const node = state.files.get(path);
+    nameEl.textContent = path ? path.split("/").pop() : "";
+    dimsEl.textContent = img.naturalWidth ? img.naturalWidth + " × " + img.naturalHeight + " px" : "";
+    const size = node && typeof node.size === "number" ? formatBytes(node.size) : "";
+    sizeEl.textContent = size;
+    sizeEl.hidden = !size;
+  }
 
-function load() {
-  errEl.hidden = true;
-  img.hidden = false;
-  img.src = vaultUrl(path) + (reloads ? "?v=" + reloads : "");
-}
+  function load() {
+    errEl.hidden = true;
+    img.hidden = false;
+    img.src = vaultUrl(path) + (reloads ? "?v=" + reloads : "");
+  }
 
-function reload() {
-  reloads++;
-  load();
-}
-
-/** Shows `rel` (a vault path); the same file again keeps the zoom. */
-export function showImage(rel) {
-  if (path !== rel) {
-    path = rel;
-    mode = "fit";
-    img.removeAttribute("src");
-    img.style.width = img.style.height = "";
-    dimsEl.textContent = "";
-    zoomEl.textContent = "";
-    renderInfo();
+  function reload() {
+    reloads++;
     load();
   }
-  stage.scrollLeft = stage.scrollTop = 0;
-}
 
-export function hideImage() {
-  path = null;
+  /** Shows `rel` (a vault path); the same file again keeps the zoom. */
+  function showImage(rel) {
+    if (path !== rel) {
+      path = rel;
+      mode = "fit";
+      img.removeAttribute("src");
+      img.style.width = img.style.height = "";
+      dimsEl.textContent = "";
+      zoomEl.textContent = "";
+      renderInfo();
+      load();
+    }
+    stage.scrollLeft = stage.scrollTop = 0;
+  }
+
+  function hideImage() {
+    path = null;
+  }
+
+  return { show: showImage, hide: hideImage, destroy: () => destroy() };
 }

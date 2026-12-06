@@ -44,6 +44,15 @@ pub struct Workspace {
     left_open: bool = true
     right_open: bool = false
     expanded: List[str] = []
+    /// Split view: `"right"` (side by side) or `"down"` (stacked) when the editor has a second pane, else none.
+    /// `tabs` and `active` are the first pane's; the second pane's are `tabs2` and `active2`.
+    split: str? = none
+    /// The share of the editor area the first pane takes (0.15 to 0.85).
+    split_ratio: float = 0.5
+    /// Which pane had the focus: 0 or 1.
+    split_focus: int = 0
+    tabs2: List[str] = []
+    active2: str? = none
     /// The notes opened last, the newest first (the link suggestions use it).
     recent: List[str] = []
 }
@@ -187,8 +196,19 @@ pub fn check_workspace(ws: Workspace) -> Result[Workspace] {
     for r in ws.recent {
         validate_rel(r)?
     }
+    for t in ws.tabs2 {
+        validate_rel(t)?
+    }
     if let some(a) = ws.active {
         validate_rel(a)?
+    }
+    if let some(a) = ws.active2 {
+        validate_rel(a)?
+    }
+    if let some(s) = ws.split {
+        if s != "right" && s != "down" {
+            return err(error("the split must be `right` or `down`"))
+        }
     }
     return ok(ws)
 }

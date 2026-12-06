@@ -10,6 +10,10 @@ Colibri is the backend; the page in `ui/` is the front end.
 - **Vaults**: open any folder of notes as a vault; recent vaults on the start screen; the last one reopens on start.
 - **Files**: a file tree with drag and drop, tabs, new notes and folders, rename, move, delete (to the vault's
   `.trash`), reveal in the file manager. Outside changes show up within a moment (the vault is watched).
+- **Split view**: split the editor into two panes, side by side or stacked, with a draggable divider (double click
+  resets it to 50/50). Each pane has its own tabs; notes open in the focused pane, the same note may be open in both
+  (the two views share one document, so typing, saving and reloads stay in step), pictures work in either pane, and
+  the layout is restored with the workspace.
 - **Editing**: notes are edited with CodeMirror and saved by themselves (atomically, never over a newer file on
   disk: a conflict keeps your text as a copy). Markdown with a **live preview**: headings, emphasis, links, task
   boxes, callouts, tables, pictures and highlighted code blocks drawn in place; `/` menu, auto-closing pairs, list
@@ -40,6 +44,7 @@ Colibri is the backend; the page in `ui/` is the front end.
 | `F2` | rename the note |
 | `Ctrl+S` | save now |
 | `Ctrl+W` | close tab |
+| `Ctrl+\` | split the editor to the right (*Split down*, *Close pane*, *Move tab to other pane* are in the palette and the tab menu) |
 | `Ctrl+E` | toggle live preview |
 | `Ctrl+Shift+L` / `Ctrl+Shift+R` | toggle the left / right panel |
 | `Alt+Left` / `Alt+Right` | back / forward (the mouse buttons work too) |

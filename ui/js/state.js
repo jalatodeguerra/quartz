@@ -1,5 +1,5 @@
 // Shared UI state plus a minimal topic based change notification.
-// Topics: "scripts", "scriptstatus", "settings", "recent", "vault", "tree", "tabs", "active", "layout", "expanded", "dirty", "history", "rtab", "console".
+// Topics: "scripts", "scriptstatus", "settings", "recent", "vault", "tree", "tabs", "active", "panes", "focus", "layout", "expanded", "dirty", "history", "rtab", "console".
 
 export const state = {
   version: "",
@@ -8,8 +8,11 @@ export const state = {
   vault: null, // { path, name }
   tree: [], // [Node]
   files: new Map(), // rel path -> Node (files and folders), rebuilt from tree
-  tabs: [], // rel paths
-  active: null,
+  // The editor area: one pane, or two when split (see panes.js). `state.tabs` and `state.active` always mean the
+  // focused pane's (accessors below), so what works on "the current note" follows the focus.
+  panes: [{ tabs: [], active: null }], // each: { tabs: [rel paths], active }
+  focus: 0, // index of the focused pane
+  split: null, // null (one pane) or { dir: "right" | "down", ratio } for two panes
   deleted: new Set(), // open tab paths whose file is gone from the tree (kept because they have unsaved edits)
   expanded: new Set(), // rel folder paths
   leftW: 260,
@@ -23,6 +26,23 @@ export const state = {
   scriptStatus: new Map(), // script id -> the text it put in the status bar (app.status)
   scriptConflicts: new Map(), // script id -> why its hotkey is not bound
 };
+
+Object.defineProperties(state, {
+  tabs: { enumerable: true, get: () => state.panes[state.focus].tabs, set: (v) => { state.panes[state.focus].tabs = v; } },
+  active: { enumerable: true, get: () => state.panes[state.focus].active, set: (v) => { state.panes[state.focus].active = v; } },
+});
+
+/** Back to a single empty pane (a vault was closed or is being restored). */
+export function resetPanes() {
+  state.panes = [{ tabs: [], active: null }];
+  state.focus = 0;
+  state.split = null;
+}
+
+/** Every path open in some pane. */
+export function openPaths() {
+  return new Set(state.panes.flatMap((p) => p.tabs));
+}
 
 const subs = new Map();
 

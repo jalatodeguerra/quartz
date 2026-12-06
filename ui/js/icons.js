@@ -25,6 +25,8 @@ const PATHS = {
   back: '<path d="m15 6-6 6 6 6"/>',
   forward: '<path d="m9 6 6 6-6 6"/>',
   link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
+  "split-right": '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>',
+  "split-down": '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 12h18"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   minus: '<path d="M5 12h14"/>',
   health: '<path d="M3 12h4l2-5 4 10 2-5h6"/>',
