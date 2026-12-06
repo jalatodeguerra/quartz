@@ -1,4 +1,9 @@
-// The note view: one CodeMirror 6 instance (markdown), swapped between per-note states.
+// The note view: one CodeMirror 6 instance (markdown) per pane, each swapped between per-note states.
+//
+// The editor area has one pane, or two in the split view (panes.js). Every pane has its own EditorView; a note open in
+// both panes has ONE entry (docs below: dirty flag, mtime, save timer) and two views. An edit in one view is mirrored
+// into the other as the same change (see mirror), so saving, dirty tracking, external reloads and conflicts all go
+// through the single entry. `view` and `shown` below always mean the focused pane's view and note.
 //
 // Every open note has an entry: its editor state, the mtime we last saw on disk, the text we last
 // know to be on disk and a dirty flag. Saving (note.write with base_mtime) is debounced 800 ms after the
@@ -9,11 +14,11 @@ import {
   EditorState, EditorView, Compartment, Transaction, keymap, history, historyKeymap, defaultKeymap, search, searchKeymap,
   lineNumbers, syntaxHighlighting, ensureSyntaxTree, StateField, StateEffect, Decoration, foldable, foldedRanges, foldEffect, unfoldEffect,
 } from "../vendor/codemirror.js";
-import { state, on, emit, fileTitle, dirName, baseName, setTree, scriptStatusText } from "./state.js";
+import { state, on, emit, fileTitle, dirName, baseName, setTree, scriptStatusText, openPaths } from "./state.js";
 import { request, onEvent } from "./backend.js";
 import { el, toast } from "./dom.js";
 import { icon, fileIcon, fileKind, isPreviewable } from "./icons.js";
-import { initImageView, showImage, hideImage } from "./imageview.js";
+import { createImageView } from "./imageview.js";
 import { isModalOpen } from "./modal.js";
 import { menuAt } from "./menu.js";
 import { markdownSupport } from "./md-lang.js";
@@ -46,13 +51,16 @@ const previewExt = () => (state.settings.live_preview !== false
   ? [livePreview, syntaxHighlighting(previewProse), EditorView.editorAttributes.of({ class: "cm-live" })]
   : [sourceLinks, syntaxHighlighting(sourceProse), EditorView.editorAttributes.of({ class: "cm-source" })]);
 
-let view = null;
-let host, empty, msg, crumbs, bar, imageHost;
+let view = null; // the focused pane's EditorView
+let bar;
+let openSwitcherFn = () => {};
+const knownEds = new Set(); // every pane's editor parts (pane.ed), see buildEd
+const MIRROR = "mirror"; // the userEvent of a change mirrored from the other pane's view
 const lineNumbersSlot = new Compartment();
 const previewSlot = new Compartment();
 const docs = new Map(); // path -> entry
 const closing = new Map(); // path -> promise of the save of a tab that was just closed
-let shown = null; // entry currently in the view
+let shown = null; // entry shown in the focused pane
 let token = 0;
 let applyingExternal = false; // true while we replace the document with disk text (not a user edit)
 
@@ -115,8 +123,9 @@ function ensured(st) {
 
 function onUpdate(entry, u) {
   entry.st = u.state;
-  if (u.docChanged && !applyingExternal) onEdit(entry);
-  if (entry === shown && (u.docChanged || u.selectionSet)) {
+  const mirrored = u.transactions.some((tr) => tr.isUserEvent(MIRROR));
+  if (u.docChanged && !applyingExternal && !mirrored) onEdit(entry);
+  if (u.view === view && entry === shown && (u.docChanged || u.selectionSet)) {
     renderStats();
     notifyEditor(u.docChanged ? "doc" : "selection");
   }
@@ -140,7 +149,8 @@ function notifyEditor(kind) {
 function applyEffects(path, effects) {
   const entry = docs.get(path);
   if (!entry) return;
-  if (entry === shown && view) view.dispatch({ effects });
+  const eds = edsShowing(entry);
+  if (eds.length) for (const ed of eds) ed.view.dispatch({ effects });
   else entry.st = entry.st.update({ effects }).state;
 }
 
@@ -347,9 +357,10 @@ function diff(a, b) {
 function replaceDoc(entry, text) {
   const change = diff(entry.st.doc.toString(), text);
   const spec = { changes: change, annotations: Transaction.addToHistory.of(false) };
-  if (entry === shown && view) {
-    applyingExternal = true;
-    try { view.dispatch(spec); } finally { applyingExternal = false; }
+  const eds = edsShowing(entry);
+  if (eds.length) {
+    applyingExternal = true; // the other pane's view gets the change by mirror()
+    try { eds[0].view.dispatch(spec); } finally { applyingExternal = false; }
   } else {
     entry.st = entry.st.update(spec).state;
   }
@@ -393,32 +404,131 @@ export function remapDocs(mapPath) {
 // ---- view ------------------------------------------------------------------------------------------
 
 export function initEditor(openSwitcher) {
-  host = document.getElementById("editor-host");
-  empty = document.getElementById("empty");
-  msg = document.getElementById("note-msg");
-  imageHost = document.getElementById("image-view");
-  initImageView(imageHost);
-  crumbs = document.getElementById("crumbs");
-  view = new EditorView({ parent: host });
+  openSwitcherFn = openSwitcher;
   setCodeHost({ path: () => (shown ? shown.path : null), apply: applyEffects });
   bar = el("div.statusbar", { id: "statusbar", role: "status", "aria-label": "Note status", hidden: true });
   document.getElementById("main").append(bar);
-  empty.replaceChildren(
-    el("span", {}, "No note open"),
-    el("button.row.btn", { onclick: () => openSwitcher() }, "Open a note (Ctrl+O)"),
-  );
-  on("active", show);
+  syncEds();
+  on("panes", syncEds);
+  on("focus", onFocusChange);
+  on("active", showAll);
   on("active", refreshView);
   on("tabs", prune);
   on("settings", applySettings);
   on("dirty", renderStatus);
   on("scriptstatus", renderStatus);
   on("tree", () => { renderStatus(); refreshView(); });
-  on("vault", () => { docs.clear(); closing.clear(); shown = null; });
+  on("vault", () => { docs.clear(); closing.clear(); for (const ed of knownEds) ed.shown = null; syncAlias(); });
   onEvent("note.changed", (data) => { onNoteChanged(data); });
   window.addEventListener("beforeunload", () => { flushAll(); });
   applySettings();
-  show();
+  showAll();
+}
+
+// ---- panes -----------------------------------------------------------------------------------------
+
+/** The editor parts of the pane with the focus (null before the first pane is built). */
+function focusedEd() {
+  const pane = state.panes[state.focus];
+  return (pane && pane.ed) || null;
+}
+
+/** Points `view` and `shown` at the focused pane. */
+function syncAlias() {
+  const ed = focusedEd();
+  view = ed ? ed.view : null;
+  shown = ed ? ed.shown : null;
+}
+
+/** The panes whose view shows this entry (none, one, or both). */
+function edsShowing(entry) {
+  return [...knownEds].filter((ed) => ed.shown === entry);
+}
+
+/** Builds the parts of a pane: crumbs, the editor, the image viewer and the two messages. */
+function buildEd(pane) {
+  const ed = {
+    pane,
+    crumbs: el("div.crumbs"),
+    host: el("div.editor-host"),
+    imageHost: el("div.image-view", { hidden: true }),
+    msg: el("div.note-msg", { hidden: true }),
+    empty: el("div.note-msg", { hidden: true }),
+    view: null,
+    images: null,
+    shown: null, // the entry in this pane's view
+    mode: "empty",
+    token: 0,
+  };
+  pane.dom.body.replaceChildren(ed.crumbs, ed.host, ed.imageHost, ed.msg, ed.empty);
+  ed.images = createImageView(ed.imageHost);
+  ed.view = new EditorView({ parent: ed.host, dispatchTransactions: (trs, v) => { v.update(trs); mirror(ed, trs); } });
+  ed.empty.replaceChildren(
+    el("span", {}, "No note open"),
+    el("button.row.btn", { onclick: () => openSwitcherFn() }, "Open a note (Ctrl+O)"),
+  );
+  pane.ed = ed;
+  knownEds.add(ed);
+}
+
+function destroyEd(ed) {
+  ed.images.destroy();
+  ed.view.destroy();
+  ed.pane.ed = null;
+  knownEds.delete(ed);
+}
+
+/** Builds the parts of new panes and drops those of closed ones. */
+function syncEds() {
+  const live = new Set(state.panes);
+  for (const ed of [...knownEds]) if (!live.has(ed.pane)) destroyEd(ed);
+  for (const pane of state.panes) if (!pane.ed && pane.dom) buildEd(pane);
+  // The first pane keeps the plain ids (tests and styles can find them).
+  state.panes.forEach((pane, i) => {
+    const ed = pane.ed;
+    if (!ed) return;
+    for (const [part, id] of [["crumbs", "crumbs"], ["host", "editor-host"], ["imageHost", "image-view"], ["msg", "note-msg"], ["empty", "empty"]]) {
+      if (i === 0) ed[part].id = id;
+      else ed[part].removeAttribute("id");
+    }
+  });
+  syncAlias();
+  updateBar();
+}
+
+/** Mirrors the document changes of one pane's view into the other pane's view when both show the same note. */
+function mirror(ed, trs) {
+  const entry = ed.shown;
+  if (!entry) return;
+  for (const tr of trs) {
+    if (!tr.docChanged || tr.isUserEvent(MIRROR)) continue;
+    for (const other of knownEds) {
+      if (other === ed || other.shown !== entry) continue;
+      const v = other.view;
+      const ann = [Transaction.addToHistory.of(false)];
+      if (v.state.doc.length !== tr.startState.doc.length) {
+        // Should not happen; if the two ever differ, the other view takes the whole text.
+        v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: ed.view.state.doc.toString() }, annotations: ann, userEvent: MIRROR });
+        return;
+      }
+      v.dispatch({ changes: tr.changes, annotations: ann, userEvent: MIRROR });
+    }
+  }
+}
+
+/** The focus moved to the other pane: the status bar, the outline and the right panel follow it. */
+function onFocusChange() {
+  syncAlias();
+  updateBar();
+  renderStatus();
+  renderStats();
+  notifyEditor("shown");
+}
+
+function updateBar() {
+  if (!bar) return;
+  const ed = focusedEd();
+  bar.hidden = !(ed && ed.mode === "doc");
 }
 
 function applySettings() {
@@ -426,12 +536,12 @@ function applySettings() {
   if (!view) return;
   // Reconfigure every cached state too, so switching tabs keeps the current setting.
   const effects = () => [lineNumbersSlot.reconfigure(lineNumberExt()), previewSlot.reconfigure(previewExt())];
-  for (const entry of docs.values()) if (entry !== shown) entry.st = entry.st.update({ effects: effects() }).state;
+  for (const entry of docs.values()) if (!edsShowing(entry).length) entry.st = entry.st.update({ effects: effects() }).state;
   // Only when something changed: reconfiguring rebuilds the decorations of a big note.
   const mode = state.settings.live_preview !== false;
   if (applied.lineNumbers !== !!state.settings.show_line_numbers || applied.live !== mode) {
     applied = { lineNumbers: !!state.settings.show_line_numbers, live: mode };
-    view.dispatch({ effects: effects() });
+    for (const ed of knownEds) if (ed.shown || ed === focusedEd()) ed.view.dispatch({ effects: effects() });
   }
   renderStatus();
 }
@@ -439,13 +549,14 @@ let applied = {};
 
 /** Decorations that depend on the vault tree (wikilinks, pictures) look again. */
 function refreshView() {
-  if (view && shown) view.dispatch({ effects: refreshPreview.of(null) });
+  for (const ed of knownEds) if (ed.shown) ed.view.dispatch({ effects: refreshPreview.of(null) });
 }
 
 /** A tab was closed: save what is unsaved, then forget the note. */
 function prune() {
+  const open = openPaths();
   for (const [path, entry] of [...docs]) {
-    if (state.tabs.includes(path)) continue;
+    if (open.has(path)) continue;
     docs.delete(path);
     if (entry.dirty || entry.timer) {
       const p = save(entry);
@@ -455,17 +566,18 @@ function prune() {
   }
 }
 
-function setMode(mode) {
-  host.hidden = mode !== "doc";
-  imageHost.hidden = mode !== "image";
-  if (mode !== "image") hideImage();
-  msg.hidden = mode !== "msg";
-  empty.hidden = mode !== "empty";
-  crumbs.hidden = mode === "empty";
-  bar.hidden = mode !== "doc";
+function setMode(ed, mode) {
+  ed.mode = mode;
+  ed.host.hidden = mode !== "doc";
+  ed.imageHost.hidden = mode !== "image";
+  if (mode !== "image") ed.images.hide();
+  ed.msg.hidden = mode !== "msg";
+  ed.empty.hidden = mode !== "empty";
+  ed.crumbs.hidden = mode === "empty";
+  updateBar();
 }
 
-function renderCrumbs(path) {
+function renderCrumbs(ed, path) {
   const parts = path.split("/");
   const nodes = [];
   parts.forEach((part, i) => {
@@ -475,61 +587,70 @@ function renderCrumbs(path) {
       ? el("span.crumb.last", {}, el("span", { style: "display:flex", html: fileIcon(state.files.get(path) || { kind: "file", ext: "" }, 12) }), fileTitle(part))
       : el("span.crumb", {}, part));
   });
-  crumbs.replaceChildren(el("nav", { "aria-label": "Note location" }, ...nodes));
+  ed.crumbs.replaceChildren(el("nav", { "aria-label": "Note location" }, ...nodes));
 }
 
-async function show() {
-  const mine = ++token;
-  const path = state.active;
-  if (pendingReveal && pendingReveal.path !== path) pendingReveal = null;
+/** Brings every pane's view in line with its active tab. */
+function showAll() {
+  for (const pane of state.panes) if (pane.ed) showPane(pane.ed);
+}
+
+async function showPane(ed) {
+  const mine = ++ed.token;
+  const pane = ed.pane;
+  const path = pane.active;
+  const focused = () => state.panes[state.focus] === pane;
+  if (focused() && pendingReveal && pendingReveal.path !== path) pendingReveal = null;
   // Same note under the same entry (a rename or move): keep the view as it is.
-  if (path && shown && shown.path === path) {
-    renderCrumbs(path);
+  if (path && ed.shown && ed.shown.path === path) {
+    renderCrumbs(ed, path);
     renderStatus();
     return;
   }
-  if (shown) {
-    shown.scroll = view.scrollDOM.scrollTop;
-    if (shown.dirty) save(shown);
+  if (ed.shown) {
+    ed.shown.scroll = ed.view.scrollDOM.scrollTop;
+    if (ed.shown.dirty) save(ed.shown);
   }
-  shown = null;
-  notifyEditor("shown");
-  if (!path) return setMode("empty");
-  renderCrumbs(path);
+  ed.shown = null;
+  syncAlias();
+  if (focused()) notifyEditor("shown");
+  if (!path) return setMode(ed, "empty");
+  renderCrumbs(ed, path);
   const node = state.files.get(path);
   if (node && fileKind(node.ext) === "image") {
-    setMode("image");
-    showImage(path);
-    if (!isModalOpen()) imageHost.querySelector(".iv-stage").focus({ preventScroll: true });
+    setMode(ed, "image");
+    ed.images.show(path);
+    if (focused() && !isModalOpen()) ed.imageHost.querySelector(".iv-stage").focus({ preventScroll: true });
     return;
   }
   if (node && !isPreviewable(node.ext)) {
-    msg.replaceChildren(el("span", { html: icon(fileKind(node.ext) === "pdf" ? "pdf" : "image", 36, "", 1.4) }), el("span", {}, "This kind of file can't be previewed yet."));
-    return setMode("msg");
+    ed.msg.replaceChildren(el("span", { html: icon(fileKind(node.ext) === "pdf" ? "pdf" : "image", 36, "", 1.4) }), el("span", {}, "This kind of file can't be previewed yet."));
+    return setMode(ed, "msg");
   }
   let entry = docs.get(path);
   if (!entry) {
     try {
       if (closing.has(path)) await closing.get(path); // a save of this very note is still running
       const note = await request("note.read", { path });
-      if (mine !== token) return;
+      if (mine !== ed.token) return;
       entry = docs.get(path) || makeEntry(path, note.text, note.mtime);
       docs.set(path, entry);
     } catch (e) {
-      if (mine !== token) return;
-      msg.replaceChildren(el("span", {}, "Can't show this file."), el("span", {}, e.message));
-      return setMode("msg");
+      if (mine !== ed.token) return;
+      ed.msg.replaceChildren(el("span", {}, "Can't show this file."), el("span", {}, e.message));
+      return setMode(ed, "msg");
     }
   }
-  setMode("doc");
-  view.setState(entry.st);
-  shown = entry;
-  refreshView();
-  view.scrollDOM.scrollTop = entry.scroll || 0;
+  setMode(ed, "doc");
+  ed.view.setState(entry.st);
+  ed.shown = entry;
+  syncAlias();
+  ed.view.dispatch({ effects: refreshPreview.of(null) });
+  ed.view.scrollDOM.scrollTop = entry.scroll || 0;
   renderStatus();
   renderStats();
-  notifyEditor("shown");
-  if (!isModalOpen()) view.focus();
+  if (focused()) notifyEditor("shown");
+  if (focused() && !isModalOpen()) ed.view.focus();
   applyReveal();
 }
 
@@ -620,6 +741,11 @@ export function insertText(text) {
   if (!shown || !view) throw new Error("no note is open in the editor");
   const end = view.state.doc.length;
   view.dispatch({ changes: { from: end, insert: text }, selection: { anchor: end + text.length }, userEvent: "input.type" });
+}
+
+/** The text each pane's editor holds, in pane order ("" for a pane without a note), for the self-test. */
+export function paneTexts() {
+  return state.panes.map((p) => (p.ed && p.ed.shown ? p.ed.view.state.doc.toString() : ""));
 }
 
 /** Path of the note shown in the editor, or null. */

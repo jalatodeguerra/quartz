@@ -5,6 +5,7 @@ import { toast, copyText, revealEntry } from "./dom.js";
 import { defineCommand } from "./commands.js";
 import { toggleLeft, toggleRight } from "./panels.js";
 import { closeTab, closeOthers } from "./tabs.js";
+import { splitPane, closePane, moveTabToOther, focusOtherPane } from "./panes.js";
 import { createNote, createFolder, renameEntry, moveEntry, trashEntry, defaultFolder } from "./fileops.js";
 import { saveActive, shownPath, shownView, foldAll, unfoldAll, insertBlock, insertAtCursor } from "./editor.js";
 import { runCursorBlock, runSelection, cursorInBlock, selectedSource } from "./code-blocks.js";
@@ -46,6 +47,12 @@ export function registerBuiltinCommands({ pickVault, leaveVault }) {
   def({ id: "save", name: "Save note", group: "Note", keys: "Ctrl+S", desc: "Save now (notes also save as you type).", when: hasNote, run: () => saveActive() });
   def({ id: "close-tab", name: "Close tab", group: "Note", keys: "Ctrl+W", desc: "Close the current note.", when: hasNote, run: () => closeTab(state.active) });
   def({ id: "close-others", name: "Close other tabs", group: "Note", desc: "Close every tab but the current one.", when: () => hasNote() && state.tabs.length > 1, run: () => closeOthers(state.active) });
+  // Split view
+  def({ id: "split-right", name: "Split right", group: "View", keys: "Ctrl+\\", desc: "Open the current note in a second pane to the right (or, when already split, in the other pane, side by side).", run: () => splitPane("right") });
+  def({ id: "split-down", name: "Split down", group: "View", desc: "Open the current note in a second pane below (or, when already split, in the other pane, stacked).", run: () => splitPane("down") });
+  def({ id: "close-pane", name: "Close pane", group: "View", desc: "Close the focused pane and its tabs; the other pane takes all the room.", when: () => !!state.split, run: () => closePane() });
+  def({ id: "move-tab-other-pane", name: "Move tab to other pane", group: "View", desc: "Move the current tab to the other pane (making a split first when there is none).", when: () => hasNote() && (!!state.split || state.tabs.length > 1), run: () => moveTabToOther(state.active) });
+  def({ id: "focus-other-pane", name: "Focus other pane", group: "View", desc: "Move the focus to the other pane of the split view.", when: () => !!state.split, run: () => focusOtherPane() });
 
   // Going places
   def({ id: "switcher", name: "Open quick switcher", group: "Go", keys: "Ctrl+O", desc: "Open any note by name.", inModal: true, run: () => (modalName() === "switcher" ? closeModal() : openSwitcher()) });

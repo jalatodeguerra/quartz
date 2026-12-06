@@ -1,10 +1,11 @@
 // Quartz UI entry point: boot state from the backend, wire modules together.
 import * as backend from "./backend.js";
-import { state, emit, setTree } from "./state.js";
+import { state, emit, setTree, resetPanes } from "./state.js";
 import { el, toast } from "./dom.js";
 import { initPanels } from "./panels.js";
 import { initShell } from "./shell.js";
 import { initTabs, setNewTabHandler } from "./tabs.js";
+import { initPanes } from "./panes.js";
 import { initTree, setLeaveVaultHandler } from "./tree.js";
 import { initEditor, flushAll } from "./editor.js";
 import { initFileOps } from "./fileops.js";
@@ -42,9 +43,11 @@ async function enterVault(vault) {
   // Keep the welcome list in step with what the backend did (vault moved to the front of recent).
   state.recent = [{ path: vault.path, name: vault.name, opened_at: Date.now() / 1000, exists: true }, ...state.recent.filter((r) => r.path !== vault.path)].slice(0, 10);
   emit("recent");
+  emit("panes");
   emit("tabs");
   emit("expanded");
   emit("layout");
+  emit("focus");
   emit("active");
   showScreen("app");
   setEnabled(true);
@@ -71,11 +74,12 @@ async function leaveVault() {
     toast(e.message);
   }
   state.vault = null;
-  state.tabs = [];
-  state.active = null;
+  resetPanes();
   setTree([]);
   emit("vault");
+  emit("panes");
   emit("tabs");
+  emit("focus");
   emit("active");
   showScreen("welcome");
 }
@@ -151,6 +155,7 @@ async function boot() {
   initHistory(); // before the editor: it reads the cursor of the note being left
   initPanels();
   initShell();
+  initPanes(); // the pane boxes, before the tab strips and the editors that go into them
   initTabs();
   initTree();
   initFileOps();

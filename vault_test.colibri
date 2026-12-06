@@ -131,6 +131,11 @@ test "the workspace round trips, and bad ones are refused" {
         left_open: false,
         right_open: true,
         expanded: ["d"],
+        split: some("down"),
+        split_ratio: 0.25,
+        split_focus: 1,
+        tabs2: ["a.md"],
+        active2: some("a.md"),
     }
     vault.save_workspace(v, ws).expect("save")
     assert_eq(vault.load_workspace(v), some(ws))
@@ -150,6 +155,12 @@ test "the workspace round trips, and bad ones are refused" {
     let got = vault.parse_workspace(partial).expect("partial is fine")
     assert_eq(got.left_width, 260)
     assert_eq(got.active, none)
+    assert_eq(got.split, none)
+    assert_eq(got.tabs2.len(), 0)
+    let bad_split = json.parse(r#"{"tabs":[],"split":"diagonal"}"#).expect("json")
+    assert(vault.parse_workspace(bad_split).is_err())
+    let bad_tab2 = json.parse(r#"{"tabs":[],"split":"right","tabs2":["../x.md"]}"#).expect("json")
+    assert(vault.parse_workspace(bad_tab2).is_err())
 }
 
 test "a damaged workspace file reads as none" {
