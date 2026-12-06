@@ -199,16 +199,29 @@ fn mtime_of(p: str) -> Result[float] => ok(fs.stat_follow(p)?.modified)
 /// Creates the note `name` (default `Untitled`; `.md` is added when missing) in `folder` with
 /// `text`. When the name is taken the next free `name 1.md`, `name 2.md` is used instead.
 pub fn create_note(v: vault.Vault, folder: str, name: str?, text: str) -> Result[Created] {
+    return create_file(v, folder, name, ".md", text)
+}
+
+/// Like `create_note` for a file of another kind: `ext` is its extension with the dot (`.base`).
+pub fn create_file(
+    v: vault.Vault,
+    folder: str,
+    name: str?,
+    ext: str,
+    text: str,
+) -> Result[Created] {
     let dir = check_folder(v, folder)?
     let mut stem = "Untitled"
     if let some(given) = name {
-        let clean = validate_name(with_md(given.trim()))?
-        stem = clean[0..clean.len() - 3]
+        let g = given.trim()
+        let with = if g.to_lower().ends_with(ext) { g } else { g + ext }
+        let clean = validate_name(with)?
+        stem = clean[0..clean.len() - ext.len()]
     }
     if stem == "" {
         return err(error("the name is empty"))
     }
-    let file = free_name(abs_of(v, dir), stem, ".md")?
+    let file = free_name(abs_of(v, dir), stem, ext)?
     let rel = join_rel(dir, file)
     let full = abs_of(v, rel)
     fsutil.write_atomic(full, text).context("cannot create `{rel}`")?

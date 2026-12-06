@@ -1,0 +1,691 @@
+// Front matter: the `---` block at the very start of a note, read and written as a small subset of YAML.
+//
+//     ---
+//     status: done              a plain scalar: text, a whole number, a decimal, true / false, or empty (null)
+//     title: "Say: \"hi\""      a quoted string ("..." with escapes, '...' with '' for a quote)
+//     due: 2026-12-10           dates stay text (they sort right as text)
+//     tags: [a, b, "c d"]       an inline list
+//     owners:                   a block list
+//       - ann
+//       - bob
+//     ---
+//
+// What is not understood (nested maps, `|` and `>` blocks, `{flow: maps}`) is kept as it is: it reads as a
+// string of its own text and is never changed unless that very key is set or removed. Keys keep their case.
+// Writing (`set_field`, `remove_field`) changes only the lines of the key it is about: the other keys,
+// comments, blank lines, line endings (LF or CRLF) and the body of the note stay exactly as they were.
+// A note with no front matter gets a block when a field is set.
+import json
+import str
+
+/// One key of the block: where its lines are (inclusive, within the lines of the block) and what it holds.
+pub struct Entry {
+    key: str
+    value: json.Value
+    /// "scalar", "inline" (`[a, b]`), "block" (a `- a` list), "text" (a `|` or `>` block) or "opaque" (kept as is).
+    style: str
+    first: int
+    last: int
+}
+
+/// The lines of a note's front matter and where it ends.
+pub struct Block {
+    /// The lines between the two `---` lines (each may end with `\r`).
+    lines: List[str]
+    /// The byte where the body starts (after the closing line and its line end).
+    body: int
+}
+
+fn is_digit_text(s: str) -> bool {
+    if s == "" {
+        return false
+    }
+    for c in s.chars() {
+        if !c.is_digit() {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether `s` is a whole number as YAML writes it (`-12`, `0`, no leading zero, at most 15 digits).
+fn is_int_text(s: str) -> bool {
+    let mut d = s
+    if d.starts_with("-") || d.starts_with("+") {
+        d = d[1..d.len()]
+    }
+    if !is_digit_text(d) || d.len() > 15 {
+        return false
+    }
+    return d == "0" || !d.starts_with("0")
+}
+
+/// Whether `s` is a decimal number (`1.5`, `-0.25`, `3e4`, `2.5E-3`); `1.`, `.5` and `1e` are text.
+fn is_float_text(s: str) -> bool {
+    let mut d = s
+    if d.starts_with("-") || d.starts_with("+") {
+        d = d[1..d.len()]
+    }
+    let mut exp = ""
+    if let some(i) = d.find("e") {
+        exp = d[i + 1..d.len()]
+        d = d[0..i]
+    } else if let some(i) = d.find("E") {
+        exp = d[i + 1..d.len()]
+        d = d[0..i]
+    }
+    let has_exp = exp != ""
+    if has_exp {
+        if exp.starts_with("-") || exp.starts_with("+") {
+            exp = exp[1..exp.len()]
+        }
+        if !is_digit_text(exp) {
+            return false
+        }
+    }
+    let (whole, frac) = match d.split_once(".") {
+        some(p) => p
+        none    => (d, "")
+    }
+    if !has_exp && !d.contains(".") {
+        return false
+    }
+    if !is_digit_text(whole) || (d.contains(".") && !is_digit_text(frac)) {
+        return false
+    }
+    return whole.len() <= 15 && frac.len() <= 15
+}
+
+/// The text inside a double-quoted scalar `"..."` (escapes read like JSON's), and the byte where it ends; none when
+/// it is not closed.
+fn unquote_double(raw: str) -> (str, int)? {
+    let mut at = 0
+    let mut esc = false
+    let mut first = true
+    for c in raw.chars() {
+        at += c.to_str().len()
+        if first {
+            first = false
+            continue
+        }
+        if esc {
+            esc = false
+            continue
+        }
+        if c == '\\' {
+            esc = true
+            continue
+        }
+        if c == '"' {
+            let piece = raw[0..at]
+            let text = match json.parse(piece) {
+                ok(v)  => v.as_str() or raw[1..at - 1]
+                err(_) => raw[1..at - 1]
+            }
+            return some((text, at))
+        }
+    }
+    return none
+}
+
+/// The text inside a single-quoted scalar `'...'` (`''` is a quote), and the byte where it ends.
+fn unquote_single(raw: str) -> (str, int)? {
+    let b = StrBuilder()
+    let mut at = 0
+    let mut first = true
+    let mut pending = false
+    for c in raw.chars() {
+        if first {
+            first = false
+            at += c.to_str().len()
+            continue
+        }
+        if pending {
+            if c == '\'' {
+                b.push("'")
+                pending = false
+                at += 1
+                continue
+            }
+            return some((b.to_str(), at))
+        }
+        if c == '\'' {
+            pending = true
+            at += 1
+            continue
+        }
+        b.push_char(c)
+        at += c.to_str().len()
+    }
+    if pending {
+        return some((b.to_str(), at))
+    }
+    return none
+}
+
+/// Cuts ` # comment` off a plain scalar.
+fn strip_comment(s: str) -> str {
+    let mut from = 0
+    while from < s.len() {
+        let i = s.find_from("#", from) or break
+        let before = s.get(i - 1..i) or ""
+        if i == 0 || before == " " || before == "\t" {
+            return s[0..i].trim_end()
+        }
+        from = i + 1
+    }
+    return s
+}
+
+/// The items of the inside of a `[...]` list: split at the commas that are not in quotes.
+fn split_items(inner: str) -> List[str] {
+    let out: List[str] = []
+    let mut cur = StrBuilder()
+    let mut quote = ' '
+    let mut esc = false
+    for c in inner.chars() {
+        if esc {
+            cur.push_char(c)
+            esc = false
+        } else if quote != ' ' {
+            cur.push_char(c)
+            if c == '\\' && quote == '"' {
+                esc = true
+            } else if c == quote {
+                quote = ' '
+            }
+        } else if c == '"' || c == '\'' {
+            quote = c
+            cur.push_char(c)
+        } else if c == ',' {
+            out.push(cur.to_str())
+            cur = StrBuilder()
+        } else {
+            cur.push_char(c)
+        }
+    }
+    let last = cur.to_str()
+    if last.trim() != "" || !out.is_empty() {
+        out.push(last)
+    }
+    return out
+}
+
+/// One scalar as written after `key:` or after `- `: quotes, `true`/`false`, numbers, empty and `null`; else text.
+pub fn scalar(raw: str) -> json.Value {
+    let t = raw.trim()
+    if t == "" || t == "~" || t == "null" || t == "Null" || t == "NULL" {
+        return json.Value.null()
+    }
+    if t.starts_with("\"") {
+        if let some((text, _)) = unquote_double(t) {
+            return json.Value.str(text)
+        }
+    }
+    if t.starts_with("'") {
+        if let some((text, _)) = unquote_single(t) {
+            return json.Value.str(text)
+        }
+    }
+    let p = strip_comment(t)
+    if p == "true" || p == "True" || p == "TRUE" {
+        return json.Value.bool(true)
+    }
+    if p == "false" || p == "False" || p == "FALSE" {
+        return json.Value.bool(false)
+    }
+    if is_int_text(p) {
+        let n = str.parse_int(p.strip_prefix("+") or p) or return json.Value.str(p)
+        return json.Value.int(n)
+    }
+    if is_float_text(p) {
+        let f = str.parse_float(p) or return json.Value.str(p)
+        return json.Value.float(f)
+    }
+    return json.Value.str(p)
+}
+
+/// An inline value: a `[a, b]` list, or one scalar.
+fn inline_value(raw: str) -> (json.Value, str) {
+    let t = raw.trim()
+    if t.starts_with("[") {
+        // Find the closing bracket outside quotes.
+        let mut quote = ' '
+        let mut esc = false
+        let mut at = 0
+        let mut first = true
+        for c in t.chars() {
+            let here = at
+            at += c.to_str().len()
+            if first {
+                first = false
+                continue
+            }
+            if esc {
+                esc = false
+            } else if quote != ' ' {
+                if c == '\\' && quote == '"' {
+                    esc = true
+                } else if c == quote {
+                    quote = ' '
+                }
+            } else if c == '"' || c == '\'' {
+                quote = c
+            } else if c == ']' {
+                let items = split_items(t[1..here]).map(fn(s) => scalar(s))
+                return (json.Value.list(items), "inline")
+            }
+        }
+        return (json.Value.str(t), "opaque")
+    }
+    if t.starts_with("{{") {
+        return (json.Value.str(t), "opaque")
+    }
+    return (scalar(t), "scalar")
+}
+
+/// The first character of `s` as text ("" for an empty one).
+fn first_char(s: str) -> str {
+    for c in s.chars() {
+        return c.to_str()
+    }
+    return ""
+}
+
+fn is_blank(line: str) -> bool => line.trim() == ""
+
+fn is_indented(line: str) -> bool => line.starts_with(" ") || line.starts_with("\t")
+
+fn is_item(line: str) -> bool {
+    let t = line.trim_end()
+    return t == "-" || t.starts_with("- ") || t.starts_with("-\t")
+}
+
+/// The key of a line `key: rest` at the start of a line, and the rest. A quoted key is allowed.
+fn split_key(line: str) -> (str, str)? {
+    if line == "" || is_indented(line) || line.starts_with("#") || is_item(line) {
+        return none
+    }
+    if line.starts_with("\"") || line.starts_with("'") {
+        let (text, end) = (
+            if line.starts_with("\"") { unquote_double(line) } else { unquote_single(line) }
+        ) or return none
+        let rest = line[end..line.len()].trim_start()
+        let after = rest.strip_prefix(":") or return none
+        return some((text, after))
+    }
+    let mut from = 0
+    while from < line.len() {
+        let i = line.find_from(":", from) or return none
+        let next = if i + 1 < line.len() { line.get(i + 1..i + 2) or "x" } else { "" }
+        if next == "" || next == " " || next == "\t" || next == "\r" {
+            let key = line[0..i].trim()
+            if key == "" {
+                return none
+            }
+            return some((key, line[i + 1..line.len()]))
+        }
+        from = i + 1
+    }
+    return none
+}
+
+/// The keys of a front matter block (its `lines`), with the lines each one takes.
+pub fn entries(lines: List[str]) -> List[Entry] {
+    let out: List[Entry] = []
+    let n = lines.len()
+    let mut i = 0
+    while i < n {
+        let (key, rest) = split_key(lines[i]) or {
+            i += 1
+            continue
+        }
+        let first = i
+        let mut last = i
+        let mut j = i + 1
+        // The lines that belong to the key: indented ones and `- item` lines (blank lines only between them).
+        while j < n {
+            let line = lines[j]
+            if is_blank(line) {
+                j += 1
+                continue
+            }
+            if is_indented(line) || is_item(line) {
+                last = j
+                j += 1
+                continue
+            }
+            break
+        }
+        let inline = rest.trim()
+        let mut value = json.Value.null()
+        let mut style = "scalar"
+        if inline != "" && !inline.starts_with("#") {
+            if inline.starts_with("|") || inline.starts_with(">") {
+                let b: List[str] = []
+                for k in first + 1..last + 1 {
+                    b.push(lines[k].trim())
+                }
+                value = json.Value.str(b.join("\n").trim())
+                style = "text"
+            } else {
+                let (v, st) = inline_value(inline)
+                value = v
+                style = st
+            }
+        } else if last > first {
+            let mut all_items = true
+            for k in first + 1..last + 1 {
+                if !is_blank(lines[k]) && !is_item(lines[k].trim_start()) {
+                    all_items = false
+                }
+            }
+            if all_items {
+                let items: List[json.Value] = []
+                for k in first + 1..last + 1 {
+                    let t = lines[k].trim()
+                    if t == "" {
+                        continue
+                    }
+                    items.push(scalar(t[1..t.len()]))
+                }
+                value = json.Value.list(items)
+                style = "block"
+            } else {
+                let b: List[str] = []
+                for k in first + 1..last + 1 {
+                    b.push(lines[k].trim_end())
+                }
+                value = json.Value.str(b.join("\n"))
+                style = "opaque"
+            }
+        }
+        out.push(Entry { key: key, value: value, style: style, first: first, last: last })
+        i = last + 1
+    }
+    return out
+}
+
+/// The front matter of `text`: the lines between the `---` lines (and where the body starts), or none.
+/// Only the head of a long note is looked at.
+pub fn block(text: str) -> Block? {
+    if !text.starts_with("---") {
+        return none
+    }
+    let n = text.len()
+    let eol = text.find("\n") or return none
+    if text[0..eol].trim_end() != "---" {
+        return none
+    }
+    let lines: List[str] = []
+    let mut pos = eol + 1
+    while pos <= n {
+        let nl = text.find_from("\n", pos) or n
+        let line = text[pos..nl]
+        let t = line.trim_end()
+        if t == "---" || t == "..." {
+            return some(Block { lines: lines, body: if nl < n { nl + 1 } else { n } })
+        }
+        lines.push(line)
+        if nl >= n {
+            break
+        }
+        pos = nl + 1
+    }
+    return none
+}
+
+/// The keys of the front matter of `text` with their values, in the order written (an empty map when there is none).
+/// A key written twice keeps its last value.
+pub fn parse(text: str) -> Map[str, json.Value] {
+    let out = Map[str, json.Value]()
+    let b = block(text) or return out
+    for e in entries(b.lines) {
+        out[e.key] = e.value
+    }
+    return out
+}
+
+/// The value of `key` in `fields`: the exact key, else the same key in another case.
+pub fn lookup(fields: Map[str, json.Value], key: str) -> json.Value? {
+    if let some(v) = fields.get(key) {
+        return some(v)
+    }
+    let lower = key.to_lower()
+    for (k, v) in fields {
+        if k.to_lower() == lower {
+            return some(v)
+        }
+    }
+    return none
+}
+
+// ---- writing -----------------------------------------------------------------------------------------
+
+/// Whether a text value must be quoted to read back as the same text.
+fn needs_quote(s: str, in_list: bool) -> bool {
+    if s == "" || s != s.trim() {
+        return true
+    }
+    let first = first_char(s)
+    if "[]{{}},#&*!|>'\"%@`".contains(first) {
+        return true
+    }
+    if (first == "-" || first == "?" || first == ":")
+        && (s.len() == 1 || s.get(1..2) == some(" ")) {
+        return true
+    }
+    if s.contains(": ")
+        || s.contains(" #")
+        || s.ends_with(":")
+        || s.contains("\n")
+        || s.contains("\r")
+        || s.contains("\t") {
+        return true
+    }
+    if in_list
+        && (
+            s.contains(",")
+                || s.contains("[")
+                || s.contains("]")
+                || s.contains("{{")
+                || s.contains("}}")
+        ) {
+        return true
+    }
+    // Text that would read back as a number, a boolean or null.
+    let back = scalar(s)
+    return back.kind() != "string" || back.as_str() != some(s)
+}
+
+fn text_of(s: str, in_list: bool) -> str {
+    if !needs_quote(s, in_list) {
+        return s
+    }
+    return json.encode(s) or "\"\""
+}
+
+fn scalar_text(v: json.Value, in_list: bool) -> str {
+    let k = v.kind()
+    if k == "null" {
+        return ""
+    }
+    if k == "bool" {
+        return if v.as_bool() == some(true) { "true" } else { "false" }
+    }
+    if k == "int" {
+        return (v.as_int() or 0).to_str()
+    }
+    if k == "float" {
+        return (v.as_float() or 0.0).to_str()
+    }
+    if k == "string" {
+        return text_of(v.as_str() or "", in_list)
+    }
+    return v.to_json() or ""
+}
+
+/// The lines (without line ends) that write `key: value`; a list is written as a block when `block_list`.
+pub fn format_lines(key: str, value: json.Value, block_list: bool) -> List[str] {
+    let k = text_of_key(key)
+    if value.kind() == "list" {
+        let items = value.as_list() or []
+        if items.is_empty() {
+            return [k + ": []"]
+        }
+        if block_list {
+            let out = [k + ":"]
+            for it in items {
+                out.push("  - " + scalar_text(it, false))
+            }
+            return out
+        }
+        return [k + ": [" + items.map(fn(it) => scalar_text(it, true)).join(", ") + "]"]
+    }
+    let t = scalar_text(value, false)
+    if t == "" {
+        return [k + ":"]
+    }
+    return [k + ": " + t]
+}
+
+fn text_of_key(key: str) -> str {
+    let plain = key != ""
+        && !"[]{{}},#&*!|>'\"%@`:?-".contains(first_char(key))
+        && !key.contains(": ")
+        && key == key.trim()
+    if plain {
+        return key
+    }
+    return json.encode(key) or "\"\""
+}
+
+/// Checks a key the page wants to write: not empty, one line, no `:`, not starting with a character YAML uses.
+pub fn check_key(key: str) -> Result[str] {
+    let k = key.trim()
+    if k == "" {
+        return err(error("the field name is empty"))
+    }
+    if k.contains("\n") || k.contains("\r") || k.contains(":") {
+        return err(error("the field name must be one line without `:`"))
+    }
+    if "#-[]{{}},&*!|>'\"%@`?".contains(first_char(k)) {
+        return err(error("the field name `{k}` cannot start with `{first_char(k)}`"))
+    }
+    return ok(k)
+}
+
+fn find_entry(es: List[Entry], key: str) -> Entry? {
+    for e in es {
+        if e.key == key {
+            return some(e)
+        }
+    }
+    let lower = key.to_lower()
+    for e in es {
+        if e.key.to_lower() == lower {
+            return some(e)
+        }
+    }
+    return none
+}
+
+/// The lines of `text` split at `\n` (a `\r` stays at the end of its line) and the line end to write.
+fn split_text(text: str) -> (List[str], str) {
+    let eol = if text.contains("\r\n") { "\r" } else { "" }
+    return (text.split("\n"), eol)
+}
+
+/// Where the front matter's lines end in `lines`: the index of the closing `---`, or -1.
+fn close_index(lines: List[str]) -> int {
+    if lines.is_empty() || lines[0].trim_end() != "---" {
+        return -1
+    }
+    for i in 1..lines.len() {
+        let t = lines[i].trim_end()
+        if t == "---" || t == "..." {
+            return i
+        }
+    }
+    return -1
+}
+
+/// `text` with the field `key` set to `value` (a string, number, boolean, null or a list of those): its lines
+/// are replaced, or added at the end of the block, or a block is made at the top of a note that has none.
+/// The key is found without regard to case. Nothing else changes.
+pub fn set_field(text: str, key: str, value: json.Value) -> Result[str] {
+    let k = check_key(key)?
+    let (lines, eol) = split_text(text)
+    let close = close_index(lines)
+    if close < 0 {
+        let head = format_lines(k, value, false)
+        let b = StrBuilder()
+        b.push("---" + eol + "\n")
+        for l in head {
+            b.push(l + eol + "\n")
+        }
+        b.push("---" + eol + "\n")
+        b.push(text)
+        return ok(b.to_str())
+    }
+    let inner = lines[1..close]
+    let es = entries(inner)
+    let found = find_entry(es, k)
+    let out: List[str] = []
+    if let some(e) = found {
+        let fresh = format_lines(e.key, value, e.style == "block")
+        for i in 0..lines.len() {
+            if i == e.first + 1 {
+                for l in fresh {
+                    out.push(l + eol)
+                }
+            }
+            if i > e.first && i <= e.last + 1 {
+                continue
+            }
+            out.push(lines[i])
+        }
+        return ok(out.join("\n"))
+    }
+    let fresh = format_lines(k, value, false)
+    // New fields go after the last key's lines (before blank lines or comments that end the block).
+    let mut at = close
+    while at > 1 && is_blank(lines[at - 1]) {
+        at -= 1
+    }
+    for i in 0..lines.len() {
+        if i == at {
+            for l in fresh {
+                out.push(l + eol)
+            }
+        }
+        out.push(lines[i])
+    }
+    return ok(out.join("\n"))
+}
+
+/// `text` without the field `key` (all its lines). A block left with nothing in it goes too. Text that does not
+/// have the key comes back unchanged.
+pub fn remove_field(text: str, key: str) -> Result[str] {
+    let k = check_key(key)?
+    let (lines, _) = split_text(text)
+    let close = close_index(lines)
+    if close < 0 {
+        return ok(text)
+    }
+    let es = entries(lines[1..close])
+    let e = find_entry(es, k) or return ok(text)
+    let out: List[str] = []
+    for i in 0..lines.len() {
+        if i > e.first && i <= e.last + 1 {
+            continue
+        }
+        out.push(lines[i])
+    }
+    let gone = close - (e.last - e.first + 1)
+    if out[1..gone].all(fn(l) => is_blank(l)) {
+        // Nothing but blank lines is left: the block goes (with the line break after it).
+        return ok(out[gone + 1..out.len()].join("\n"))
+    }
+    return ok(out.join("\n"))
+}

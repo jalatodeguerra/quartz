@@ -11,7 +11,7 @@
 //
 // Methods: app.ready, app.pick_folder, vault.open, vault.close, vault.tree, note.read, note.write,
 // note.create, folder.create, entry.rename, entry.move, entry.trash, entry.reveal, app.open_url, settings.set,
-// workspace.save, recent.remove, code.run, code.cancel, repl.eval, repl.reset, links.complete, links.headings, links.resolve, links.backlinks,
+// workspace.save, recent.remove, base.read, base.write, base.query, base.create, base.new_row, note.set_field, note.remove_field, code.run, code.cancel, repl.eval, repl.reset, links.complete, links.headings, links.resolve, links.backlinks,
 // links.opened, links.blocks, links.ensure_block, links.unlinked, links.link_mention, vault.health, search.query, tags.list, tags.complete, scripts.list, scripts.start, scripts.run, scripts.toggle, scripts.new,
 // scripts.reveal, scripts.log.clear, code.complete, code.diagnose, app.system_look, app.theme, app.hide, capture.open,
 // selftest.done and (self-test only) selftest.touch, selftest.capture, selftest.capture_status. An unknown
@@ -195,11 +195,33 @@
 // Tags are `#tag` and `#parent/child` in the text (not in code, links or headings' `# `) and `tags:` in the
 // front matter (tags.colibri has the rules).
 //
+// Databases (base.colibri, frontmatter.colibri): a `.base` file is a saved view over the front matter of the notes.
+// The data stays in each note's front matter (`status: done`, `tags: [a, b]`); the file only says which notes, which
+// columns and how sorted (its format is described at the top of base.colibri). A View is
+//   {name?, folder, tag?, filters: ["status = done", "due < 2026-12-31", "owner exists"], columns: ["file.name", "due"],
+//    sort: [{key, dir: "asc"|"desc"}], widths?: {column: pixels}}
+//   base.read {path}                       -> {path, view, mtime}   (an empty file is a new view over its folder)
+//   base.write {path, view, base_mtime}    -> {mtime}, or {conflict: true, mtime} when the file changed meanwhile
+//   base.query {view}                      -> {columns, rows: [{path, name, folder, mtime, values: {column: value}}], keys,
+//                                            total, truncated, problems}   `keys` are all the front matter keys of the matching
+//                                            notes (most used first); `values` holds the columns the note has a value for (text,
+//                                            number, boolean or a list; the built-ins `file.name`, `file.folder`, `file.path`,
+//                                            `file.mtime`, `file.tags`); at most 5000 rows; `problems` lists conditions that
+//                                            could not be read (they are ignored)
+//   base.create {folder?, name?}           -> {path, mtime, tree}   a new `Untitled.base` over the folder, with the keys its notes use as columns
+//   base.new_row {view, name?}             -> {path, mtime, tree}   a new note in the view's folder whose front matter makes it match
+//                                            the view's `key = value` conditions (and its tag)
+//   note.set_field {path, key, value, base_mtime} -> {mtime}, or {conflict: true, disk_text, mtime}   changes one front matter
+//                                            field of a `.md` note (made when missing, the block too); nothing else in the note
+//                                            changes. `value` is text, a number, a boolean, null or a list of those. Written like
+//                                            note.write (base_mtime is checked); an own write: `note.changed` reloads open editors.
+//   note.remove_field {path, key, base_mtime} -> the same, removing the field
+//
 // Images and other files of the open vault reach the page through the window's own `quartz` protocol:
 // `/vault/<vault-relative path>` (see Window.set_vault_root in shell/), not through these messages.
 //
 // Events, sent when someone else changes the vault (the watcher, see `poll_watcher`):
-//   note.changed {path, text?, mtime}    a .md/.txt file changed; `text` is left out above 5 MB
+//   note.changed {path, text?, mtime}    a .md/.txt/.base file changed; `text` is left out above 5 MB
 //   tree.changed {tree}                  files or folders came, went or moved
 //   search.changed {}                    the text or the tags of some notes changed (the same moments, at most
 //                                        about every 200 ms): the page asks again
@@ -212,11 +234,13 @@
 //   scripts.log {entry}                  a script run ended (or was skipped): one Entry
 //   app.notify {script, text}            a script asks for a message; app.status {script, text} for the status bar
 //                                        (empty text clears it); app.open {script, path} to open a note
+import base
 import capture
 import changes
 import config
 import fileops
 import fs
+import frontmatter
 import fsutil
 import health
 import jumplist
@@ -699,6 +723,168 @@ fn own_write(app: App, rel: str, text: str, mtime: float) {
     changes.remember(app.writes, rel, mtime)
     index_put(app, rel, text)
     push_note_changed(app, rel, some(text), mtime)
+}
+
+// ---- databases ---------------------------------------------------------------------------------------
+
+/// The path of a database file: a vault path that ends with `.base` and is not hidden.
+fn base_path(params: json.Value) -> Result[str] {
+    let rel = str_param(params, "path")?
+    fileops.check_visible(rel)?
+    if !rel.to_lower().ends_with(".base") {
+        return err(error("`{rel}` is not a database (`.base`)"))
+    }
+    return ok(rel)
+}
+
+fn parent_of(rel: str) -> str {
+    let cut = rel.rfind("/") or return ""
+    return rel[0..cut]
+}
+
+/// The view the page sends in `params.view`.
+fn view_param(params: json.Value) -> Result[base.View] {
+    let doc = params.get("view") or return err(error("missing parameter `view`"))
+    if doc.kind() != "map" {
+        return err(error("parameter `view` must be an object"))
+    }
+    return base.view_of(doc)
+}
+
+/// base.read {path}
+fn base_read(app: App, params: json.Value) -> Result[json.Value] {
+    let v = need_vault(app)?
+    let rel = base_path(params)?
+    let note = vault.read_note(v, rel)?
+    let view = base.parse_view(note.text, "", parent_of(rel)).context("`{rel}`")?
+    return ok(
+        object(
+            [
+                ("path", json.Value.str(rel)),
+                ("view", base.view_value(view)),
+                ("mtime", json.Value.float(note.mtime)),
+            ],
+        ),
+    )
+}
+
+/// base.write {path, view, base_mtime}
+fn base_write(app: App, params: json.Value) -> Result[json.Value] {
+    let v = need_vault(app)?
+    let rel = base_path(params)?
+    let view = view_param(params)?
+    let text = base.encode(view)?
+    let out = fileops.write_note(v, rel, text, float_param(params, "base_mtime")?)?
+    if out.conflict {
+        return ok(
+            object(
+                [("conflict", json.Value.bool(true)), ("mtime", json.Value.float(out.mtime))],
+            ),
+        )
+    }
+    changes.remember(app.writes, rel, out.mtime)
+    return ok(object([("mtime", json.Value.float(out.mtime))]))
+}
+
+/// base.query {view}
+fn base_query(app: App, params: json.Value) -> Result[json.Value] {
+    let v = need_vault(app)?
+    let view = view_param(params)?
+    let _ = need_index(app)?
+    return ok(base.run(app.store, path.from_native(v.path), view))
+}
+
+/// base.create {folder?}
+fn base_create(app: App, params: json.Value) -> Result[json.Value] {
+    let v = need_vault(app)?
+    let folder = opt_str_param(params, "folder")? or ""
+    let _ = need_index(app)?
+    let mut view = base.new_view("", folder)
+    view.columns = base.default_columns(app.store, folder)
+    let made = fileops.create_file(
+        v,
+        folder,
+        opt_str_param(params, "name")?,
+        ".base",
+        base.encode(view)?,
+    )?
+    changes.remember(app.writes, made.path, made.mtime)
+    return with_tree(
+        app,
+        v,
+        [("path", json.Value.str(made.path)), ("mtime", json.Value.float(made.mtime))],
+    )
+}
+
+/// base.new_row {view, name?}
+fn base_new_row(app: App, params: json.Value) -> Result[json.Value] {
+    let v = need_vault(app)?
+    let view = view_param(params)?
+    let text = base.new_row_text(view)
+    let made = fileops.create_note(v, view.folder, opt_str_param(params, "name")?, text)?
+    changes.remember(app.writes, made.path, made.mtime)
+    index_put(app, made.path, text)
+    fire_hook(app, "note.created", made.path, "")
+    return with_tree(
+        app,
+        v,
+        [("path", json.Value.str(made.path)), ("mtime", json.Value.float(made.mtime))],
+    )
+}
+
+/// note.set_field {path, key, value, base_mtime} and note.remove_field {path, key, base_mtime}
+fn note_field(app: App, params: json.Value, remove: bool) -> Result[json.Value] {
+    let v = need_vault(app)?
+    let rel = str_param(params, "path")?
+    let key = str_param(params, "key")?
+    let base_mtime = float_param(params, "base_mtime")?
+    if !rel.to_lower().ends_with(".md") {
+        return err(error("`{rel}` is not a note"))
+    }
+    let note = vault.read_note(v, rel)?
+    let next = if remove {
+        frontmatter.remove_field(note.text, key)?
+    } else {
+        let value = params.get("value") or return err(error("missing parameter `value`"))
+        if value.kind() == "map" {
+            return err(error("a field holds text, a number, true or false, or a list of those"))
+        }
+        for item in value.as_list() or [] {
+            if item.kind() == "list" || item.kind() == "map" {
+                return err(error("a list in a field holds text, numbers, true or false"))
+            }
+        }
+        frontmatter.set_field(note.text, key, value)?
+    }
+    if next == note.text {
+        if (note.mtime - base_mtime).abs() > 0.000001 {
+            return ok(
+                object(
+                    [
+                        ("conflict", json.Value.bool(true)),
+                        ("disk_text", json.Value.str(note.text)),
+                        ("mtime", json.Value.float(note.mtime)),
+                    ],
+                ),
+            )
+        }
+        return ok(object([("mtime", json.Value.float(note.mtime))]))
+    }
+    let out = fileops.write_note(v, rel, next, base_mtime)?
+    if out.conflict {
+        return ok(
+            object(
+                [
+                    ("conflict", json.Value.bool(true)),
+                    ("disk_text", json.Value.str(out.disk_text)),
+                    ("mtime", json.Value.float(out.mtime)),
+                ],
+            ),
+        )
+    }
+    own_write(app, rel, next, out.mtime)
+    fire_hook(app, "note.saved", rel, "")
+    return ok(object([("mtime", json.Value.float(out.mtime))]))
 }
 
 fn block_value(b: links.Block) -> json.Value {
@@ -1948,6 +2134,20 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         return vault_health(app)
     } else if method == "search.query" {
         return search_query(app, params)
+    } else if method == "base.read" {
+        return base_read(app, params)
+    } else if method == "base.write" {
+        return base_write(app, params)
+    } else if method == "base.query" {
+        return base_query(app, params)
+    } else if method == "base.create" {
+        return base_create(app, params)
+    } else if method == "base.new_row" {
+        return base_new_row(app, params)
+    } else if method == "note.set_field" {
+        return note_field(app, params, false)
+    } else if method == "note.remove_field" {
+        return note_field(app, params, true)
     } else if method == "tags.list" {
         return tags_list(app)
     } else if method == "tags.complete" {

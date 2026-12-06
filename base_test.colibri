@@ -1,0 +1,211 @@
+// Databases: the .base file, the conditions, sorting and the query over notes.
+import base
+import json
+import search
+
+fn note(status: str, due: str, prio: str, extra: str) -> str {
+    let mut t = "---\n"
+    if status != "" {
+        t += "status: {status}\n"
+    }
+    if due != "" {
+        t += "due: {due}\n"
+    }
+    if prio != "" {
+        t += "priority: {prio}\n"
+    }
+    return t + extra + "---\nbody\n"
+}
+
+fn vault() -> search.Store {
+    let st = search.new_store()
+    search.put(st, "Projects/Alpha.md", note("done", "2026-03-01", "2", "tags: [project, big]\n"))
+    search.put(st, "Projects/beta.md", note("todo", "2026-12-10", "10", "tags: [project]\n"))
+    search.put(st, "Projects/Gamma.md", note("todo", "", "1", "owner: ann\ndone: true\n"))
+    search.put(
+        st,
+        "Projects/Sub/Delta.md",
+        note("wip", "2026-06-15", "", "tags:\n  - project/sub\n"),
+    )
+    search.put(st, "Other/Epsilon.md", note("todo", "2026-01-01", "5", ""))
+    search.put(st, "Plain.md", "no front matter #inline\n")
+    return st
+}
+
+fn view(src: str) -> base.View => base.parse_view(src, "T", "").expect("view")
+
+/// The names of the rows of an answer, in order.
+fn names(answer: json.Value) -> str {
+    let rows = (answer.get("rows") or json.Value.null()).as_list() or []
+    return rows.map(fn(r) => (r.get("name") or json.Value.null()).as_str() or "?").join(",")
+}
+
+fn ask(src: str) -> str => names(base.run(vault(), "/nonexistent", view(src)))
+
+test "a view file is read with defaults and written back the same" {
+    let v = view(
+        r"""{"name": "P", "folder": "Projects/", "tag": "#project", "filters": ["status = done", "  "], "columns": ["file.name", "due"], "sort": [{"key": "due", "dir": "desc"}, "priority", "-status"], "widths": {"due": 120, "x": 5}}""",
+    )
+    assert_eq(v.name, "P")
+    assert_eq(v.folder, "Projects")
+    assert_eq(v.tag, "project")
+    assert_eq(v.filters, ["status = done"])
+    assert_eq(v.sort.len(), 3)
+    assert(v.sort[0].desc)
+    assert(!v.sort[1].desc)
+    assert(v.sort[2].desc)
+    assert_eq(v.sort[2].key, "status")
+    assert_eq(v.widths.len(), 1)
+    let text = base.encode(v).expect("encode")
+    assert(text.ends_with("}}\n"))
+    assert(text.contains("\n  \"folder\": \"Projects\""))
+    let again = base.parse_view(text, "", "").expect("again")
+    assert_eq(base.encode(again).expect("e2"), text)
+}
+
+test "an empty or odd file" {
+    let e = base.parse_view("", "Untitled", "Notes").expect("empty")
+    assert_eq(e.name, "Untitled")
+    assert_eq(e.folder, "Notes")
+    assert_eq(e.columns, ["file.name"])
+    assert(base.parse_view("[1]", "", "").is_err())
+    assert(base.parse_view("not json", "", "").is_err())
+    let v = view("{{}}")
+    assert_eq(v.name, "T")
+    assert_eq(v.columns, ["file.name"])
+}
+
+test "conditions are read from their text" {
+    let f = base.parse_filter("due <= 2026-12-31").expect("f")
+    assert_eq((f.key, f.op, f.value), ("due", "<=", "2026-12-31"))
+    let g = base.parse_filter("due date != \"a b\"").expect("g")
+    assert_eq((g.key, g.op, g.value), ("due date", "!=", "a b"))
+    assert_eq(base.parse_filter("owner exists").expect("x").op, "exists")
+    assert_eq(base.parse_filter("owner missing").expect("x").op, "missing")
+    let c = base.parse_filter("title CONTAINS plan").expect("c")
+    assert_eq((c.key, c.op, c.value), ("title", "contains", "plan"))
+    assert_eq(base.parse_filter("priority>=2").expect("p").op, ">=")
+    assert(base.parse_filter("nothing here").is_none())
+    assert(base.parse_filter("= 3").is_none())
+    assert_eq(base.filter_text(base.parse_filter("a = b c").expect("t")), "a = \"b c\"")
+}
+
+test "folder and tag choose the notes" {
+    assert_eq(ask(r"""{"folder": "Projects", "sort": ["file.name"]}"""), "Alpha,beta,Delta,Gamma")
+    assert_eq(ask(r"""{"folder": "Projects/Sub"}"""), "Delta")
+    assert_eq(ask(r"""{"folder": "Proj"}"""), "")
+    assert_eq(ask(r"""{"sort": ["file.name"]}"""), "Alpha,beta,Delta,Epsilon,Gamma,Plain")
+    assert_eq(ask(r"""{"tag": "project", "sort": ["file.name"]}"""), "Alpha,beta,Delta")
+    assert_eq(ask(r"""{"tag": "project/sub"}"""), "Delta")
+    assert_eq(ask(r"""{"tag": "inline"}"""), "Plain")
+    assert_eq(ask(r"""{"tag": "project", "folder": "Other"}"""), "")
+}
+
+test "conditions on text, numbers, dates and lists" {
+    let all = """"sort": ["file.name"]"""
+    assert_eq(ask("{{\"filters\": [\"status = todo\"], {all}}}"), "beta,Epsilon,Gamma")
+    assert_eq(ask("{{\"filters\": [\"status = TODO\", \"priority > 1\"], {all}}}"), "beta,Epsilon")
+    assert_eq(ask("{{\"filters\": [\"priority >= 5\"], {all}}}"), "beta,Epsilon")
+    assert_eq(ask("{{\"filters\": [\"priority < 2\"], {all}}}"), "Gamma")
+    assert_eq(ask("{{\"filters\": [\"due < 2026-06-30\"], {all}}}"), "Alpha,Delta,Epsilon")
+    assert_eq(
+        ask("{{\"filters\": [\"due >= 2026-06-15\", \"due <= 2026-12-10\"], {all}}}"),
+        "beta,Delta",
+    )
+    assert_eq(
+        ask("{{\"filters\": [\"status != done\", \"folder missing\"], {all}}}"),
+        "beta,Delta,Epsilon,Gamma,Plain",
+    )
+    assert_eq(ask("{{\"filters\": [\"owner exists\"], {all}}}"), "Gamma")
+    assert_eq(ask("{{\"filters\": [\"due missing\"], {all}}}"), "Gamma,Plain")
+    assert_eq(ask("{{\"filters\": [\"tags = big\"], {all}}}"), "Alpha")
+    assert_eq(ask("{{\"filters\": [\"tags contains proj\"], {all}}}"), "Alpha,beta,Delta")
+    assert_eq(ask("{{\"filters\": [\"tags != big\"], {all}}}"), "beta,Delta,Epsilon,Gamma,Plain")
+    assert_eq(ask("{{\"filters\": [\"done = true\"], {all}}}"), "Gamma")
+    assert_eq(ask("{{\"filters\": [\"STATUS = wip\"], {all}}}"), "Delta")
+    assert_eq(ask("{{\"filters\": [\"file.folder = Projects/Sub\"], {all}}}"), "Delta")
+    assert_eq(
+        ask("{{\"filters\": [\"file.name contains a\"], {all}}}"),
+        "Alpha,beta,Delta,Gamma,Plain",
+    )
+}
+
+test "a condition that is not one is reported, the rest still applies" {
+    let a = base.run(vault(), "/x", view(r"""{"filters": ["nonsense", "status = wip"]}"""))
+    assert_eq(names(a), "Delta")
+    assert_eq((a.get("problems") or json.Value.null()).len(), 1)
+}
+
+test "sorting by number, date and text, with missing values last" {
+    assert_eq(ask(r"""{"folder": "Projects", "sort": ["priority"]}"""), "Gamma,Alpha,beta,Delta")
+    assert_eq(ask(r"""{"folder": "Projects", "sort": ["-priority"]}"""), "beta,Alpha,Gamma,Delta")
+    assert_eq(
+        ask(r"""{"folder": "Projects", "sort": [{"key": "due", "dir": "asc"}]}"""),
+        "Alpha,Delta,beta,Gamma",
+    )
+    assert_eq(
+        ask(r"""{"folder": "Projects", "sort": [{"key": "due", "dir": "desc"}]}"""),
+        "beta,Delta,Alpha,Gamma",
+    )
+    assert_eq(
+        ask(r"""{"folder": "Projects", "sort": ["status", "-priority"]}"""),
+        "Alpha,beta,Gamma,Delta",
+    )
+    assert_eq(
+        ask(r"""{"folder": "Projects", "sort": ["file.name desc"]}"""),
+        "Gamma,Delta,beta,Alpha",
+    )
+    // 10 is bigger than 2 as a number (as text it would sort first).
+    assert_eq(
+        ask(r"""{"folder": "Projects", "sort": ["priority desc"]}"""),
+        "beta,Alpha,Gamma,Delta",
+    )
+}
+
+test "ties fall back to the path" {
+    assert_eq(ask(r"""{"folder": "Projects", "sort": ["owner"]}"""), "Gamma,Alpha,beta,Delta")
+}
+
+test "the answer has the columns, the values and every key seen" {
+    let a = base.run(
+        vault(),
+        "/x",
+        view(
+            r"""{"folder": "Projects", "columns": ["file.name", "status", "priority", "done", "file.folder", "nope"], "sort": ["file.name"]}""",
+        ),
+    )
+    let rows = (a.get("rows") or json.Value.null()).as_list() or []
+    assert_eq(rows.len(), 4)
+    let first = rows[0]
+    assert_eq((first.get("path") or json.Value.null()).as_str(), some("Projects/Alpha.md"))
+    let vals = first.get("values") or json.Value.null()
+    assert_eq((vals.get("status") or json.Value.null()).as_str(), some("done"))
+    assert_eq((vals.get("priority") or json.Value.null()).as_int(), some(2))
+    assert_eq((vals.get("file.folder") or json.Value.null()).as_str(), some("Projects"))
+    assert(vals.get("nope").is_none())
+    assert(vals.get("done").is_none())
+    let gamma = (rows[3].get("values") or json.Value.null())
+    assert_eq((gamma.get("done") or json.Value.null()).as_bool(), some(true))
+    let keys = ((a.get("keys") or json.Value.null()).as_list() or []).map(fn(k) => k.as_str() or "")
+    assert_eq(keys, ["status", "due", "priority", "tags", "done", "owner"])
+    assert_eq((a.get("total") or json.Value.null()).as_int(), some(4))
+    assert_eq((a.get("truncated") or json.Value.null()).as_bool(), some(false))
+}
+
+test "a new database starts with the keys its notes use" {
+    let cols = base.default_columns(vault(), "Projects")
+    assert_eq(cols, ["file.name", "status", "due", "priority", "tags", "done"])
+    assert_eq(base.default_columns(vault(), "Nowhere"), ["file.name"])
+}
+
+test "a new row starts with the fields its conditions ask for" {
+    let v = view(
+        r"""{"filters": ["status = todo", "priority > 1", "owner = \"ann lee\"", "file.name = x", "due exists"], "tag": "project"}""",
+    )
+    assert_eq(base.new_row_text(v), "---\nstatus: todo\nowner: ann lee\ntags: [project]\n---\n")
+    assert_eq(
+        base.new_row_text(view(r"""{"filters": ["priority = 3", "ok = true"]}""")),
+        "---\npriority: 3\nok: true\n---\n",
+    )
+    assert_eq(base.new_row_text(view("{{}}")), "")
+}

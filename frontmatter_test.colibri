@@ -1,0 +1,162 @@
+// Front matter: reading, the values it holds, and changing one field without touching the rest.
+import frontmatter
+import json
+
+fn show(text: str) -> str {
+    let m = frontmatter.parse(text)
+    let parts: List[str] = []
+    for (k, v) in m {
+        parts.push("{k}={v.to_json() or "?"}")
+    }
+    return parts.join(" ")
+}
+
+fn set(text: str, key: str, v: json.Value) -> str => frontmatter
+    .set_field(text, key, v)
+    .expect("set")
+
+test "scalars: text, numbers, booleans, null and dates" {
+    assert_eq(
+        show(
+            "---\nstatus: done\ndue: 2026-12-10\nn: 3\nf: -1.5\nok: true\nno: False\nempty:\ntilde: ~\n---\nbody",
+        ),
+        "status=\"done\" due=\"2026-12-10\" n=3 f=-1.5 ok=true no=false empty=null tilde=null",
+    )
+    assert_eq(
+        show("---\nzip: 01234\nbig: 1_000\nver: 1.2.3\nd: 1.\nplus: +5\n---\n"),
+        "zip=\"01234\" big=\"1_000\" ver=\"1.2.3\" d=\"1.\" plus=5",
+    )
+}
+
+test "quoted strings and comments" {
+    assert_eq(
+        show(
+            "---\na: \"x: y\"\nb: 'it''s'\nc: \"tab\\there\"\nd: plain # comment\ne: \"7\"\n---\n",
+        ),
+        "a=\"x: y\" b=\"it's\" c=\"tab\\there\" d=\"plain\" e=\"7\"",
+    )
+    assert_eq(show("---\n\"my key\": 1\n---\n"), "my key=1")
+}
+
+test "lists: inline, block and quoted items" {
+    assert_eq(show("---\ntags: [a, b, \"c, d\", 3]\n---\n"), "tags=[\"a\",\"b\",\"c, d\",3]")
+    assert_eq(
+        show("---\ntags:\n  - one\n  - 'two'\n- three\nnext: x\n---\n"),
+        "tags=[\"one\",\"two\",\"three\"] next=\"x\"",
+    )
+    assert_eq(show("---\ntags: []\nl:\n- a\n\n- b\n---\n"), "tags=[] l=[\"a\",\"b\"]")
+}
+
+test "blocks the subset does not understand are read as text and kept" {
+    let t = "---\nmeta:\n  a: 1\n  b: 2\nnote: |\n  line one\n  line two\nflow: {{x: 1}}\nafter: y\n---\n"
+    assert_eq(
+        show(t),
+        "meta=\"  a: 1\\n  b: 2\" note=\"line one\\nline two\" flow=\"{{x: 1}}\" after=\"y\"",
+    )
+    let out = set(t, "after", json.Value.str("z"))
+    assert_eq(
+        out,
+        "---\nmeta:\n  a: 1\n  b: 2\nnote: |\n  line one\n  line two\nflow: {{x: 1}}\nafter: z\n---\n",
+    )
+}
+
+test "no front matter, unclosed front matter and CRLF" {
+    assert_eq(show("just text\n---\na: b\n---"), "")
+    assert_eq(show("---\na: b\nno end"), "")
+    assert_eq(show("---\r\na: b\r\ntags: [x]\r\n---\r\nbody"), "a=\"b\" tags=[\"x\"]")
+    assert_eq(show("---\n---\nbody"), "")
+}
+
+test "setting a field replaces only its own line" {
+    let t = "---\n# comment\ntitle: Hello\nstatus: todo\n\ndue: 2026-01-01\n---\n\n# Body\ntext: here\n"
+    assert_eq(
+        set(t, "status", json.Value.str("done")),
+        "---\n# comment\ntitle: Hello\nstatus: done\n\ndue: 2026-01-01\n---\n\n# Body\ntext: here\n",
+    )
+    assert_eq(
+        set(t, "STATUS", json.Value.str("wip")),
+        "---\n# comment\ntitle: Hello\nstatus: wip\n\ndue: 2026-01-01\n---\n\n# Body\ntext: here\n",
+    )
+}
+
+test "a new field goes at the end of the block" {
+    let t = "---\na: 1\nb: 2\n\n---\nbody\n"
+    assert_eq(set(t, "c", json.Value.int(3)), "---\na: 1\nb: 2\nc: 3\n\n---\nbody\n")
+    assert_eq(
+        set("---\nl:\n  - x\n---\n", "z", json.Value.bool(true)),
+        "---\nl:\n  - x\nz: true\n---\n",
+    )
+}
+
+test "front matter is made when the note has none" {
+    assert_eq(set("Hello\n", "status", json.Value.str("new")), "---\nstatus: new\n---\nHello\n")
+    assert_eq(set("", "a", json.Value.int(1)), "---\na: 1\n---\n")
+    assert_eq(set("a\r\nb\r\n", "k", json.Value.str("v")), "---\r\nk: v\r\n---\r\na\r\nb\r\n")
+}
+
+test "values are written so that they read back the same" {
+    let tricky = [
+        "", " pad", "a: b", "x #y", "true", "12", "1.5", "null", "- a", "[a]", "it's", "say \"hi\"",
+        "a\nb", "-", "2026-12-10", "plain text", "ünï", "-é", "é: é", "[é]",
+    ]
+    for s in tricky {
+        let out = set("---\n---\n", "k", json.Value.str(s))
+        let back = frontmatter.parse(out)
+        assert_eq(back["k"].as_str(), some(s))
+    }
+    let items = [
+        json.Value.str("a b"),
+        json.Value.str("c, d"),
+        json.Value.int(2),
+        json.Value.bool(false),
+        json.Value.str("true"),
+    ]
+    let list = json.Value.list(items)
+    let out = set("---\n---\n", "l", list)
+    assert_eq(out, "---\nl: [a b, \"c, d\", 2, false, \"true\"]\n---\n")
+    assert_eq(frontmatter.parse(out)["l"], list)
+}
+
+test "a block list stays a block list" {
+    let t = "---\ntags:\n  - a\n  - b\nz: 1\n---\n"
+    let v = json.Value.list([json.Value.str("x"), json.Value.str("y"), json.Value.str("w")])
+    assert_eq(set(t, "tags", v), "---\ntags:\n  - x\n  - y\n  - w\nz: 1\n---\n")
+    assert_eq(set(t, "tags", json.Value.list([])), "---\ntags: []\nz: 1\n---\n")
+    assert_eq(set("---\ntags: [a]\n---\n", "tags", v), "---\ntags: [x, y, w]\n---\n")
+}
+
+test "null writes an empty value, numbers and booleans their own text" {
+    assert_eq(set("---\na: 1\n---\n", "a", json.Value.null()), "---\na:\n---\n")
+    assert_eq(set("---\na: 1\n---\n", "a", json.Value.float(2.5)), "---\na: 2.5\n---\n")
+    assert_eq(set("---\na: 1\n---\n", "a", json.Value.bool(false)), "---\na: false\n---\n")
+}
+
+test "removing a field" {
+    let t = "---\na: 1\nl:\n  - x\n  - y\nb: 2\n---\nbody"
+    assert_eq(frontmatter.remove_field(t, "l").expect("rm"), "---\na: 1\nb: 2\n---\nbody")
+    assert_eq(frontmatter.remove_field(t, "zzz").expect("rm"), t)
+    assert_eq(frontmatter.remove_field("---\na: 1\n---\nbody", "a").expect("rm"), "body")
+    assert_eq(frontmatter.remove_field("no front matter", "a").expect("rm"), "no front matter")
+}
+
+test "bad field names are refused" {
+    assert(frontmatter.set_field("x", "", json.Value.int(1)).is_err())
+    assert(frontmatter.set_field("x", "a: b", json.Value.int(1)).is_err())
+    assert(frontmatter.set_field("x", "#a", json.Value.int(1)).is_err())
+    assert(frontmatter.set_field("x", "a\nb", json.Value.int(1)).is_err())
+    assert(frontmatter.set_field("x", "due date", json.Value.int(1)).is_ok())
+}
+
+test "lookup finds a key in any case" {
+    let m = frontmatter.parse("---\nStatus: x\n---\n")
+    assert_eq(frontmatter.lookup(m, "status"), some(json.Value.str("x")))
+    assert_eq(frontmatter.lookup(m, "nope"), none)
+}
+
+test "text with accents and symbols is read and written" {
+    assert_eq(
+        show("---\na:é\nb: ñandú\n\"ü\": [é, \"ö, x\", 'ä']\n---\n"),
+        "b=\"ñandú\" ü=[\"é\",\"ö, x\",\"ä\"]",
+    )
+    assert_eq(set("---\nb: ñandú\n---\n", "b", json.Value.str("日本")), "---\nb: 日本\n---\n")
+}

@@ -1,0 +1,642 @@
+// Databases: a `.base` file of the vault is a saved view over the front matter of the notes (see
+// frontmatter.colibri). It holds JSON:
+//
+//     {
+//       "name": "Projects",
+//       "folder": "Projects",                      only notes in this folder and below ("" is the whole vault)
+//       "tag": "project",                          only notes with this tag (or one below it); optional
+//       "filters": ["status != done", "due < 2026-12-31", "priority >= 2", "owner exists"],
+//       "columns": ["file.name", "status", "due"],
+//       "sort": [{"key": "due", "dir": "asc"}],    `dir` is "asc" or "desc"; the first key sorts first
+//       "widths": {"status": 120}                  column widths in pixels; optional
+//     }
+//
+// A filter is a text `KEY OP VALUE` with one of the operators `=` `!=` `<` `<=` `>` `>=` `contains`, or
+// `KEY exists` / `KEY missing`. Keys are front matter keys (case does not matter) or the built-ins
+// `file.name`, `file.folder`, `file.path`, `file.mtime` (seconds since 1970) and `file.tags`. Comparing
+// two numbers is numeric, a boolean is `true` or `false`, anything else is compared as text without
+// regard to case (so dates written `2026-12-10` compare right). A list (`tags: [a, b]`) is equal to a
+// value when one of its items is. A note that lacks the key never matches (but `!=` and `missing` hold).
+//
+// `run` answers a query over the notes the search store holds. Sorting puts numbers before text, and notes
+// with no value last whichever the direction.
+import frontmatter
+import fs
+import json
+import path
+import search
+import str
+
+/// How many rows an answer holds at most.
+pub const MAX_ROWS = 5000
+
+/// The built-in columns.
+pub const BUILTINS = ["file.name", "file.folder", "file.path", "file.mtime", "file.tags"]
+
+pub struct Sort {
+    key: str
+    desc: bool
+}
+
+/// A saved view.
+pub struct View {
+    name: str
+    folder: str
+    tag: str
+    filters: List[str]
+    columns: List[str]
+    sort: List[Sort]
+    widths: Map[str, int]
+}
+
+/// One condition, read from its text.
+pub struct Filter {
+    key: str
+    op: str
+    value: str
+}
+
+pub fn new_view(name: str, folder: str) -> View {
+    return View {
+        name: name,
+        folder: folder,
+        tag: "",
+        filters: [],
+        columns: ["file.name"],
+        sort: [],
+        widths: Map[str, int](),
+    }
+}
+
+// ---- reading and writing the file ----------------------------------------------------------------------
+
+fn str_field(doc: json.Value, key: str) -> str {
+    let v = doc.get(key) or return ""
+    return v.as_str() or ""
+}
+
+fn str_list(doc: json.Value, key: str) -> List[str] {
+    let out: List[str] = []
+    let v = doc.get(key) or return out
+    for item in v.as_list() or [] {
+        if let some(s) = item.as_str() {
+            if s.trim() != "" && !out.contains(s) {
+                out.push(s.trim())
+            }
+        }
+    }
+    return out
+}
+
+/// A sort entry is `{"key": "due", "dir": "desc"}`, or the text `due desc`, `-due` or `due`.
+fn sort_of(item: json.Value) -> Sort? {
+    if let some(s) = item.as_str() {
+        let t = s.trim()
+        if t.starts_with("-") {
+            return some(Sort { key: t[1..t.len()].trim(), desc: true })
+        }
+        if t.to_lower().ends_with(" desc") {
+            return some(Sort { key: t[0..t.len() - 5].trim(), desc: true })
+        }
+        if t.to_lower().ends_with(" asc") {
+            return some(Sort { key: t[0..t.len() - 4].trim(), desc: false })
+        }
+        if t == "" {
+            return none
+        }
+        return some(Sort { key: t, desc: false })
+    }
+    let key = (item.get("key") or json.Value.null()).as_str() or return none
+    if key.trim() == "" {
+        return none
+    }
+    let dir = ((item.get("dir") or json.Value.null()).as_str() or "asc").to_lower()
+    return some(Sort { key: key.trim(), desc: dir == "desc" })
+}
+
+/// Reads the text of a `.base` file. An empty file is a new view (`folder` is the one the file is in); anything
+/// that is not a JSON object is an error. Unknown fields are ignored (and lost when the view is written).
+pub fn parse_view(text: str, name: str, folder: str) -> Result[View] {
+    if text.trim() == "" {
+        return ok(new_view(name, folder))
+    }
+    let doc = json.parse(text).context("not a database file")?
+    if doc.kind() != "map" {
+        return err(error("a database file holds a JSON object"))
+    }
+    let mut v = new_view(str_field(doc, "name"), str_field(doc, "folder"))
+    if v.name == "" {
+        v.name = name
+    }
+    v.folder = v.folder.trim().strip_prefix("/") or v.folder.trim()
+    while v.folder.ends_with("/") {
+        v.folder = v.folder[0..v.folder.len() - 1]
+    }
+    v.tag = str_field(doc, "tag").trim()
+    if v.tag.starts_with("#") {
+        v.tag = v.tag[1..v.tag.len()]
+    }
+    v.filters = str_list(doc, "filters")
+    let cols = str_list(doc, "columns")
+    v.columns = if cols.is_empty() { ["file.name"] } else { cols }
+    for item in (doc.get("sort") or json.Value.null()).as_list() or [] {
+        if let some(s) = sort_of(item) {
+            v.sort.push(s)
+        }
+    }
+    if let some(w) = doc.get("widths") {
+        for k in w.keys() {
+            let n = (w.get(k) or json.Value.null()).as_int() or continue
+            if n >= 30 && n <= 2000 {
+                v.widths[k] = n
+            }
+        }
+    }
+    return ok(v)
+}
+
+/// The view as the page sees it, and as the file holds it.
+pub fn view_value(v: View) -> json.Value {
+    let m = Map[str, json.Value]()
+    if v.name != "" {
+        m["name"] = json.Value.str(v.name)
+    }
+    m["folder"] = json.Value.str(v.folder)
+    if v.tag != "" {
+        m["tag"] = json.Value.str(v.tag)
+    }
+    m["filters"] = json.Value.list(v.filters.map(fn(f) => json.Value.str(f)))
+    m["columns"] = json.Value.list(v.columns.map(fn(c) => json.Value.str(c)))
+    m["sort"] = json.Value.list(
+        v.sort.map(
+            fn(s) {
+                let e = Map[str, json.Value]()
+                e["key"] = json.Value.str(s.key)
+                e["dir"] = json.Value.str(if s.desc { "desc" } else { "asc" })
+                return json.Value.map(e)
+            },
+        ),
+    )
+    if !v.widths.is_empty() {
+        let w = Map[str, json.Value]()
+        for (k, n) in v.widths {
+            w[k] = json.Value.int(n)
+        }
+        m["widths"] = json.Value.map(w)
+    }
+    return json.Value.map(m)
+}
+
+/// The text of a `.base` file: pretty-printed JSON ending with a line break.
+pub fn encode(v: View) -> Result[str] {
+    return ok(json.pretty(view_value(v))? + "\n")
+}
+
+/// Reads a view the page sends (the same shape as the file).
+pub fn view_of(doc: json.Value) -> Result[View] {
+    return parse_view(doc.to_json()?, "", "")
+}
+
+// ---- conditions ----------------------------------------------------------------------------------------
+
+const OPS = ["!=", ">=", "<=", "=", "<", ">"]
+
+/// Reads `status = done`, `due < 2026-12-31`, `owner exists`, `title contains plan`; none when it is not one.
+pub fn parse_filter(text: str) -> Filter? {
+    let t = text.trim()
+    if t.ends_with(" exists") {
+        let key = t[0..t.len() - 7].trim()
+        if key != "" {
+            return some(Filter { key: key, op: "exists", value: "" })
+        }
+    }
+    if t.ends_with(" missing") {
+        let key = t[0..t.len() - 8].trim()
+        if key != "" {
+            return some(Filter { key: key, op: "missing", value: "" })
+        }
+    }
+    let low = t.to_lower()
+    if let some(i) = low.find(" contains ") {
+        let key = t[0..i].trim()
+        let value = unquote(t[i + 10..t.len()].trim())
+        if key != "" && value != "" {
+            return some(Filter { key: key, op: "contains", value: value })
+        }
+        return none
+    }
+    // The first operator in the text; `!=` `>=` `<=` before `=` `<` `>` where they start at the same place.
+    let mut best = -1
+    let mut best_op = ""
+    for op in OPS {
+        let i = t.find(op) or continue
+        if best < 0 || i < best || (i == best && op.len() > best_op.len()) {
+            best = i
+            best_op = op
+        }
+    }
+    if best <= 0 {
+        return none
+    }
+    let key = t[0..best].trim()
+    let value = unquote(t[best + best_op.len()..t.len()].trim())
+    if key == "" {
+        return none
+    }
+    return some(Filter { key: key, op: best_op, value: value })
+}
+
+fn unquote(s: str) -> str {
+    if s.len() >= 2
+        && (
+            (s.starts_with("\"") && s.ends_with("\"")) || (s.starts_with("'") && s.ends_with("'"))
+        ) {
+        return s[1..s.len() - 1]
+    }
+    return s
+}
+
+/// The text of a condition: the inverse of `parse_filter`.
+pub fn filter_text(f: Filter) -> str {
+    if f.op == "exists" || f.op == "missing" {
+        return "{f.key} {f.op}"
+    }
+    let v = if f.value.contains(" ") || f.value == "" { "\"{f.value}\"" } else { f.value }
+    if f.op == "contains" {
+        return "{f.key} contains {v}"
+    }
+    return "{f.key} {f.op} {v}"
+}
+
+// ---- one note as a row ------------------------------------------------------------------------------------
+
+/// A note of the answer: its place, its front matter and, once asked for, its modification time.
+class Row {
+    path: str
+    name: str
+    folder: str
+    abs: str
+    fields: Map[str, json.Value]
+    tags: List[str]
+    mtime: float
+}
+
+fn file_name(p: str) -> str {
+    let cut = p.rfind("/") or return p
+    return p[cut + 1..p.len()]
+}
+
+fn folder_of(p: str) -> str {
+    let cut = p.rfind("/") or return ""
+    return p[0..cut]
+}
+
+fn no_md(n: str) -> str {
+    if n.to_lower().ends_with(".md") {
+        return n[0..n.len() - 3]
+    }
+    return n
+}
+
+fn ensure_mtime(r: Row) -> float {
+    if r.mtime < 0.0 {
+        let info = fs.stat_follow(r.abs) or return 0.0
+        r.mtime = info.modified
+    }
+    return r.mtime
+}
+
+/// The value of a column (or a key of a condition) for a note: none when it has none.
+fn value_of(r: Row, key: str) -> json.Value? {
+    if key == "file.name" {
+        return some(json.Value.str(r.name))
+    }
+    if key == "file.folder" {
+        return some(json.Value.str(r.folder))
+    }
+    if key == "file.path" {
+        return some(json.Value.str(r.path))
+    }
+    if key == "file.mtime" {
+        return some(json.Value.float(ensure_mtime(r)))
+    }
+    if key == "file.tags" {
+        return some(json.Value.list(r.tags.map(fn(t) => json.Value.str(t))))
+    }
+    let v = frontmatter.lookup(r.fields, key) or return none
+    if v.is_null() {
+        return none
+    }
+    return some(v)
+}
+
+fn as_number(v: json.Value) -> float? {
+    let k = v.kind()
+    if k == "int" || k == "float" {
+        return v.as_float()
+    }
+    return none
+}
+
+fn text_number(s: str) -> float? {
+    let t = s.trim()
+    if t == "" {
+        return none
+    }
+    for c in t.chars() {
+        if !(c.is_digit() || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E') {
+            return none
+        }
+    }
+    return str.parse_float(t).ok()
+}
+
+fn show_scalar(v: json.Value) -> str {
+    let k = v.kind()
+    if k == "string" {
+        return v.as_str() or ""
+    }
+    if k == "int" {
+        return (v.as_int() or 0).to_str()
+    }
+    if k == "float" {
+        return (v.as_float() or 0.0).to_str()
+    }
+    if k == "bool" {
+        return if v.as_bool() == some(true) { "true" } else { "false" }
+    }
+    return v.to_json() or ""
+}
+
+/// Compares a scalar with the text of a condition: -1, 0, 1, or 2 when they cannot be compared.
+fn compare_scalar(v: json.Value, want: str) -> int {
+    let k = v.kind()
+    if k == "bool" {
+        let w = want.trim().to_lower()
+        if w != "true" && w != "false" {
+            return 2
+        }
+        return if (v.as_bool() == some(true)) == (w == "true") { 0 } else { 1 }
+    }
+    let have_num = as_number(v)
+    let want_num = text_number(want)
+    if have_num != none && want_num != none {
+        return compare(have_num or 0.0, want_num or 0.0)
+    }
+    let a = show_scalar(v).to_lower()
+    return compare(a, want.trim().to_lower())
+}
+
+fn holds_scalar(op: str, v: json.Value, want: str) -> bool {
+    if op == "contains" {
+        return show_scalar(v).to_lower().contains(want.to_lower())
+    }
+    let c = compare_scalar(v, want)
+    if c == 2 {
+        return op == "!="
+    }
+    if op == "=" {
+        return c == 0
+    }
+    if op == "!=" {
+        return c != 0
+    }
+    if op == "<" {
+        return c < 0
+    }
+    if op == "<=" {
+        return c <= 0
+    }
+    if op == ">" {
+        return c > 0
+    }
+    return c >= 0
+}
+
+fn holds(f: Filter, r: Row) -> bool {
+    let got = value_of(r, f.key)
+    if f.op == "exists" {
+        return got != none
+    }
+    if f.op == "missing" {
+        return got == none
+    }
+    let v = got or return f.op == "!="
+    if v.kind() == "list" {
+        let items = v.as_list() or []
+        if f.op == "!=" {
+            return !items.any(fn(it) => holds_scalar("=", it, f.value))
+        }
+        if f.op == "=" || f.op == "contains" {
+            return items.any(fn(it) => holds_scalar(f.op, it, f.value))
+        }
+        return items.any(fn(it) => holds_scalar(f.op, it, f.value))
+    }
+    return holds_scalar(f.op, v, f.value)
+}
+
+// ---- sorting ------------------------------------------------------------------------------------------------
+
+/// 0 number, 1 boolean, 2 text, 3 no value.
+fn rank(v: json.Value?) -> int {
+    let x = v or return 3
+    let k = x.kind()
+    if k == "int" || k == "float" {
+        return 0
+    }
+    if k == "bool" {
+        return 1
+    }
+    return 2
+}
+
+fn sort_text(v: json.Value) -> str {
+    if v.kind() == "list" {
+        return (v.as_list() or []).map(fn(it) => show_scalar(it)).join(", ").to_lower()
+    }
+    return show_scalar(v).to_lower()
+}
+
+/// Compares two notes by one key: numbers by value, text without regard to case, notes with no value after
+/// the rest in either direction.
+fn compare_rows(a: Row, b: Row, s: Sort) -> int {
+    let va = value_of(a, s.key)
+    let vb = value_of(b, s.key)
+    let ra = rank(va)
+    let rb = rank(vb)
+    if ra == 3 || rb == 3 {
+        if ra == rb {
+            return 0
+        }
+        return if ra == 3 { 1 } else { -1 }
+    }
+    let mut c = 0
+    if ra != rb {
+        c = compare(ra, rb)
+    } else if ra == 0 {
+        c = compare(
+            (va or json.Value.null()).as_float() or 0.0,
+            (vb or json.Value.null()).as_float() or 0.0,
+        )
+    } else if ra == 1 {
+        c = compare(
+            (va or json.Value.null()).as_bool() == some(true),
+            (vb or json.Value.null()).as_bool() == some(true),
+        )
+    } else {
+        c = compare(sort_text(va or json.Value.null()), sort_text(vb or json.Value.null()))
+    }
+    return if s.desc { -c } else { c }
+}
+
+// ---- the query ----------------------------------------------------------------------------------------------
+
+fn in_folder(p: str, folder: str) -> bool {
+    return folder == "" || p.starts_with(folder + "/")
+}
+
+/// The notes of the store that the view's folder and tag let through, as rows (front matter read).
+fn candidates(st: search.Store, root: str, v: View) -> List[Row] {
+    let out: List[Row] = []
+    let tag = v.tag.to_lower()
+    for (p, d) in st.docs {
+        if !in_folder(p, v.folder) {
+            continue
+        }
+        if tag != "" && !d.keys.contains(tag) {
+            continue
+        }
+        out.push(
+            Row {
+                path: p,
+                name: no_md(file_name(p)),
+                folder: folder_of(p),
+                abs: path.join(root, p),
+                fields: frontmatter.parse(d.text),
+                tags: d.tags,
+                mtime: -1.0,
+            },
+        )
+    }
+    return out
+}
+
+/// Answers `v` over the notes of the store: the notes that match, sorted, with the value of each column.
+/// `root` is the vault folder (for the modification times).
+pub fn run(st: search.Store, root: str, v: View) -> json.Value {
+    let problems: List[str] = []
+    let filters: List[Filter] = []
+    for text in v.filters {
+        if let some(f) = parse_filter(text) {
+            filters.push(f)
+        } else {
+            problems.push("not a condition: {text}")
+        }
+    }
+    let rows = candidates(st, root, v)
+    rows.retain(fn(r) => filters.all(fn(f) => holds(f, r)))
+    // Every key of the matching notes, the most used first.
+    let counts = Map[str, int]()
+    for r in rows {
+        for k in r.fields.keys() {
+            counts[k] = counts.get_or(k, 0) + 1
+        }
+    }
+    let keys = counts.keys()
+    keys.sort_by(
+        fn(a, b) {
+            let c = compare(counts[b], counts[a])
+            if c != 0 {
+                return c
+            }
+            return compare(a.to_lower(), b.to_lower())
+        },
+    )
+    rows.sort_by(
+        fn(a, b) {
+            for s in v.sort {
+                let c = compare_rows(a, b, s)
+                if c != 0 {
+                    return c
+                }
+            }
+            return compare(a.path.to_lower(), b.path.to_lower())
+        },
+    )
+    let total = rows.len()
+    let shown = if total > MAX_ROWS { rows[0..MAX_ROWS] } else { rows }
+    let out: List[json.Value] = []
+    for r in shown {
+        let m = Map[str, json.Value]()
+        m["path"] = json.Value.str(r.path)
+        m["name"] = json.Value.str(r.name)
+        m["folder"] = json.Value.str(r.folder)
+        m["mtime"] = json.Value.float(ensure_mtime(r))
+        let vals = Map[str, json.Value]()
+        for c in v.columns {
+            if let some(x) = value_of(r, c) {
+                vals[c] = x
+            }
+        }
+        m["values"] = json.Value.map(vals)
+        out.push(json.Value.map(m))
+    }
+    let res = Map[str, json.Value]()
+    res["columns"] = json.Value.list(v.columns.map(fn(c) => json.Value.str(c)))
+    res["rows"] = json.Value.list(out)
+    res["keys"] = json.Value.list(keys.map(fn(k) => json.Value.str(k)))
+    res["total"] = json.Value.int(total)
+    res["truncated"] = json.Value.bool(total > MAX_ROWS)
+    res["problems"] = json.Value.list(problems.map(fn(p) => json.Value.str(p)))
+    return json.Value.map(res)
+}
+
+/// The columns a new database in `folder` starts with: the name and the keys its notes use (the most used first, at most 5).
+pub fn default_columns(st: search.Store, folder: str) -> List[str] {
+    let counts = Map[str, int]()
+    for (p, d) in st.docs {
+        if !in_folder(p, folder) {
+            continue
+        }
+        for k in frontmatter.parse(d.text).keys() {
+            counts[k] = counts.get_or(k, 0) + 1
+        }
+    }
+    let keys = counts.keys()
+    keys.sort_by(
+        fn(a, b) {
+            let c = compare(counts[b], counts[a])
+            if c != 0 {
+                return c
+            }
+            return compare(a.to_lower(), b.to_lower())
+        },
+    )
+    let out = ["file.name"]
+    for k in keys {
+        if out.len() >= 6 {
+            break
+        }
+        out.push(k)
+    }
+    return out
+}
+
+/// The text of a new note for a row of `v`: the front matter that makes it match (`key = value` conditions and the tag).
+pub fn new_row_text(v: View) -> str {
+    let mut text = ""
+    let seen: List[str] = []
+    for t in v.filters {
+        let f = parse_filter(t) or continue
+        if f.op != "=" || f.key.starts_with("file.") || seen.contains(f.key.to_lower()) {
+            continue
+        }
+        seen.push(f.key.to_lower())
+        let value = frontmatter.scalar(f.value)
+        text = frontmatter.set_field(text, f.key, value) or text
+    }
+    if v.tag != "" && !seen.contains("tags") {
+        text = frontmatter.set_field(text, "tags", json.Value.list([json.Value.str(v.tag)])) or text
+    }
+    return text
+}

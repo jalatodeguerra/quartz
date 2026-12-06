@@ -483,7 +483,7 @@ pub fn link_in_text(
 
 // ---- the health report -------------------------------------------------------------------------------
 
-/// The files of the vault that are not notes: (path, size in bytes). Hidden entries (dot names) and
+/// The files of the vault that are not notes (databases, the `.base` files, are not attachments either): (path, size in bytes). Hidden entries (dot names) and
 /// links to folders are left out, like in the tree.
 pub fn list_files(root: str) -> List[(str, int)] {
     let out: List[(str, int)] = []
@@ -512,7 +512,7 @@ fn walk_files(abs: str, rel: str, out: List[(str, int)], depth: int) {
         let child = links.join_rel(rel, name)
         if kind == "dir" {
             walk_files(full, child, out, depth + 1)
-        } else if kind == "file" && !links.is_md(name) {
+        } else if kind == "file" && !links.is_md(name) && !name.to_lower().ends_with(".base") {
             out.push((child, size))
         }
     }

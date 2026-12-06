@@ -1,0 +1,249 @@
+// The database methods through the request dispatch: base.* and note.set_field / note.remove_field.
+import fs
+import json
+import os
+import path
+import protocol
+
+fn fresh() -> (protocol.App, str) {
+    let dir = fs.make_temp_dir("quartz-base-").expect("temp")
+    os.set_env("QUARTZ_CONFIG_DIR", path.join(dir, "cfg"))
+    return (protocol.new_app(false), dir)
+}
+
+fn call(app: protocol.App, method: str, params: str) -> json.Value {
+    let text = "{{\"id\":1,\"method\":\"{method}\",\"params\":" + params + "}}"
+    return json.parse(protocol.handle(app, text)).expect("the answer is JSON")
+}
+
+fn field(v: json.Value, key: str) -> json.Value => v.get(key) or json.Value.null()
+
+fn answer(v: json.Value) -> json.Value {
+    assert(v.get("error").is_none(), "unexpected error: {v}")
+    return field(v, "ok")
+}
+
+fn open_vault() -> (protocol.App, str, str) {
+    let (app, dir) = fresh()
+    let root = path.join(dir, "V")
+    fs.create_dir(path.join(root, "Projects")).expect("dirs")
+    fs
+        .write(path.join(root, "Projects/a.md"), "---\nstatus: todo\npriority: 3\n---\nA body\n")
+        .expect("a")
+    fs.write(path.join(root, "Projects/b.md"), "---\nstatus: done\n---\nB\n").expect("b")
+    fs.write(path.join(root, "Projects/c.md"), "No front matter here\n").expect("c")
+    fs.write(path.join(root, "Other.md"), "x").expect("o")
+    let v = json.encode(root).expect("json")
+    let _ = answer(call(app, "vault.open", "{{\"path\":{v}}}"))
+    return (app, dir, root)
+}
+
+fn names(q: json.Value) -> str {
+    let rows = field(q, "rows").as_list() or []
+    return rows.map(fn(r) => field(r, "name").as_str() or "?").join(",")
+}
+
+test "a new database lists the notes of its folder with their keys" {
+    let (app, dir, root) = open_vault()
+    defer fs.remove_tree(dir).expect("cleanup")
+    let made = answer(call(app, "base.create", r#"{"folder":"Projects"}"#))
+    assert_eq(field(made, "path").as_str(), some("Projects/Untitled.base"))
+    assert(field(made, "tree").len() > 0)
+    assert(fs.exists(path.join(root, "Projects/Untitled.base")))
+    let again = answer(call(app, "base.create", r#"{"folder":"Projects"}"#))
+    assert_eq(field(again, "path").as_str(), some("Projects/Untitled 1.base"))
+    let read = answer(call(app, "base.read", r#"{"path":"Projects/Untitled.base"}"#))
+    let view = field(read, "view")
+    assert_eq(field(view, "folder").as_str(), some("Projects"))
+    let cols = (field(view, "columns").as_list() or []).map(fn(c) => c.as_str() or "")
+    assert_eq(cols, ["file.name", "status", "priority"])
+    let q = answer(call(app, "base.query", "{{\"view\":" + view.to_json().expect("v") + "}}"))
+    assert_eq(names(q), "a,b,c")
+    assert_eq(field(q, "total").as_int(), some(3))
+}
+
+test "base.read and base.write keep the view and refuse a stale write" {
+    let (app, dir, root) = open_vault()
+    defer fs.remove_tree(dir).expect("cleanup")
+    fs.write(path.join(root, "Empty.base"), "").expect("empty")
+    let read = answer(call(app, "base.read", r#"{"path":"Empty.base"}"#))
+    assert_eq(field(field(read, "view"), "folder").as_str(), some(""))
+    let mtime = field(read, "mtime").as_float().expect("mtime")
+    let view = r#"{"name":"All","folder":"Projects","filters":["status = done"],"columns":["file.name","status"],"sort":[{"key":"status","dir":"desc"}],"widths":{"status":140}}"#
+    let w = answer(
+        call(
+            app,
+            "base.write",
+            "{{\"path\":\"Empty.base\",\"base_mtime\":{mtime},\"view\":{view}}}",
+        ),
+    )
+    let m2 = field(w, "mtime").as_float().expect("m2")
+    let text = fs.read(path.join(root, "Empty.base")).expect("file")
+    assert(text.contains("\n  \"name\": \"All\""))
+    assert(text.contains("\"status = done\""))
+    let back = answer(call(app, "base.read", r#"{"path":"Empty.base"}"#))
+    assert_eq(field(back, "mtime").as_float(), some(m2))
+    assert_eq(field(field(back, "view"), "widths").to_json().expect("w"), r#"{"status":140}"#)
+    // Another program changed the file: the write is refused and the file is left alone.
+    fs.write(path.join(root, "Empty.base"), r#"{"folder":"Other"}"#).expect("outside")
+    let stale = answer(
+        call(
+            app,
+            "base.write",
+            "{{\"path\":\"Empty.base\",\"base_mtime\":{m2 - 5.0},\"view\":{view}}}",
+        ),
+    )
+    assert_eq(field(stale, "conflict").as_bool(), some(true))
+    assert_eq(fs.read(path.join(root, "Empty.base")).expect("file"), r#"{"folder":"Other"}"#)
+}
+
+test "databases only read and write .base files that are not hidden" {
+    let (app, dir, _) = open_vault()
+    defer fs.remove_tree(dir).expect("cleanup")
+    assert(call(app, "base.read", r#"{"path":"Other.md"}"#).get("error").is_some())
+    assert(call(app, "base.read", r#"{"path":".colibri/x.base"}"#).get("error").is_some())
+    assert(call(app, "base.read", r#"{"path":"Missing.base"}"#).get("error").is_some())
+    assert(
+        call(app, "base.write", r#"{"path":"Other.md","base_mtime":0,"view":{}}"#)
+            .get("error")
+            .is_some(),
+    )
+    assert(call(app, "base.query", r#"{"view":5}"#).get("error").is_some())
+    assert(call(app, "base.query", "{{}}").get("error").is_some())
+}
+
+test "a damaged database file is an error that names the file" {
+    let (app, dir, root) = open_vault()
+    defer fs.remove_tree(dir).expect("cleanup")
+    fs.write(path.join(root, "Bad.base"), "{{not json").expect("bad")
+    let a = call(app, "base.read", r#"{"path":"Bad.base"}"#)
+    assert(field(a, "error").as_str().expect("error").contains("Bad.base"))
+}
+
+test "set_field changes one field, tells the page and refuses a stale write" {
+    let (app, dir, root) = open_vault()
+    defer fs.remove_tree(dir).expect("cleanup")
+    let q = answer(
+        call(
+            app,
+            "base.query",
+            r#"{"view":{"folder":"Projects","columns":["status"],"sort":["file.name"]}}"#,
+        ),
+    )
+    let rows = field(q, "rows").as_list() or []
+    let mtime = field(rows[0], "mtime").as_float().expect("mtime")
+    let _ = app.events.clear()
+    let r = answer(
+        call(
+            app,
+            "note.set_field",
+            "{{\"path\":\"Projects/a.md\",\"key\":\"status\",\"value\":\"done\",\"base_mtime\":{mtime}}}",
+        ),
+    )
+    assert_eq(
+        fs.read(path.join(root, "Projects/a.md")).expect("a"),
+        "---\nstatus: done\npriority: 3\n---\nA body\n",
+    )
+    let m2 = field(r, "mtime").as_float().expect("m2")
+    assert(app.events.any(fn(e) => e.contains("note.changed") && e.contains("status: done")))
+    // The old time is stale now.
+    let stale = answer(
+        call(
+            app,
+            "note.set_field",
+            "{{\"path\":\"Projects/a.md\",\"key\":\"status\",\"value\":\"x\",\"base_mtime\":{mtime - 3.0}}}",
+        ),
+    )
+    assert_eq(field(stale, "conflict").as_bool(), some(true))
+    assert(field(stale, "disk_text").as_str().expect("text").contains("status: done"))
+    // The query sees the new value at once.
+    let q2 = answer(
+        call(
+            app,
+            "base.query",
+            r#"{"view":{"folder":"Projects","filters":["status = done"],"sort":["file.name"]}}"#,
+        ),
+    )
+    assert_eq(names(q2), "a,b")
+    // A list and a number, and a note without front matter gets a block.
+    let _ = answer(
+        call(
+            app,
+            "note.set_field",
+            "{{\"path\":\"Projects/a.md\",\"key\":\"tags\",\"value\":[\"x\",\"y z\"],\"base_mtime\":{m2}}}",
+        ),
+    )
+    assert(fs.read(path.join(root, "Projects/a.md")).expect("a").contains("tags: [x, y z]\n---\n"))
+    let c = path.join(root, "Projects/c.md")
+    let cm = fs.stat(c).expect("stat").modified
+    let _ = answer(
+        call(
+            app,
+            "note.set_field",
+            "{{\"path\":\"Projects/c.md\",\"key\":\"priority\",\"value\":2,\"base_mtime\":{cm}}}",
+        ),
+    )
+    assert_eq(fs.read(c).expect("c"), "---\npriority: 2\n---\nNo front matter here\n")
+}
+
+test "set_field refuses what it cannot write" {
+    let (app, dir, _) = open_vault()
+    defer fs.remove_tree(dir).expect("cleanup")
+    let bad = [
+        r#"{"path":"Projects/a.md","key":"","value":"x","base_mtime":0}"#,
+        r#"{"path":"Projects/a.md","key":"a: b","value":"x","base_mtime":0}"#,
+        r#"{"path":"Projects/a.md","key":"k","value":{"a":1},"base_mtime":0}"#,
+        r#"{"path":"Projects/a.md","key":"k","value":[[1]],"base_mtime":0}"#,
+        r#"{"path":"Projects/a.md","key":"k","base_mtime":0}"#,
+        r#"{"path":"Projects/a.md","key":"k","value":"x"}"#,
+        r#"{"path":"Projects/Untitled.base","key":"k","value":"x","base_mtime":0}"#,
+        r#"{"path":"../x.md","key":"k","value":"x","base_mtime":0}"#,
+        r#"{"path":"Missing.md","key":"k","value":"x","base_mtime":0}"#,
+    ]
+    for p in bad {
+        assert(call(app, "note.set_field", p).get("error").is_some(), "no error for {p}")
+    }
+}
+
+test "remove_field takes the field out" {
+    let (app, dir, root) = open_vault()
+    defer fs.remove_tree(dir).expect("cleanup")
+    let a = path.join(root, "Projects/a.md")
+    let m = fs.stat(a).expect("stat").modified
+    let _ = answer(
+        call(
+            app,
+            "note.remove_field",
+            "{{\"path\":\"Projects/a.md\",\"key\":\"priority\",\"base_mtime\":{m}}}",
+        ),
+    )
+    assert_eq(fs.read(a).expect("a"), "---\nstatus: todo\n---\nA body\n")
+}
+
+test "a new row is a note in the folder that matches the conditions" {
+    let (app, dir, root) = open_vault()
+    defer fs.remove_tree(dir).expect("cleanup")
+    let view = r#"{"folder":"Projects","filters":["status = wip","priority > 1"],"tag":"proj"}"#
+    let r = answer(call(app, "base.new_row", "{{\"view\":{view}}}"))
+    assert_eq(field(r, "path").as_str(), some("Projects/Untitled.md"))
+    assert_eq(
+        fs.read(path.join(root, "Projects/Untitled.md")).expect("n"),
+        "---\nstatus: wip\ntags: [proj]\n---\n",
+    )
+    // It matches the equality condition and the tag (the `priority > 1` one is for the user to fill in).
+    let same = r#"{"folder":"Projects","filters":["status = wip"],"tag":"proj"}"#
+    let q = answer(call(app, "base.query", "{{\"view\":{same}}}"))
+    assert_eq(names(q), "Untitled")
+}
+
+test "a database file is not an unused attachment" {
+    let (app, dir, root) = open_vault()
+    defer fs.remove_tree(dir).expect("cleanup")
+    fs.write(path.join(root, "D.base"), "").expect("base")
+    fs.write(path.join(root, "pic.png"), "x").expect("pic")
+    let h = answer(call(app, "vault.health", "{{}}"))
+    let paths = (field(h, "attachments").as_list() or []).map(
+        fn(a) => field(a, "path").as_str() or "",
+    )
+    assert_eq(paths, ["pic.png"])
+}
