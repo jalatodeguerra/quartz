@@ -1125,8 +1125,7 @@ test "vault.health answers from the open vault" {
 // ---- Windows integration: capture, settings, launches -----------------------------------------------------
 
 fn capture_call(app: protocol.App, id: int, method: str, params: str) -> json.Value {
-    return json
-        .parse(protocol.handle_capture(app, request(id, method, params)))
+    return json.parse(protocol.handle_capture(app, request(id, method, params)))
         .expect("the answer is JSON")
 }
 
@@ -1240,8 +1239,7 @@ test "app.ready carries the native state and the launch the command line asked f
     defer fs.remove_tree(dir).expect("cleanup")
     let root = make_vault(dir)
     protocol.open_vault(app, root).expect("open")
-    let actions = launch
-        .from_args(some(root + "|Welcome.md"), true, true, none, "/")
+    let actions = launch.from_args(some(root + "|Welcome.md"), true, true, none, "/")
         .expect("actions")
     protocol.set_startup(app, actions)
     let r = ok_of(call(app, request(1, "app.ready", "{{\"tz\":3600}}")))
@@ -1274,14 +1272,11 @@ test "forwarded launches become events for the page" {
     let ready = ok_of(call(app, request(1, "app.ready", "{{}}")))
     assert(field(ready, "launch").to_json().expect("json").contains("Welcome.md"))
     app.events = []
-    let same = launch
-        .parse_message(
-            launch.message(
-                launch
-                    .from_args(some(root + "|Projects/a.md"), false, false, none, "/")
-                    .expect("a"),
-            ),
-        )
+    let same = launch.parse_message(
+        launch.message(
+            launch.from_args(some(root + "|Projects/a.md"), false, false, none, "/").expect("a"),
+        ),
+    )
         .expect("m")
     protocol.run_actions(app, same)
     assert_eq(app.events.len(), 1)

@@ -157,8 +157,7 @@ test "an endless loop ends at the timeout" {
 
 test "a coroutine that waits too long is stopped too" {
     let r = shell.Runner.start()
-    r
-        .run("t6b", "fn slow() {{\n    wait_real(100.0)\n}}\ngo slow()\n", "", 1, true)
+    r.run("t6b", "fn slow() {{\n    wait_real(100.0)\n}}\ngo slow()\n", "", 1, true)
         .expect("queued")
     let run = collect(r, "t6b", 10.0)
     assert(!run.good)
@@ -344,14 +343,13 @@ test "writes can be turned off, and no vault means errors" {
     let root = make_vault()
     defer fs.remove_tree(root).expect("cleanup")
     let r = shell.Runner.start()
-    r
-        .run(
-            "w",
-            "import vault\nprint(vault.write(\"x.md\", \"x\").is_err())\nprint(vault.read(\"Welcome.md\").is_ok())\n",
-            root,
-            5,
-            false,
-        )
+    r.run(
+        "w",
+        "import vault\nprint(vault.write(\"x.md\", \"x\").is_err())\nprint(vault.read(\"Welcome.md\").is_ok())\n",
+        root,
+        5,
+        false,
+    )
         .expect("queued")
     let run = collect(r, "w", 10.0)
     assert_eq(run.out, "true\ntrue\n")
@@ -375,14 +373,24 @@ test "scripts have no fs, os, process, http or net" {
         "import http\nprint(http.get(\"http://127.0.0.1:1\") or \"\")",
         "import net\nprint(\"x\")\nlet c = net.connect(\"127.0.0.1:1\")",
         "import io\nlet l = io.read_line()",
-        "import time\nprint(time.unix())",
-        "import datetime\nprint(datetime.now())",
     ] {
         let run = exec(r, "cap", src, "")
         assert(run.done)
         assert(!run.good, "should have been refused: {src}\n{run.out}")
         assert(run.out == "", "output before the refusal: {src}")
     }
+}
+
+test "scripts may read the clock, and nothing else of the world" {
+    let r = shell.Runner.start()
+    let run = exec(
+        r,
+        "clock",
+        "import time\nimport datetime\nprint(time.unix() > 1000000)\nprint(datetime.now().year >= 2024)\n",
+        "",
+    )
+    assert(run.good, run.error)
+    assert_eq(run.out, "true\ntrue\n")
 }
 
 test "stderr is its own stream" {

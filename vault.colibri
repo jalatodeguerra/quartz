@@ -162,8 +162,7 @@ pub fn open(vault_path: str) -> Result[Vault] {
     if !fs.is_dir(root) {
         return err(error("`{vault_path}` is not a folder"))
     }
-    fs
-        .create_dir(path.join(root, ".colibri"))
+    fs.create_dir(path.join(root, ".colibri"))
         .context("cannot create `.colibri` in `{vault_path}`")?
     return ok(Vault { path: vault_path, name: config.vault_name(vault_path) })
 }

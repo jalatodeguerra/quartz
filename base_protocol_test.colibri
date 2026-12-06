@@ -27,8 +27,7 @@ fn open_vault() -> (protocol.App, str, str) {
     let (app, dir) = fresh()
     let root = path.join(dir, "V")
     fs.create_dir(path.join(root, "Projects")).expect("dirs")
-    fs
-        .write(path.join(root, "Projects/a.md"), "---\nstatus: todo\npriority: 3\n---\nA body\n")
+    fs.write(path.join(root, "Projects/a.md"), "---\nstatus: todo\npriority: 3\n---\nA body\n")
         .expect("a")
     fs.write(path.join(root, "Projects/b.md"), "---\nstatus: done\n---\nB\n").expect("b")
     fs.write(path.join(root, "Projects/c.md"), "No front matter here\n").expect("c")

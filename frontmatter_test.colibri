@@ -11,8 +11,7 @@ fn show(text: str) -> str {
     return parts.join(" ")
 }
 
-fn set(text: str, key: str, v: json.Value) -> str => frontmatter
-    .set_field(text, key, v)
+fn set(text: str, key: str, v: json.Value) -> str => frontmatter.set_field(text, key, v)
     .expect("set")
 
 test "scalars: text, numbers, booleans, null and dates" {

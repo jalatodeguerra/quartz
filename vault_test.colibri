@@ -143,10 +143,9 @@ test "the workspace round trips, and bad ones are refused" {
         !fs.exists(path.join(root, ".colibri/workspace.json.quartz-tmp")),
         "no temp file is left",
     )
-    let doc = json
-        .parse(
-            r#"{"tabs":["../x.md"],"active":null,"left_width":1,"right_width":1,"left_open":true,"right_open":true,"expanded":[]}"#,
-        )
+    let doc = json.parse(
+        r#"{"tabs":["../x.md"],"active":null,"left_width":1,"right_width":1,"left_open":true,"right_open":true,"expanded":[]}"#,
+    )
         .expect("json")
     assert(vault.parse_workspace(doc).is_err())
     let wrong = json.parse(r#"{"tabs":"a.md"}"#).expect("json")

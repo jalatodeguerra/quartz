@@ -77,8 +77,7 @@ test "aliases of the front matter are names too" {
         "One|Two three",
     )
     assert_eq(
-        health
-            .aliases_of("---\nalias:\n  - First\n  - \"Second one\"\ntags: [x]\n---\ntext")
+        health.aliases_of("---\nalias:\n  - First\n  - \"Second one\"\ntags: [x]\n---\ntext")
             .join("|"),
         "First|Second one",
     )
@@ -207,16 +206,15 @@ test "the health report on a small vault" {
     assert_eq(count_of(v, "broken"), 3)
     let broken = field(v, "broken").as_list().expect("broken")
     assert_eq(
-        broken
-            .map(
-                fn(b) => field(b, "path").as_str().expect("p") +
-                    ":" +
-                    "{field(b, "line").as_int().expect("l")}" +
-                    ":" +
-                    field(b, "target").as_str().expect("t") +
-                    ":" +
-                    field(b, "kind").as_str().expect("k"),
-            )
+        broken.map(
+            fn(b) => field(b, "path").as_str().expect("p") +
+                ":" +
+                "{field(b, "line").as_int().expect("l")}" +
+                ":" +
+                field(b, "target").as_str().expect("t") +
+                ":" +
+                field(b, "kind").as_str().expect("k"),
+        )
             .join(","),
         "Hub.md:2:Missing note:note,Hub.md:3:Spoke:block,Self.md:1:Missing note:note",
     )

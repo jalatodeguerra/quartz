@@ -23,16 +23,15 @@ global-hotkey = "0.11"
 png = "0.18"
 
 # What the embedded Colibri (the Runner) needs besides the runtime: the standard library for the scripts
-# in notes, and the parser for the console's entries. Binding crates may only name `colibri-runtime`
-# from crates.io (the runner patches it), so these two are path dependencies on the same engine
-# checkout the patch uses (`.engine/colibri`, made by tools/setup; with COLIBRI_SOURCE elsewhere, link
-# `.engine/colibri` to it).
-colibri-std = { path = "../.engine/colibri/crates/colibri-std" }
-colibri-syntax = { path = "../.engine/colibri/crates/colibri-syntax" }
-# The completions and diagnostics of the Colibri language server, run in this process (`complete.rs`), and
-# the JSON the context of a script run arrives in.
+# in notes. Engine crates are named by version like `colibri-runtime`: the runner patches them to the engine
+# source (`.engine/colibri`, made by tools/setup, or COLIBRI_SOURCE).
+colibri-std = "0.1"
+# The completions and diagnostics of the Colibri language server as a library (`complete.rs`). It is not one of
+# the engine crates a binding may name by version (`colibri bindings` knows colibri-runtime, -std, -syntax,
+# -check, -bind and -pack), so it stays a path dependency on the same checkout, which `.engine/colibri` must
+# be a real folder (not a symlink) for. Its own dependencies on the engine resolve to the patched copies.
 colibri-lsp = { path = "../.engine/colibri/crates/colibri-lsp" }
-lsp-server = "0.7"
+# The JSON the context of a script run arrives in, and the completions' answers.
 serde_json = "1"
 
 # Windows only: the AppUserModelID, the dark title bar, the accent colour and the jump list (winint.rs).
