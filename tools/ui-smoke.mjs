@@ -1845,7 +1845,7 @@ try {
   await p9.mouse.move(700, 700);
   await p9.mouse.move(lbox.x + 30, lbox.y + lbox.height / 2);
   await p9.waitForSelector(".hover-pop");
-  await p9.mouse.click(900, 600);
+  await p9.mouse.click(900, 58);
   await p9.waitForFunction(() => !document.querySelector(".hover-pop"));
 
   step = "hover: links inside the popover preview too, scrolled to the heading";
@@ -2462,7 +2462,7 @@ try {
   check(true, "both panes reloaded");
 
   step = "split view: a conflict with the note in both panes keeps the local text once";
-  await pane(1).locator(".cm-content").click();
+  await pane(1).locator(".cm-line").last().click();
   await ps.keyboard.press("Control+End");
   await ps.evaluate(() => window.__mock.outside.write("Welcome.md", "# Welcome to Quartz\n\nDisk wins.\n", { silent: true }));
   await ps.keyboard.type("My local edit.");
@@ -2868,6 +2868,116 @@ try {
   check(!newSaved.columns && !newSaved.sort && newSaved.views.length === 2 && newSaved.views[0].columns.join() === "file.name,status" && newSaved.views[1].type === "board" && newSaved.views[1].group_by === "status", "the new form: " + JSON.stringify(newSaved));
   await pbd.context().close();
   await pd.context().close();
+
+  // ---- backlinks in the note ---------------------------------------------------------------------------------------
+  step = "backlinks in note: the section sits below the text of a note, with its count";
+  const nbp = await newPage("?vault=1");
+  await nbp.waitForSelector('#left .tnode[data-path="Welcome.md"]');
+  await nbp.locator('#left .tnode[data-path="Welcome.md"]').click();
+  await nbp.waitForSelector(".nb .bl-card");
+  const nbTitle = () => nbp.locator(".nb .nb-head").first().innerText();
+  check((await nbTitle()) === "3 linked mentions", "three notes link to Welcome, the header counts them: " + (await nbTitle()));
+  check((await nbp.locator(".nb .bl-card").evaluateAll((c) => c.map((x) => x.dataset.path).sort().join())) === "Formatting.md,Getting started.md,Inbox.md", "one card per source note");
+  check((await nbp.locator(".nb .bl-card").first().locator(".bl-ctx mark.bl-hit").count()) === 1, "the link is highlighted in its snippet");
+  const nbGeo = await nbp.evaluate(() => {
+    const nb = document.querySelector(".nb").getBoundingClientRect();
+    const lines = [...document.querySelectorAll(".cm-line")];
+    const last = lines[lines.length - 1].getBoundingClientRect();
+    return { below: nb.top - last.bottom, width: nb.width, inContent: !!document.querySelector(".cm-content .nb") };
+  });
+  check(nbGeo.inContent && nbGeo.below > 20 && nbGeo.width <= 824, "below the last line, inside the editor, not wider than the text column: " + JSON.stringify(nbGeo));
+  const nbDoc = await nbp.evaluate(async () => (await import("/js/editor.js")).currentText());
+  check(!nbDoc.includes("linked mention") && nbDoc.startsWith("# Welcome to Quartz"), "it is not part of the text");
+  check((await nbp.evaluate(() => document.querySelector(".nb").getAttribute("contenteditable"))) === "false", "it is not editable");
+  await nbp.screenshot({ path: `${shots}/backlinks-in-note.png` });
+
+  step = "backlinks in note: typing and undo do not touch it";
+  await nbp.locator(".cm-line").first().click();
+  await nbp.keyboard.press("Control+End");
+  await nbp.keyboard.type("\nMore text.");
+  await nbp.keyboard.press("Control+z");
+  await nbp.keyboard.press("Control+z");
+  check((await nbp.evaluate(async () => (await import("/js/editor.js")).currentText())) === nbDoc, "undo restores the text exactly");
+  check((await nbp.locator(".nb .bl-card").count()) === 3, "the section is still there");
+  await nbp.waitForFunction(() => !document.querySelector(".tab.dirty"), null, { timeout: 3000 });
+
+  step = "backlinks in note: a snippet opens its note at the line, Ctrl+click in the other pane";
+  await nbp.locator('.nb .bl-card[data-path="Inbox.md"] .bl-ctx').click();
+  await nbp.waitForSelector('.tab.active[data-path="Inbox.md"]');
+  await nbp.waitForFunction(() => document.querySelector(".status-pos, .sb-pos")?.textContent.startsWith("Ln 6,"), null, { timeout: 3000 });
+  await nbp.locator('#left .tnode[data-path="Welcome.md"]').click();
+  await nbp.waitForSelector(".nb .bl-card");
+  await nbp.locator('.nb .bl-card[data-path="Getting started.md"] .bl-title').click({ modifiers: ["Control"] });
+  await nbp.waitForFunction(() => document.querySelectorAll("#panes .pane").length === 2);
+  check((await nbp.locator("#panes .pane").nth(1).locator(".tab.active").getAttribute("data-path")) === "Getting started.md", "Ctrl+click opened the source in the other pane");
+  check((await nbp.locator("#panes .pane").nth(0).locator(".tab.active").getAttribute("data-path")) === "Welcome.md", "the first pane kept its note");
+
+  step = "backlinks in note: each pane shows the links of its own note";
+  const nbPaths = (i) => nbp.locator("#panes .pane").nth(i).locator(".nb .bl-card").evaluateAll((c) => c.map((x) => x.dataset.path).sort().join());
+  await nbp.waitForFunction(() => document.querySelectorAll("#panes .pane")[1].querySelector(".nb .bl-card"));
+  check((await nbPaths(0)) === "Formatting.md,Getting started.md,Inbox.md", "pane one: Welcome: " + (await nbPaths(0)));
+  check((await nbPaths(1)) === "Welcome.md", "pane two: Getting started is linked from Welcome only: " + (await nbPaths(1)));
+  await nbp.screenshot({ path: `${shots}/backlinks-in-note-split.png` });
+  await nbp.evaluate(async () => (await import("/js/panes.js")).closePane(1));
+  await nbp.waitForFunction(() => document.querySelectorAll("#panes .pane").length === 1);
+
+  step = "backlinks in note: collapsing is remembered";
+  await nbp.locator('#left .tnode[data-path="Welcome.md"]').click();
+  await nbp.waitForSelector(".nb .bl-card");
+  await nbp.locator(".nb .nb-head").first().click();
+  await nbp.waitForFunction(() => !document.querySelector(".nb .bl-card"));
+  check((await nbTitle()) === "3 linked mentions" && (await nbp.locator(".nb .nb-head").first().getAttribute("aria-expanded")) === "false", "the header stays, the list is gone");
+  await nbp.locator('#left .tnode[data-path="Getting started.md"]').click();
+  await nbp.waitForSelector(".nb .nb-head");
+  await nbp.waitForTimeout(400);
+  check((await nbp.locator(".nb .bl-card").count()) === 0, "folded for the other notes too");
+  await nbp.reload();
+  await nbp.waitForSelector('#left .tnode[data-path="Welcome.md"]');
+  await nbp.locator('#left .tnode[data-path="Welcome.md"]').click();
+  await nbp.waitForSelector(".nb .nb-head");
+  await nbp.waitForTimeout(400);
+  check((await nbp.locator(".nb .bl-card").count()) === 0, "folded after a reload");
+  await nbp.locator(".nb .nb-head").first().click();
+  await nbp.waitForSelector(".nb .bl-card");
+
+  step = "backlinks in note: unlinked mentions are collapsed, open on a click and have Link buttons";
+  await nbp.evaluate(() => window.__mock.outside.write("Mention.md", "# Mention\n\nThe welcome note says hi.\n"));
+  const ulHead = nbp.locator(".nb .nb-sub");
+  check((await ulHead.getAttribute("aria-expanded")) === "false" && (await nbp.locator(".nb .ul-card").count()) === 0, "collapsed to begin with");
+  await ulHead.click();
+  await nbp.waitForSelector('.nb .ul-card[data-path="Mention.md"] .ul-link');
+  check((await ulHead.innerText()) === "1 unlinked mention", "counted: " + (await ulHead.innerText()));
+  await nbp.screenshot({ path: `${shots}/backlinks-in-note-unlinked.png` });
+  await nbp.locator('.nb .ul-card[data-path="Mention.md"] .ul-link').click();
+  await nbp.waitForFunction(() => window.__mock.files.get("Mention.md").text.includes("The [[Welcome|welcome]] note"));
+  await nbp.waitForSelector('.nb .bl-card[data-path="Mention.md"]');
+  check((await nbTitle()) === "4 linked mentions" && (await nbp.locator(".nb .ul-card").count()) === 0, "Link moved it to the linked mentions, live");
+  await nbp.locator(".nb .nb-sub").click();
+
+  step = "backlinks in note: not shown for pictures";
+  await nbp.locator('#left .tnode[data-path="logo.png"]').click();
+  await nbp.waitForSelector(".image-view:not([hidden])");
+  check((await nbp.locator(".nb:visible").count()) === 0, "no section on a picture");
+  await nbp.locator('#left .tnode[data-path="Welcome.md"]').click();
+  await nbp.waitForSelector(".nb .bl-card");
+
+  step = "backlinks in note: the palette command and the setting turn it off and on";
+  await nbp.keyboard.press("Control+p");
+  await nbp.waitForSelector('.dialog[aria-label="Command palette"]');
+  await nbp.keyboard.type("backlinks in note");
+  await nbp.keyboard.press("Enter");
+  await nbp.waitForFunction(() => !document.querySelector(".nb:not([hidden])"));
+  check((await nbp.evaluate(() => window.__mock.settings.backlinks_in_note)) === false, "the setting is saved");
+  check((await nbp.evaluate(async () => (await import("/js/editor.js")).currentText())).startsWith("# Welcome to Quartz"), "the text is intact");
+  await nbp.keyboard.press("Control+,");
+  await nbp.getByRole("button", { name: "Files and links" }).click();
+  const nbToggle = nbp.getByRole("switch", { name: "Backlinks in note" });
+  check((await nbToggle.count()) === 1, "a switch in the settings");
+  await nbToggle.click();
+  await nbp.keyboard.press("Escape");
+  await nbp.waitForSelector(".nb:not([hidden]) .bl-card");
+  check((await nbp.evaluate(() => window.__mock.settings.backlinks_in_note)) === true, "the switch turns it back on");
+  await nbp.context().close();
 
   step = "selftest flow";
   const page2 = await newPage("?selftest");

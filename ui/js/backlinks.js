@@ -27,7 +27,7 @@ function shownText(raw) {
 }
 
 /** The context line with every link replaced by its shown text; the one that points here is marked. */
-function contextNodes(text, link) {
+export function contextNodes(text, link) {
   const out = [];
   let marked = false;
   let last = 0;
@@ -43,9 +43,30 @@ function contextNodes(text, link) {
 }
 
 /** The text of an unlinked mention with the mention itself marked (`from`..`to` count characters). */
-function mentionNodes(c) {
+export function mentionNodes(c) {
   const chars = Array.from(c.text);
   return [chars.slice(0, c.from).join(""), el("mark.bl-hit", {}, chars.slice(c.from, c.to).join("")), chars.slice(c.to).join("")];
+}
+
+/**
+ * Turns one unlinked mention (`c` in the note `note` of the list for `target`) into a link; the note is saved first when it
+ * has unsaved changes. Shows the toast. Resolves to { changed: true, fresh } when the note changed while it was saved (`fresh`
+ * is the list as it is now; nothing was linked), else { changed: false }.
+ */
+export async function linkUnlinked(note, c, target) {
+  let mtime = note.mtime;
+  if (isDirty(note.path)) {
+    await flushPath(note.path);
+    const fresh = await request("links.unlinked", { path: target });
+    const again = fresh.mentions.find((m) => m.path === note.path);
+    const same = again && again.contexts.find((x) => x.line === c.line && x.n === c.n && x.matched === c.matched);
+    if (!same) { toast("The note changed while it was saved; the list is up to date again.", "warn"); return { changed: true, fresh }; }
+    mtime = again.mtime;
+  }
+  const r = await request("links.link_mention", { path: target, source: note.path, line: c.line, n: c.n, text: c.matched, mtime });
+  if (r.conflict) toast(`"${note.name}" changed since the list was made; it is up to date again.`, "warn");
+  else toast(`Linked "${c.matched}" in ${note.name}.`, "info");
+  return { changed: false };
 }
 
 export function initBacklinks(mentions, outgoing, mentionsCount, outgoingCount, unlinked, unlinkedCount) {
@@ -60,18 +81,8 @@ export function initBacklinks(mentions, outgoing, mentionsCount, outgoingCount, 
   /** Turns one unlinked mention into a link (the note is saved first when it has unsaved changes). */
   async function linkMention(note, c, target) {
     try {
-      let mtime = note.mtime;
-      if (isDirty(note.path)) {
-        await flushPath(note.path);
-        const fresh = await request("links.unlinked", { path: target });
-        const again = fresh.mentions.find((m) => m.path === note.path);
-        const same = again && again.contexts.find((x) => x.line === c.line && x.n === c.n && x.matched === c.matched);
-        if (!same) { toast("The note changed while it was saved; the list is up to date again.", "warn"); return renderUnlinked(fresh); }
-        mtime = again.mtime;
-      }
-      const r = await request("links.link_mention", { path: target, source: note.path, line: c.line, n: c.n, text: c.matched, mtime });
-      if (r.conflict) toast(`"${note.name}" changed since the list was made; it is up to date again.`, "warn");
-      else toast(`Linked "${c.matched}" in ${note.name}.`, "info");
+      const r = await linkUnlinked(note, c, target);
+      if (r.changed) return renderUnlinked(r.fresh);
     } catch (e) {
       toast("Could not link the mention: " + e.message);
     }

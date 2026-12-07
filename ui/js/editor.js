@@ -29,6 +29,7 @@ import { helpers } from "./helpers.js";
 import { linkClicks, tagClicks, linkMenuItems } from "./links.js";
 import { findHeading, findBlock } from "./headings.js";
 import { codeStyle, previewProse, sourceProse } from "./highlight.js";
+import { noteBacklinks, attachBacklinks, detachBacklinks, syncBacklinks, initNoteBacklinks } from "./note-backlinks.js";
 import { codeBlocks, setCodeHost } from "./code-blocks.js";
 import { isColibriFile, codeFileSupport, blockDiagnostics } from "./colibri-complete.js";
 
@@ -100,6 +101,7 @@ function makeEntry(path, text, mtime) {
       linkClicks,
       tagClicks,
       codeBlocks,
+      noteBacklinks,
       blockDiagnostics,
       flashField,
       syntaxHighlighting(codeStyle),
@@ -428,6 +430,7 @@ export function initEditor(openSwitcher) {
   on("vault", () => { docs.clear(); closing.clear(); for (const ed of knownEds) ed.shown = null; syncAlias(); });
   onEvent("note.changed", (data) => { onNoteChanged(data); });
   window.addEventListener("beforeunload", () => { flushAll(); });
+  initNoteBacklinks();
   applySettings();
   showAll();
 }
@@ -477,6 +480,7 @@ function buildEd(pane) {
     el("span", {}, "No note open"),
     el("button.row.btn", { onclick: () => openSwitcherFn() }, "Open a note (Ctrl+O)"),
   );
+  attachBacklinks(ed);
   pane.ed = ed;
   knownEds.add(ed);
 }
@@ -484,6 +488,7 @@ function buildEd(pane) {
 function destroyEd(ed) {
   ed.images.destroy();
   ed.base.destroy();
+  detachBacklinks(ed);
   ed.view.destroy();
   ed.pane.ed = null;
   knownEds.delete(ed);
@@ -587,6 +592,7 @@ function setMode(ed, mode) {
   ed.msg.hidden = mode !== "msg";
   ed.empty.hidden = mode !== "empty";
   ed.crumbs.hidden = mode === "empty";
+  syncBacklinks(ed);
   updateBar();
 }
 
@@ -618,6 +624,7 @@ async function showPane(ed) {
   if (path && ed.shown && ed.shown.path === path) {
     renderCrumbs(ed, path);
     renderStatus();
+    syncBacklinks(ed);
     return;
   }
   if (ed.shown) {
@@ -663,6 +670,7 @@ async function showPane(ed) {
   ed.view.setState(entry.st);
   ed.shown = entry;
   syncAlias();
+  syncBacklinks(ed);
   ed.view.dispatch({ effects: refreshPreview.of(null) });
   ed.view.scrollDOM.scrollTop = entry.scroll || 0;
   renderStatus();
