@@ -115,3 +115,34 @@ test "canvases only read and write .canvas files that are not hidden, and only J
     let m = answer(call(app, "canvas.read", r#"{"path":"Min.canvas"}"#))
     assert_eq(field(field(m, "canvas"), "x").as_int(), some(1))
 }
+
+test "file.save_as writes the decoded bytes into the vault where there is no dialog" {
+    let (app, dir, root) = open_vault()
+    defer fs.remove_tree(dir).expect("cleanup")
+    // The 8 bytes of a PNG signature.
+    let png = "iVBORw0KGgo="
+    let made = answer(
+        call(
+            app,
+            "file.save_as",
+            "{{\"suggested_name\":\"Plan.png\",\"data_base64\":\"{png}\",\"vault_path\":\"Sub/Plan.png\"}}",
+        ),
+    )
+    assert_eq(field(made, "saved").as_bool(), some(true))
+    assert_eq(field(made, "path").as_str(), some("Sub/Plan.png"))
+    assert_eq(field(made, "via").as_str(), some("vault"))
+    let bytes = fs.read_bytes(path.join(root, "Sub/Plan.png")).expect("written")
+    assert_eq(bytes.len(), 8)
+    let bad = call(
+        app,
+        "file.save_as",
+        r#"{"suggested_name":"x.png","data_base64":"!!","vault_path":"x.png"}"#,
+    )
+    assert(bad.get("error").is_some())
+    let hidden = call(
+        app,
+        "file.save_as",
+        "{{\"suggested_name\":\"x.png\",\"data_base64\":\"{png}\",\"vault_path\":\".hid/x.png\"}}",
+    )
+    assert(hidden.get("error").is_some())
+}
