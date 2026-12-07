@@ -27,6 +27,8 @@ struct Settings {
     show_line_numbers: bool = false
     /// Live preview in the editor (markup hides off the cursor); off means plain source mode.
     live_preview: bool = true
+    /// Show the "Linked mentions" of a note below its text in the editor.
+    backlinks_in_note: bool = true
     /// Rewrite the links to a note (and from a moved note) when it is renamed or moved.
     update_links_on_rename: bool = true
     /// How long a Colibri code block (or the console) may run, in seconds.
@@ -101,6 +103,7 @@ const KEYS = [
     "readable_line_length",
     "show_line_numbers",
     "live_preview",
+    "backlinks_in_note",
     "update_links_on_rename",
     "code_timeout",
     "code_allow_write",
@@ -145,6 +148,10 @@ pub fn apply(settings: Settings, key: str, value: json.Value) -> Result[Settings
         s.live_preview = value.as_bool() or return err(
             error("`live_preview` must be true or false"),
         )
+    } else if key == "backlinks_in_note" {
+        s.backlinks_in_note = value.as_bool() or {
+            return err(error("`backlinks_in_note` must be true or false"))
+        }
     } else if key == "update_links_on_rename" {
         s.update_links_on_rename = value.as_bool() or return err(
             error("`update_links_on_rename` must be true or false"),

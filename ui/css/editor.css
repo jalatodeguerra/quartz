@@ -191,3 +191,16 @@
 .cm-editor.cm-codefile .cm-scroller { line-height: 1.65; }
 .cm-editor.cm-codefile .cm-gutters { padding-left: 8px; }
 .main.readable .cm-codefile .cm-content { max-width: none; }
+
+/* ---- linked mentions below the text of a note (note-backlinks.js) ---- */
+.nb { margin: 40px 0 0; padding: 14px 0 0; border-top: 1px solid var(--border); font-family: Inter, system-ui, sans-serif; font-size: 13px; line-height: 1.5; user-select: text; }
+.nb[hidden] { display: none; }
+.nb-head { display: flex; width: fit-content; align-items: center; gap: 4px; padding: 3px 6px 3px 0; border-radius: 4px; font-size: 12.5px; font-weight: 600; color: var(--muted); }
+.nb-head:hover { color: var(--text); }
+.nb-chev { display: flex; transition: transform .12s; }
+.nb-head[aria-expanded="false"] .nb-chev { transform: rotate(-90deg); }
+.nb-sub { margin-top: 8px; font-weight: 500; }
+.nb-list { display: flex; flex-direction: column; gap: 6px; padding: 6px 0 2px 16px; }
+.nb-empty { padding: 4px 0 2px 16px; color: var(--faint); font-size: 12.5px; }
+.nb .bl-ctx { font-size: 12.5px; }
+.nb .bl-card, .nb .bl-title, .nb .bl-ctx, .nb .ul-link { cursor: pointer; }

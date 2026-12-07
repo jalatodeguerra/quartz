@@ -295,6 +295,9 @@ async function links() {
   openFile("Ideas.md");
   await waitFor(() => shownPath() === "Ideas.md", "Ideas.md in the editor");
   await waitFor(() => [...document.querySelectorAll("#backlinks .bl-card")].some((c) => c.dataset.path === "Welcome.md"), "Welcome.md in the linked mentions of Ideas.md");
+  // ... and so does the note itself, below its text (and the text is untouched by it).
+  await waitFor(() => [...document.querySelectorAll(".cm-content .nb .bl-card")].some((c) => c.dataset.path === "Welcome.md"), "Welcome.md in the linked mentions below the text of Ideas.md");
+  assert(!currentText().includes("linked mention"), "the linked mentions below a note must not be part of its text");
 
   // Back and forward.
   openFile("Welcome.md");
