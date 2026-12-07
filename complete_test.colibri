@@ -73,3 +73,13 @@ test "diagnostics: a type error with its place, and nothing for good code" {
         assert(c.diagnose("print({i})\n").is_ok())
     }
 }
+
+test "deeply nested code is checked on the big stack" {
+    let c = shell.Completer.start().expect("start")
+    let depth = 3000
+    let src = "let x = " + "(".repeat(depth) + "1" + ")".repeat(depth) + "\n"
+    assert(c.diagnose(src).is_ok())
+    assert(c.complete(src, 4).is_ok())
+    // The answers come back after a failure of the checker too: the next question is served.
+    assert(c.diagnose("print(1)\n").is_ok())
+}

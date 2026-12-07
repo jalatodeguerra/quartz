@@ -2,99 +2,72 @@
 //! Colibri language server as a library. The sandbox's own modules (`vault`, `event`, `app`) are described to
 //! it with their interface (`.cbi`) texts, so `vault.` completes.
 //!
-//! `Analysis` is not `Send` and checking recurses deeply, so it lives on a thread of its own (with a big
-//! stack) that the questions are sent to, and one `Completer` serves every question, one at a time.
+//! Checking recurses with the nesting of the source, and the VM's thread (the process's main thread) may have
+//! little stack (1 MiB on Windows), more than `Options::stack_budget` allows by default. So every question is
+//! answered on a short-lived thread with a big stack, which borrows the one `Analysis` for the duration of the
+//! question (`Analysis` is `Send`, so a `Mutex` is all it takes; one question at a time, as the VM asks them).
+//! No thread outlives a question: there is nothing to start, stop or join.
 
 use std::sync::Mutex;
-use std::sync::mpsc::{Sender, channel};
-use std::thread::JoinHandle;
+use std::thread::Builder;
 
-use colibri_lsp::{Analysis, CompletionKind, Options, Severity, offset_at, position_of};
+use colibri_lsp::{Analysis, CompletionKind, InsertFormat, Options, Severity, offset_at, position_of};
 use serde_json::{Value, json};
 
-/// The stack of the analysis thread (checking recurses).
+/// The stack of the thread a question runs on (checking recurses).
 const STACK_SIZE: usize = 64 * 1024 * 1024;
-
-/// A question for the analysis thread, with the channel its answer goes back on.
-enum Question {
-    Complete(String, usize, Sender<String>),
-    Diagnose(String, Sender<String>),
-}
+/// How much of it checking may use: the rest is for the frames around it.
+const STACK_BUDGET: usize = 48 * 1024 * 1024;
 
 /// The language server of the editor. See the module documentation.
 #[colibri_runtime::export]
 pub struct Completer {
-    questions: Mutex<Option<Sender<Question>>>,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    analysis: Mutex<Analysis>,
 }
 
 #[colibri_runtime::export]
 impl Completer {
-    /// Starts the analysis and tells it about the sandbox's modules. An `err` when the thread cannot be made.
+    /// Starts the analysis and tells it about the sandbox's modules. An `err` when an interface is refused.
     pub fn start() -> Result<Completer, String> {
         let mut options = Options::new();
+        options.stack_budget = STACK_BUDGET;
         for (_module, text) in crate::runner::interface_texts()? {
             options = options.interface_text(text);
         }
-        let (tx, rx) = channel::<Question>();
-        let handle = std::thread::Builder::new()
-            .name("quartz-analysis".into())
-            .stack_size(STACK_SIZE)
-            .spawn(move || {
-                let mut analysis = Analysis::new(options);
-                while let Ok(question) = rx.recv() {
-                    match question {
-                        Question::Complete(source, offset, back) => {
-                            let _ = back.send(completions_json(&mut analysis, &source, offset));
-                        }
-                        Question::Diagnose(source, back) => {
-                            let _ = back.send(diagnostics_json(&mut analysis, &source));
-                        }
-                    }
-                }
-            })
-            .map_err(|e| format!("cannot start the analysis: {e}"))?;
-        Ok(Completer { questions: Mutex::new(Some(tx)), thread: Mutex::new(Some(handle)) })
+        Ok(Completer { analysis: Mutex::new(Analysis::new(options)) })
     }
 
     /// The completions at `offset` (a position in `source` counted in UTF-16 code units, as JavaScript counts):
-    /// JSON text of a list of `{"label":..,"kind":..,"detail":..}` (`detail` only when there is one). `kind` is
-    /// one of function, method, variable, property, class, interface, enum, namespace, keyword, constant,
-    /// type, text.
+    /// JSON text of a list of `{"label":..,"kind":..,"detail":..,"apply":..}` (`detail` and `apply` only when
+    /// there is one: `apply` is the text to insert when it is not the label). `kind` is one of function,
+    /// method, variable, property, class, interface, enum, namespace, keyword, constant, type, text.
     pub fn complete(&self, source: &str, offset: i64) -> Result<String, String> {
         let (line, column) = utf16_position(source, offset.max(0) as usize);
         let at = offset_at(source, line, column);
-        self.ask(|back| Question::Complete(source.to_string(), at, back))
+        self.ask(|analysis| completions_json(analysis, source, at))
     }
 
     /// The problems the checker finds in `source`: JSON text of a list of
     /// `{"from":..,"to":..,"severity":"error"|"warning","message":..}` (offsets in UTF-16 code units).
     pub fn diagnose(&self, source: &str) -> Result<String, String> {
-        self.ask(|back| Question::Diagnose(source.to_string(), back))
+        self.ask(|analysis| diagnostics_json(analysis, source))
     }
 }
 
 impl Completer {
-    fn ask(&self, make: impl FnOnce(Sender<String>) -> Question) -> Result<String, String> {
-        let (back, answer) = channel();
-        {
-            let guard = self.questions.lock().unwrap_or_else(|p| p.into_inner());
-            let tx = guard.as_ref().ok_or("the analysis stopped")?;
-            tx.send(make(back)).map_err(|_| "the analysis stopped".to_string())?;
-        }
-        answer.recv().map_err(|_| "the analysis stopped".to_string())
-    }
-}
-
-impl Drop for Completer {
-    fn drop(&mut self) {
-        // Closing the channel ends the thread's loop.
-        if let Ok(mut q) = self.questions.lock() {
-            q.take();
-        }
-        if let Some(handle) = self.thread.lock().ok().and_then(|mut h| h.take()) {
-            let _ = handle.join();
-        }
+    /// Runs `work` on a thread with a big stack, with the analysis.
+    fn ask<T: Send>(&self, work: impl FnOnce(&mut Analysis) -> T + Send) -> Result<T, String> {
+        std::thread::scope(|scope| {
+            let handle = Builder::new()
+                .name("quartz-analysis".into())
+                .stack_size(STACK_SIZE)
+                .spawn_scoped(scope, || {
+                    let mut analysis = self.analysis.lock().unwrap_or_else(|p| p.into_inner());
+                    work(&mut analysis)
+                })
+                .map_err(|e| format!("cannot start the analysis: {e}"))?;
+            handle.join().map_err(|_| "the analysis failed".to_string())
+        })
     }
 }
 
@@ -108,6 +81,12 @@ fn completions_json(analysis: &mut Analysis, source: &str, offset: usize) -> Str
             let mut out = json!({ "label": c.label, "kind": kind_name(c.kind) });
             if let Some(detail) = c.detail.filter(|d| !d.is_empty()) {
                 out["detail"] = json!(detail);
+            }
+            if let Some(text) = c.insert_text.filter(|t| !t.is_empty()) {
+                let text = if c.insert_format == InsertFormat::Snippet { snippet_text(&text) } else { text };
+                if text != c.label {
+                    out["apply"] = json!(text);
+                }
             }
             out
         })
@@ -132,20 +111,64 @@ fn diagnostics_json(analysis: &mut Analysis, source: &str) -> String {
     Value::Array(list).to_string()
 }
 
+/// A snippet as plain text: `${1:name}` is `name`, `$1` and `$0` are nothing, `\\$` is `$` (the editor has no
+/// snippet engine, so the tab stops are dropped).
+fn snippet_text(snippet: &str) -> String {
+    let chars: Vec<char> = snippet.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    // Nesting depth of the `${n:..}` placeholders being copied.
+    let mut depth = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c == '\\' && matches!(next, Some('$' | '}' | '\\')) {
+            out.push(next.unwrap_or(c));
+            i += 2;
+        } else if c == '$' && next.is_some_and(|n| n.is_ascii_digit()) {
+            i += 1;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+        } else if c == '$' && next == Some('{') && chars.get(i + 2).is_some_and(|d| d.is_ascii_digit()) {
+            i += 2;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            if chars.get(i) == Some(&':') {
+                i += 1;
+            }
+            depth += 1;
+        } else if c == '}' && depth > 0 {
+            depth -= 1;
+            i += 1;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
 /// The CodeMirror name of a completion kind.
 fn kind_name(kind: CompletionKind) -> &'static str {
     match kind {
         CompletionKind::Method => "method",
         CompletionKind::Function => "function",
-        CompletionKind::Field => "property",
+        CompletionKind::Field | CompletionKind::Property => "property",
         CompletionKind::Variable => "variable",
-        CompletionKind::Class | CompletionKind::Struct => "class",
+        CompletionKind::Class | CompletionKind::Struct | CompletionKind::Constructor => "class",
         CompletionKind::Interface => "interface",
         CompletionKind::Module => "namespace",
         CompletionKind::Enum => "enum",
         CompletionKind::Keyword => "keyword",
-        CompletionKind::EnumMember => "constant",
-        CompletionKind::TypeParameter => "type",
+        CompletionKind::EnumMember | CompletionKind::Constant => "constant",
+        CompletionKind::TypeParameter | CompletionKind::Unit => "type",
+        CompletionKind::Value | CompletionKind::Reference => "variable",
+        CompletionKind::Event => "function",
+        CompletionKind::Operator => "keyword",
+        CompletionKind::Snippet => "text",
+        CompletionKind::File | CompletionKind::Folder | CompletionKind::Color => "text",
         _ => "text",
     }
 }
@@ -179,6 +202,14 @@ fn utf16_offset(text: &str, byte: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snippets_become_plain_text() {
+        assert_eq!(snippet_text("double(${1:n})$0"), "double(n)");
+        assert_eq!(snippet_text("f($1, $2)"), "f(, )");
+        assert_eq!(snippet_text("a\\$b ${1:x ${2:y}}"), "a$b x y");
+        assert_eq!(snippet_text("plain"), "plain");
+    }
 
     #[test]
     fn positions() {

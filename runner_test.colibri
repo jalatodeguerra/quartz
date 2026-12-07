@@ -14,6 +14,9 @@ struct Run {
     good: bool
     error: str
     line: int
+    column: int
+    error_kind: str
+    message: str
     ms: float
     events: int
     /// The `app` calls, as `action:text`.
@@ -37,6 +40,9 @@ fn collect_co(r: shell.Runner, id: str, limit: float) -> Run {
         good: false,
         error: "",
         line: 0,
+        column: 0,
+        error_kind: "",
+        message: "",
         ms: 0.0,
         events: 0,
         apps: [],
@@ -63,6 +69,9 @@ fn collect_co(r: shell.Runner, id: str, limit: float) -> Run {
                 run.good = field(e, "ok").as_bool().expect("ok")
                 run.error = field(e, "error").as_str() or ""
                 run.line = field(e, "line").as_int() or 0
+                run.column = field(e, "column").as_int() or 0
+                run.error_kind = field(e, "error_kind").as_str() or ""
+                run.message = field(e, "message").as_str() or ""
                 run.ms = field(e, "ms").as_float() or 0.0
             }
         }
@@ -469,6 +478,38 @@ test "the console keeps state between entries" {
     assert(!i.good)
     assert(eval(r, 15, "let x = 5").good)
     assert_eq(eval(r, 16, "x").results, ["= 5 : int"])
+}
+
+test "console errors carry the line and column of the entry, their kind and a one-line message" {
+    let r = shell.Runner.start()
+    // A type error on the second line of a two-line entry.
+    let a = eval(r, 1, "let first = 1\nlet y: int = \"no\"")
+    assert(!a.good)
+    assert_eq(a.line, 2)
+    assert(a.column > 0, "column {a.column}")
+    assert_eq(a.error_kind, "check")
+    assert(a.error.contains("line 2, column"), a.error)
+    assert(!a.message.contains("\n") && a.message.contains("int"), a.message)
+    // A syntax error.
+    let b = eval(r, 2, "let = 3")
+    assert(!b.good)
+    assert_eq(b.error_kind, "syntax")
+    assert_eq(b.line, 1)
+    // Blank lines before the error count.
+    let b2 = eval(r, 5, "\n\nprint(nothing_here)")
+    assert_eq(b2.line, 3)
+    assert(b2.error.contains("nothing_here") && b2.error.contains("line 3"), b2.error)
+    // A panic in the entry names its line.
+    let c = eval(r, 3, "let xs: List[int] = []\nxs[4]")
+    assert(!c.good)
+    assert_eq(c.error_kind, "runtime")
+    assert_eq(c.line, 2)
+    assert(c.message.len() > 0)
+    // A good entry has none of it.
+    let d = eval(r, 4, "1 + 1")
+    assert(d.good)
+    assert_eq(d.line, 0)
+    assert_eq(d.error_kind, "")
 }
 
 test "a console entry can be stopped and the session survives" {
