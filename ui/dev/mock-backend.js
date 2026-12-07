@@ -479,6 +479,11 @@ export function createMockBackend(deliver) {
       searchSoon();
       return out;
     },
+    "graph.get"({ include_unresolved = true, include_attachments = false, include_tags = false } = {}) {
+      needVault();
+      for (const [k, v] of Object.entries({ include_unresolved, include_attachments, include_tags })) if (typeof v !== "boolean") throw new Error(`parameter \`${k}\` must be true or false`);
+      return L.graph(index(), files, { include_unresolved, include_attachments, include_tags }, S.parseTags);
+    },
     "vault.health"() {
       needVault();
       return L.health(index(), files);

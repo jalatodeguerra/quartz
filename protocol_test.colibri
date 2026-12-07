@@ -1314,3 +1314,23 @@ test "the theme, hide and the system look answer without a window" {
         "self-test only",
     )
 }
+
+test "graph.get answers with nodes and edges and takes the optional kinds" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    links_vault(app, dir)
+    let g = field(call(app, request(1, "graph.get", "{{}}")), "ok")
+    let nodes = field(g, "nodes").as_list().expect("nodes")
+    let paths = nodes.map(fn(n) => (field(n, "path").as_str() or "")).join(",")
+    assert(paths.contains("Welcome.md"))
+    assert(paths.contains("Missing"))
+    assert(field(g, "edges").as_list().expect("edges").len() > 0)
+    let off = field(call(app, request(2, "graph.get", r#"{"include_unresolved":false}"#)), "ok")
+    assert(
+        !field(off, "nodes")
+            .as_list()
+            .expect("nodes")
+            .any(fn(n) => field(n, "kind").as_str() == some("unresolved")),
+    )
+    assert(call(app, request(3, "graph.get", r#"{"include_tags":1}"#)).get("error").is_some())
+}

@@ -12,6 +12,7 @@ const PATHS = {
   pdf: FILE + '<path d="M9 13h1.5a1.5 1.5 0 0 1 0 3H9v-3zM14 16v-3h2M14 14.5h1.5"/>',
   canvas: '<rect x="3" y="3" width="7" height="6" rx="1.5"/><rect x="14" y="15" width="7" height="6" rx="1.5"/><rect x="14" y="4" width="7" height="5" rx="1.5"/><path d="M10 6h4M6 9v6a3 3 0 0 0 3 3h5"/>',
   group: '<rect x="3" y="4" width="18" height="16" rx="2" stroke-dasharray="3 3"/><rect x="7" y="9" width="6" height="6" rx="1"/>',
+  graph: '<circle cx="6" cy="7" r="2.4"/><circle cx="18" cy="6" r="2.4"/><circle cx="12" cy="18" r="2.4"/><path d="M8.2 8l2.3 7.8M15.9 7.7 13.3 15.8M8.4 7.1l7.2-.9"/>',
   fit: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
   undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/>',
   redo: '<path d="m15 14 5-5-5-5"/><path d="M20 9H10a6 6 0 0 0 0 12h3"/>',
@@ -67,7 +68,7 @@ export function icon(name, size = 16, cls = "", width = 1.8) {
 const IMAGE = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "avif"]);
 const CODE = new Set(["js", "mjs", "ts", "json", "py", "rs", "css", "html", "htm", "xml", "yml", "yaml", "toml", "sh", "ps1", "bat", "colibri", "cbi", "c", "h", "cpp", "cs", "java", "go", "lua", "sql", "ini"]);
 
-/** "md" | "image" | "pdf" | "base" | "canvas" | "code" | "other" for a file extension (lower case, no dot). */
+/** "md" | "image" | "pdf" | "base" | "canvas" | "graph" | "code" | "other" for a file extension (lower case, no dot). */
 export function fileKind(ext) {
   ext = (ext || "").toLowerCase();
   if (ext === "md" || ext === "markdown") return "md";
@@ -75,6 +76,7 @@ export function fileKind(ext) {
   if (ext === "pdf") return "pdf";
   if (ext === "base") return "base";
   if (ext === "canvas") return "canvas";
+  if (ext === "graph") return "graph";
   if (CODE.has(ext)) return "code";
   return "other";
 }
@@ -93,6 +95,7 @@ export function fileIcon(node, size = 14, expanded = false) {
   if (kind === "pdf") return icon("pdf", size, "fi fi-pdf");
   if (kind === "base") return icon("table", size, "fi fi-base");
   if (kind === "canvas") return icon("canvas", size, "fi fi-base");
+  if (kind === "graph") return icon("graph", size, "fi fi-base");
   if (kind === "code") return icon("code", size, "fi fi-code");
   return icon("file", size, "fi");
 }

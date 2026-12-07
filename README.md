@@ -122,6 +122,27 @@ also opens in other apps; fields Quartz does not know are kept when it saves. *N
   reloads the canvas. `sample-vault/Ideas.canvas` is an example. Limitation: an image used only on a canvas still shows
   as an unused attachment in the health report.
 
+## Graph view
+
+The notes of the vault as dots and the links between them as lines (`[[wikilinks]]`, embeds and markdown links to notes).
+
+- **Global graph**: palette command "Open graph view" or the ribbon button. It opens in a tab ("Graph") of either pane and
+  comes back with the workspace. **Local graph**: the "Graph" tab of the right panel shows the notes up to 1 to 3 links away
+  from the open note (depth slider).
+- **Using it**: drag the background to pan, wheel or pinch to zoom, drag a dot to move it (it is pinned while you hold it and
+  the layout wakes up again), hover to light a note and its neighbours and fade the rest, click to open a note (Ctrl+click:
+  in the other pane), right click for open / open in other pane / reveal in tree. Labels appear when zoomed in. A dot's size
+  follows its number of links; the open note is in the accent colour, unresolved link targets are hollow rings.
+- **Settings panel** (top right, collapsible): search (`text`, `tag:x`, `path:x`, `file:x`), toggles for tags, attachments,
+  unresolved links and orphans, colour groups (one rule per line, `folder:Projects -> #f59e0b` or `tag:work -> #60a5fa`),
+  sliders for node size, link distance and repel force, and "Animate" to lay everything out again. The settings are kept in
+  `.colibri/workspace.json` (`graph`).
+- **Under the hood**: `graph.get {include_unresolved?, include_attachments?, include_tags?}` (graph.colibri) answers from the
+  link index with `{nodes: [{path, name, kind, exists, links_in, links_out, tags}], edges: [{from, to}]}`; the view asks again
+  on `links.changed`. The layout (`ui/js/graph-sim.js`) is velocity Verlet with link springs, Barnes-Hut repulsion, a pull to
+  the centre and collisions; it cools down and stops. Drawing is one Canvas2D at the device pixel ratio, batched so that
+  about 5000 notes and 20000 links stay usable.
+
 ## How it fits together
 
 - `shell/` is a Rust binding crate (tao windows + wry WebViews, the native folder dialog from `rfd`, the

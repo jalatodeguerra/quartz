@@ -640,6 +640,92 @@ export function linkInText(idx, files, target, text, line, n, matched) {
 // ---- the health report ---------------------------------------------------------------------------------
 
 /** vault.health: `files` is the mock disk (path -> { text | null, mtime }); hidden paths are not looked at. */
+/**
+ * `graph.get`: the same graph as graph.colibri. `tagsOf(text)` gives the tags of a note as written.
+ * Nodes: notes, unresolved link targets, attachments (files a note links) and tags, as asked.
+ */
+export function graph(idx, files, opts, tagsOf) {
+  const nodes = new Map();
+  const order = [];
+  const mk = (key, path, name, kind, exists) => {
+    const n = { path, name, kind, exists, in: new Set(), out: new Set(), tags: [] };
+    nodes.set(key, n);
+    order.push(key);
+    return n;
+  };
+  const paths = [...idx.notes.keys()].sort((a, b) => (a.toLowerCase() < b.toLowerCase() ? -1 : a.toLowerCase() > b.toLowerCase() ? 1 : 0));
+  for (const p of paths) {
+    const n = mk(p, p, idx.notes.get(p).name, "note", true);
+    const f = files.get(p);
+    if (f && f.text != null) n.tags = tagsOf(f.text);
+  }
+  const connect = (from, to) => {
+    if (from === to) return;
+    nodes.get(from).out.add(to);
+    nodes.get(to).in.add(from);
+  };
+  const exact = new Map();
+  const tail = new Map();
+  if (opts.include_attachments) {
+    for (const p of files.keys()) {
+      if (isMd(p) || /\.(base|canvas)$/i.test(p) || p.split("/").some((x) => x.startsWith("."))) continue;
+      const lower = p.toLowerCase();
+      exact.set(lower, p);
+      const parts = lower.split("/");
+      for (let k = 0; k < parts.length; k++) {
+        const s = parts.slice(k).join("/");
+        if (!tail.has(s)) tail.set(s, []);
+        tail.get(s).push(p);
+      }
+    }
+  }
+  for (const p of paths) {
+    const note = idx.notes.get(p);
+    for (const l of note.links) {
+      if (l.resolved) connect(p, l.resolved);
+      else if (opts.include_unresolved) {
+        const key = "?" + l.kind + ":" + l.target.toLowerCase();
+        if (!nodes.has(key)) mk(key, l.target, l.target, "unresolved", false);
+        nodes.get(key).in.add(p);
+        nodes.get(p).out.add(key);
+      }
+    }
+    if (opts.include_attachments) {
+      for (const f of note.files) {
+        let found = "";
+        if (f.kind === "md") {
+          const rel = normalize(f.target.startsWith("/") ? f.target : joinRel(dirOf(p), f.target));
+          if (rel !== null) found = exact.get(rel.toLowerCase()) || "";
+        } else {
+          const list = tail.get(f.target.toLowerCase().replace(/^\//, ""));
+          if (list) found = list.reduce((a, b) => (b.length < a.length || (b.length === a.length && b < a) ? b : a));
+        }
+        if (!found) continue;
+        const key = "@" + found;
+        if (!nodes.has(key)) mk(key, found, fileOf(found), "attachment", true);
+        nodes.get(key).in.add(p);
+        nodes.get(p).out.add(key);
+      }
+    }
+    if (opts.include_tags) {
+      for (const t of nodes.get(p).tags) {
+        const key = "#" + t.toLowerCase();
+        if (!nodes.has(key)) mk(key, "#" + t, "#" + t, "tag", true);
+        nodes.get(key).in.add(p);
+        nodes.get(p).out.add(key);
+      }
+    }
+  }
+  const outNodes = [];
+  const edges = [];
+  for (const key of order) {
+    const n = nodes.get(key);
+    outNodes.push({ path: n.path, name: n.name, kind: n.kind, exists: n.exists, links_in: n.in.size, links_out: n.out.size, tags: n.tags });
+    for (const t of [...n.out].sort()) edges.push({ from: n.path, to: nodes.get(t).path });
+  }
+  return { nodes: outNodes, edges };
+}
+
 export function health(idx, files) {
   const start = performance.now();
   const paths = [...idx.notes.keys()].sort((a, b) => (a.toLowerCase() < b.toLowerCase() ? -1 : 1));

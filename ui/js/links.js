@@ -60,7 +60,7 @@ export async function followWiki(raw, from = state.active || "") {
   if (/\.(base|canvas)$/i.test(page)) {
     // A database is not a note: the tree finds it by its path or its file name.
     const lower = page.replace(/^\//, "").toLowerCase();
-    const hit = [...state.files.values()].find((n) => n.kind === "file" && (n.path.toLowerCase() === lower || n.name.toLowerCase() === lower));
+    const hit = [...state.files.values()].find((n) => n.kind === "file" && !n.virtual && (n.path.toLowerCase() === lower || n.name.toLowerCase() === lower));
     if (hit && gotoNote(hit.path)) return hit.path;
     toast("There is no file " + page);
     return null;

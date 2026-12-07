@@ -3147,6 +3147,107 @@ try {
   await pcv.waitForFunction(() => window.__mock.files.has("Daily/Untitled.canvas"));
   await pcv.context().close();
 
+  // ---- graph view ----
+  step = "graph: palette opens the global graph in a tab";
+  const pg = await newPage("?vault=1");
+  await pg.waitForSelector("#left .tnode");
+  await pg.locator('#left .tnode[data-path="Welcome.md"]').click();
+  await pg.keyboard.press("Control+p");
+  await pg.keyboard.type("open graph view");
+  await pg.keyboard.press("Enter");
+  await pg.waitForFunction(() => window.__graph && window.__graph.loaded && window.__graph.settled && window.__graph.nodes.length > 0);
+  check((await pg.locator(".tab.active .tab-title").textContent()) === "Graph", "the tab is called Graph");
+  const mockGraph = await pg.evaluate(async () => { const r = await window.__mock.handlers["graph.get"]({}); return { nodes: r.nodes.length, edges: r.edges.length, paths: r.nodes.map((n) => n.path) }; });
+  check((await pg.evaluate(() => window.__graph.nodes.length)) === mockGraph.nodes, "node count matches graph.get of the mock");
+  check((await pg.evaluate(() => window.__graph.edges.length)) === mockGraph.edges, "edge count matches");
+  check((await pg.evaluate(() => window.__mock.calls.filter((c) => c.method === "graph.get").length)) >= 1, "graph.get was called");
+
+  step = "graph: the canvas has drawn pixels and respects the pixel ratio";
+  const inked = () => pg.evaluate(() => {
+    const c = window.__graph.canvas;
+    const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+    let n = 0;
+    for (let i = 3; i < d.length; i += 4) if (d[i] > 0) n++;
+    return n;
+  });
+  check((await inked()) > 200, "pixels were drawn");
+  check((await pg.evaluate(() => window.__graph.canvas.width / parseFloat(window.__graph.canvas.style.width))) === (await pg.evaluate(() => window.devicePixelRatio)), "canvas is sized by devicePixelRatio");
+
+  step = "graph: hover highlights a node and its neighbours";
+  const welcomePt = await pg.evaluate(() => window.__graph.pointOf("Welcome.md"));
+  await pg.mouse.move(welcomePt.x, welcomePt.y);
+  await pg.waitForFunction(() => window.__graph.hover === "Welcome.md");
+  const lit = await pg.evaluate(() => window.__graph.highlighted);
+  check(lit.includes("Welcome.md") && lit.length > 1 && lit.length < mockGraph.nodes, "Welcome and its neighbours are lit, the rest is faded: " + lit.join(","));
+  await pg.mouse.move(welcomePt.x + 300, welcomePt.y + 330);
+  await pg.mouse.move(welcomePt.x + 301, welcomePt.y + 331);
+  await pg.waitForFunction(() => window.__graph.hover === null || window.__graph.hover !== "Welcome.md");
+
+  step = "graph: dragging a node moves it, click opens the note";
+  const ov = await pg.evaluate(() => window.__graph.pointOf("Projects/Overview.md"));
+  await pg.mouse.move(ov.x, ov.y);
+  await pg.mouse.down();
+  await pg.mouse.move(ov.x + 40, ov.y + 40, { steps: 4 });
+  const during = await pg.evaluate(() => window.__graph.nodes.find((n) => n.path === "Projects/Overview.md").fx);
+  check(during !== null && during !== undefined, "the node is pinned while dragged: " + JSON.stringify([ov, during, await pg.evaluate(() => window.__graph.hover)]));
+  await pg.mouse.up();
+  check((await pg.evaluate(() => window.__graph.nodes.find((n) => n.path === "Projects/Overview.md").fx)) === null, "released after the drag");
+  check((await pg.locator(".tab.active .tab-title").textContent()) === "Graph", "a drag does not open the note");
+  await pg.waitForFunction(() => window.__graph.settled);
+  const gsPt = await pg.evaluate(() => window.__graph.pointOf("Getting started.md"));
+  await pg.mouse.move(gsPt.x, gsPt.y);
+  await pg.waitForFunction(() => window.__graph.hover === "Getting started.md");
+  await pg.mouse.click(gsPt.x, gsPt.y);
+  await pg.waitForFunction(() => document.querySelector(".tab.active .tab-title")?.textContent === "Getting started");
+
+  step = "graph: toggling orphans changes the count; settings persist";
+  await pg.locator('.tab[data-path=".graph"] .tab-main').click();
+  await pg.waitForFunction(() => window.__graph && window.__graph.loaded);
+  const all = await pg.evaluate(() => window.__graph.nodes.length);
+  await pg.locator("#gv-orphans").uncheck();
+  await pg.waitForFunction((n) => window.__graph.nodes.length < n, all);
+  await pg.locator("#gv-nodeSize").fill("1.5");
+  await pg.locator("#gv-search").fill("projects");
+  await pg.waitForFunction(() => window.__graph.nodes.length > 0 && window.__graph.nodes.length < 6 && window.__graph.nodes.every((n) => n.path.toLowerCase().includes("projects")));
+  await pg.locator("#gv-search").fill("");
+  await pg.evaluate(() => { window.__mock.files.get("Inbox.md").text += "\n#inbox #work/x\n"; });
+  await pg.locator("#gv-tags").check();
+  await pg.waitForFunction(() => window.__graph.nodes.some((n) => n.kind === "tag" && n.path === "#inbox"), null, { timeout: 5000 }).catch(async (e) => { throw new Error(e.message + " " + JSON.stringify(await pg.evaluate(() => ({ g: window.__graph && window.__graph.nodes.map((n) => n.path), s: { ...JSON.parse(JSON.stringify(window.__mock.workspaces.size)) }, calls: window.__mock.calls.filter((c) => c.method === "graph.get").map((c) => c.params), inbox: window.__mock.files.get("Inbox.md").text.slice(-40) })))); });
+  await pg.locator("#gv-attachments").check();
+  await pg.waitForFunction(() => window.__graph.nodes.some((n) => n.kind === "attachment"));
+  await pg.locator("#gv-groups").fill("folder:Projects -> #f59e0b");
+  await pg.waitForTimeout(400);
+  await pg.evaluate(() => window.quartz && 0);
+  await pg.waitForFunction(() => { const w = [...window.__mock.workspaces.values()].pop(); return w && w.graph && w.graph.orphans === false && w.graph.nodeSize === 1.5 && w.graph.tags === true && w.graph.groups.includes("Projects"); }, null, { timeout: 5000 });
+  await pg.screenshot({ path: `${shots}/graph.png` });
+
+  step = "graph: right-click menu and the other pane";
+  await pg.locator("#gv-orphans").check();
+  await pg.locator("#gv-tags").uncheck();
+  await pg.locator("#gv-attachments").uncheck();
+  await pg.waitForFunction(() => window.__graph.nodes.every((n) => n.kind === "note" || n.kind === "unresolved") && window.__graph.settled);
+  const rp = await pg.evaluate(() => window.__graph.pointOf("Welcome.md"));
+  await pg.mouse.click(rp.x, rp.y, { button: "right" });
+  check(await pg.getByRole("menuitem", { name: "Open in other pane" }).isVisible(), "context menu has Open in other pane");
+  await pg.getByRole("menuitem", { name: "Open in other pane" }).click();
+  await pg.waitForFunction(() => document.querySelectorAll(".pane").length === 2 || document.querySelectorAll("#panes > *").length >= 2);
+
+  step = "graph: local graph shows the neighbours of the open note";
+  await pg.locator('#left .tnode[data-path="Welcome.md"]').click();
+  await pg.locator("#rtab-graph").click();
+  await pg.waitForFunction(() => window.__graphLocal && window.__graphLocal.loaded && window.__graphLocal.nodes.length > 0);
+  const nb = await pg.evaluate(async () => {
+    const g = await window.__mock.handlers["graph.get"]({});
+    const mine = new Set(["Welcome.md"]);
+    for (const e of g.edges) { if (e.from === "Welcome.md") mine.add(e.to); if (e.to === "Welcome.md") mine.add(e.from); }
+    return [...mine].sort();
+  });
+  check(JSON.stringify(await pg.evaluate(() => window.__graphLocal.nodes.map((n) => n.path).sort())) === JSON.stringify(nb), "depth 1 shows Welcome and its neighbours: " + nb.join(","));
+  await pg.locator("#gvl-depth").fill("3");
+  await pg.waitForFunction((n) => window.__graphLocal.nodes.length > n, nb.length);
+  await pg.screenshot({ path: `${shots}/graph-local.png` });
+  await pg.context().close();
+
   step = "selftest flow";
   const page2 = await newPage("?selftest");
   await page2.waitForFunction(() => window.__mock && window.__mock.selftest, null, { timeout: 15000 });

@@ -1,5 +1,5 @@
 // Workspace persistence: restore on vault open, debounced save on change.
-import { state, on, resetPanes } from "./state.js";
+import { state, on, resetPanes, loadGraphSettings } from "./state.js";
 import { layoutSnapshot, MIN_RATIO } from "./panes.js";
 import { request } from "./backend.js";
 import { toast } from "./dom.js";
@@ -18,6 +18,7 @@ export function snapshot() {
     left_open: state.leftOpen,
     right_open: state.rightOpen,
     expanded: [...state.expanded],
+    graph: { ...state.graph },
     ...layoutSnapshot(),
   };
 }
@@ -27,6 +28,7 @@ export function restore(ws) {
   const files = state.files;
   resetPanes();
   state.expanded = new Set();
+  loadGraphSettings(ws && ws.graph);
   if (ws) {
     const pane = (tabs, active) => {
       const list = (tabs || []).filter((p, i, a) => files.get(p)?.kind === "file" && a.indexOf(p) === i);
@@ -52,7 +54,7 @@ export function restore(ws) {
 }
 
 export function initWorkspace() {
-  for (const topic of ["tabs", "active", "panes", "focus", "layout", "expanded"]) on(topic, schedule);
+  for (const topic of ["tabs", "active", "panes", "focus", "layout", "expanded", "graph"]) on(topic, schedule);
   window.addEventListener("beforeunload", () => flush());
 }
 
