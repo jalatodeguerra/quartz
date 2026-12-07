@@ -6,7 +6,7 @@
 //!
 //! - `{"id":"..","kind":"stdout","text":".."}` (and `"stderr"`) as output arrives, in chunks about 30 ms apart,
 //! - `{"id":"..","kind":"result","text":".."}` the value an expression of the console gave,
-//! - `{"id":"..","kind":"done","ok":true,"ms":12.5}` or `..,"ok":false,"error":"..","line":3,..}` at the end.
+//! - `{"id":"..","kind":"done","ok":true,"ms":12.5}` or `..,"ok":false,"error":"..","line":3,..}` at the end (a console entry that fails also has `column`, `error_kind` and `message`).
 //!
 //! What a script may do is decided here, not by trust: it gets the pure part of the standard library
 //! (`math`, `str`, `json`, `regex`, `rand`, `path`, `datetime`, `hash`, ... but no `fs`, `os`, `process`,
@@ -355,15 +355,53 @@ struct Outcome {
     ok: bool,
     error: String,
     line: Option<u32>,
+    /// The column (1-based, in characters) of the error, when the engine knows it (console entries).
+    column: Option<u32>,
+    /// What went wrong, in one line without the place or the source (console entries).
+    message: Option<String>,
+    /// `incomplete`, `syntax`, `check`, `runtime` or `cancelled` (console entries).
+    kind: Option<&'static str>,
 }
 
 impl Outcome {
     fn ok() -> Outcome {
-        Outcome { ok: true, error: String::new(), line: None }
+        Outcome { ok: true, error: String::new(), line: None, column: None, message: None, kind: None }
     }
 
     fn failed(error: String) -> Outcome {
-        Outcome { ok: false, error, line: None }
+        Outcome { ok: false, error, line: None, column: None, message: None, kind: None }
+    }
+
+    /// A console entry the session did not take (or that failed): its text, and its place in the entry.
+    fn from_repl(e: &colibri::ReplError) -> Outcome {
+        let (line, column) = match e.span() {
+            Some((line, column)) => (Some(line), Some(column)),
+            None => (None, None),
+        };
+        let kind = match e.kind() {
+            colibri::ReplErrorKind::Incomplete => "incomplete",
+            colibri::ReplErrorKind::Syntax => "syntax",
+            colibri::ReplErrorKind::Check => "check",
+            colibri::ReplErrorKind::Runtime => "runtime",
+            colibri::ReplErrorKind::Cancelled => "cancelled",
+            _ => "error",
+        };
+        // The rendered text points into the session's own program (its `<repl>:3:14` is not a place in the
+        // entry), so an error with a place in the entry is told with that place instead.
+        let error = match (e.span(), e.message()) {
+            (Some((line, column)), message) if !message.is_empty() => {
+                format!("{message} (line {line}, column {column})")
+            }
+            _ => e.rendered().trim_end().to_string(),
+        };
+        Outcome {
+            ok: false,
+            error,
+            line,
+            column,
+            message: Some(e.message().to_string()),
+            kind: Some(kind),
+        }
     }
 
     fn from(result: Result<(), colibri::Error>, reason: Option<Stop>, timeout: Duration) -> Outcome {
@@ -379,7 +417,7 @@ impl Outcome {
             _ => e.render(false),
         };
         let text = if line.is_some() && reason.is_some() { format!("{text} (at line {})", line.unwrap_or(0)) } else { text };
-        Outcome { ok: false, error: text.trim_end().to_string(), line }
+        Outcome { ok: false, error: text.trim_end().to_string(), line, column: None, message: None, kind: None }
     }
 }
 
@@ -409,6 +447,15 @@ fn finish(id: &str, events: &Sender<String>, out: &Sink, err: &Sink, outcome: &O
         json.push_str(&format!(",\"error\":{}", jstr(&outcome.error)));
         if let Some(line) = outcome.line {
             json.push_str(&format!(",\"line\":{line}"));
+        }
+        if let Some(column) = outcome.column {
+            json.push_str(&format!(",\"column\":{column}"));
+        }
+        if let Some(kind) = outcome.kind {
+            json.push_str(&format!(",\"error_kind\":\"{kind}\""));
+        }
+        if let Some(message) = &outcome.message {
+            json.push_str(&format!(",\"message\":{}", jstr(message)));
         }
     }
     json.push('}');
@@ -535,7 +582,7 @@ impl Watch {
     /// did nothing, so the next step is not started).
     fn check(&self) -> Result<(), colibri::Error> {
         match *self.reason.lock().unwrap_or_else(|p| p.into_inner()) {
-            Some(_) => Err(colibri::Error::Internal("stopped".into())),
+            Some(_) => Err(colibri::Error::cancelled()),
             None => Ok(()),
         }
     }
@@ -867,10 +914,10 @@ fn session_thread(rx: Receiver<SessionMsg>, cfg: SharedCfg, events: Sender<Strin
                         Err(failure) => match (reason, failure) {
                             (Some(_), Failure::Run(e)) => Outcome::from(Err(e), reason, timeout),
                             (Some(_), Failure::Entry(_)) => {
-                                Outcome::from(Err(colibri::Error::Internal("stopped".into())), reason, timeout)
+                                Outcome::from(Err(colibri::Error::cancelled()), reason, timeout)
                             }
                             (None, Failure::Run(e)) => Outcome::from(Err(e), None, timeout),
-                            (None, Failure::Entry(text)) => Outcome { ok: false, error: text, line: None },
+                            (None, Failure::Entry(e)) => Outcome::from_repl(&e),
                         },
                     }
                 }));
@@ -887,8 +934,8 @@ fn session_thread(rx: Receiver<SessionMsg>, cfg: SharedCfg, events: Sender<Strin
 
 /// Why a console entry failed.
 enum Failure {
-    /// The entry was not taken, or it panicked: the rendered text.
-    Entry(String),
+    /// The entry was not taken, or it panicked: the engine's structured error.
+    Entry(colibri::ReplError),
     /// The coroutines it started failed or were stopped.
     Run(colibri::Error),
 }
@@ -913,7 +960,7 @@ impl Session {
     fn eval(&mut self, input: &str, watch: &Watch) -> Result<Option<String>, Failure> {
         let value = match self.repl.eval_full(input) {
             Ok(output) => output.value.map(|v| v.to_string()),
-            Err(e) => return Err(Failure::Entry(e.to_string())),
+            Err(e) => return Err(Failure::Entry(e)),
         };
         watch.check().map_err(Failure::Run)?;
         settle(self.repl.vm_mut()).map_err(Failure::Run)?;

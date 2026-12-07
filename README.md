@@ -449,8 +449,9 @@ Every run gets a fresh Colibri `Vm` on a thread of its own (the console keeps on
 - Settings > Colibri also has "Allow vault writes" (default on); when off `vault.write` fails.
 - A block is a complete program: top-level statements run, and `fn main()` is called if there is one.
 
-Building the shell needs the Colibri crate `colibri-lsp` (completions, `colibri_lsp::Analysis`) by path, so `.engine/colibri` must be a
-real checkout (what `tools/setup.*` makes), not a symlink, and `COLIBRI_SOURCE` must point at it (`tools/run.*` does).
+The shell's Colibri crates (`colibri-runtime`, `colibri-std`, `colibri-lsp`) are named by version in `shell/Cargo.toml`; `colibri`
+patches them to the engine checkout in `.engine/colibri` (what `tools/setup.*` makes; `COLIBRI_SOURCE` points at it, `tools/run.*` sets
+it). `colibri-std` is built without its `http` feature, so there is no TLS stack in the app.
 
 ## Vault scripts
 

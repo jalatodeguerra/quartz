@@ -22,15 +22,13 @@ global-hotkey = "0.11"
 # Decodes the icon in shell/assets (RGBA for the window and the tray).
 png = "0.18"
 
-# What the embedded Colibri (the Runner) needs besides the runtime: the standard library for the scripts
-# in notes. Engine crates are named by version like `colibri-runtime`: the runner patches them to the engine
-# source (`.engine/colibri`, made by tools/setup, or COLIBRI_SOURCE).
-colibri-std = "0.1"
-# The completions and diagnostics of the Colibri language server as a library (`complete.rs`). It is not one of
-# the engine crates a binding may name by version (`colibri bindings` knows colibri-runtime, -std, -syntax,
-# -check, -bind and -pack), so it stays a path dependency on the same checkout, which `.engine/colibri` must
-# be a real folder (not a symlink) for. Its own dependencies on the engine resolve to the patched copies.
-colibri-lsp = { path = "../.engine/colibri/crates/colibri-lsp" }
+# What the embedded Colibri (the Runner) needs besides the runtime. Engine crates are named by version like
+# `colibri-runtime`: the runner patches them to the engine source (`.engine/colibri`, made by tools/setup, or
+# COLIBRI_SOURCE). Quartz uses nothing of Colibri's `http` module (scripts in notes have no network), so
+# the standard library comes without it and the TLS stack (ureq, rustls, ring) is not built.
+colibri-std = { version = "0.1", default-features = false }
+# The completions and diagnostics of the Colibri language server as a library (`complete.rs`).
+colibri-lsp = { version = "0.1", default-features = false }
 # The JSON the context of a script run arrives in, and the completions' answers.
 serde_json = "1"
 

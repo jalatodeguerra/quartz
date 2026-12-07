@@ -85,7 +85,7 @@
 //                                           values between entries (`colibri repl` style); entries queue, one at a time
 //   repl.reset {}                         -> null     the console forgets everything (also when a vault opens or closes)
 // The runs report as events (see `poll_runner`): `code.output {id, kind, text}` while they go (`kind` is "stdout",
-// "stderr", or "result" for the value of a console expression, `= 2 : int`) and `code.done {id, ok, ms, error?, line?}`
+// "stderr", or "result" for the value of a console expression, `= 2 : int`) and `code.done {id, ok, ms, error?, line?, column?, error_kind?, message?}`
 // at the end (`error` is the rendered diagnostic or panic, `line` the line of it in the source given).
 // The settings `code_timeout` (seconds, 1 to 60) and `code_allow_write` (`vault.write`) apply to every run.
 //
@@ -258,7 +258,9 @@
 //                                        changed by someone else, or the build finished); sent at most
 //                                        about every 200 ms
 //   code.output {id, kind, text}         output of a Colibri run or console entry
-//   code.done {id, ok, ms, error?, line?} a run or console entry ended
+//   code.done {id, ok, ms, error?, line?, column?, error_kind?, message?} a run or console entry ended (`line` of the
+//                                          block or entry; a console entry also has `column`, `error_kind`: incomplete, syntax,
+//                                          check, runtime or cancelled, and `message`, one line without the place)
 //   scripts.changed {scripts}            the list of scripts changed (a file, a toggle, a run started or ended)
 //   scripts.log {entry}                  a script run ended (or was skipped): one Entry
 //   app.notify {script, text}            a script asks for a message; app.status {script, text} for the status bar
