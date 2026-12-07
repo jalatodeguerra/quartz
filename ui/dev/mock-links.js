@@ -3,7 +3,7 @@
 // question because the mock vault is tiny. Offsets are in UTF-16 units here (bytes in Colibri); only
 // this file looks at them.
 
-const FILE_EXTS = new Set("png jpg jpeg gif webp avif bmp svg ico pdf mp3 wav ogg m4a mp4 webm mov mkv zip txt csv json".split(" "));
+const FILE_EXTS = new Set("png jpg jpeg gif webp avif bmp svg ico pdf mp3 wav ogg m4a mp4 webm mov mkv zip txt csv json base canvas".split(" "));
 const MAX_CONTEXT = 160;
 
 const isMd = (p) => /\.md$/i.test(p);

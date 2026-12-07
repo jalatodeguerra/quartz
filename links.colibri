@@ -34,7 +34,7 @@ pub const MAX_COMPLETE = 30
 /// Extensions of files that are not notes: `[[photo.png]]` is not a link to a note.
 const FILE_EXTS = [
     "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "svg", "ico", "pdf", "mp3", "wav", "ogg",
-    "m4a", "mp4", "webm", "mov", "mkv", "zip", "txt", "csv", "json",
+    "m4a", "mp4", "webm", "mov", "mkv", "zip", "txt", "csv", "json", "base", "canvas",
 ]
 
 pub struct Heading {

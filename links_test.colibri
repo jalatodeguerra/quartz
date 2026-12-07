@@ -70,7 +70,12 @@ test "things that are not links" {
     assert_eq(links.parse("[[]] [[ ]] [x] [[a [[b]] [[c").links.len(), 1)
     assert_eq(targets("[[a [[b]]"), ["b"])
     // pictures and files are not notes
-    assert_eq(targets("![[photo.png]] [[doc.pdf]] ![pic](x.png) [web](https://a.b/c.md)"), [])
+    assert_eq(
+        targets(
+            "![[photo.png]] ![[Projects.base#Board]] [[Ideas.canvas]] [[doc.pdf]] ![pic](x.png) [web](https://a.b/c.md)",
+        ),
+        [],
+    )
     assert_eq(targets("[mail](mailto:a@b.md) [x](//host/a.md) [y](#head) [z](notes.txt)"), [])
 }
 
