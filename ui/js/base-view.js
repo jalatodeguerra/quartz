@@ -9,13 +9,17 @@
 //    next cell; a checkbox for true/false, comma separated text for lists, empty removes the field); the note name opens
 //    the note (Ctrl+click: in the other pane when the editor is split);
 //  - "+ New row" makes a note in the database's folder that already has the front matter the conditions ask for.
+// A file can hold several views (tabs above the table): tables and boards. A board (kanban) has one column per value of
+// the `group_by` field; a card is a note, dragging it to another column changes that field in its front matter, dragging a
+// column header reorders the columns (`columns_order`), and "+" at the bottom of a column makes a note with that value.
+// A list valued field (tags) puts a card in every one of its values' columns; dragging then replaces just that value.
 // Changes to the columns, sort, filters and widths are written back to the .base file. The table is asked again when
 // notes change (search.changed, note.changed, the tree).
 import { request, onEvent } from "./backend.js";
 import { state, on, setTree, fileTitle } from "./state.js";
 import { el, toast } from "./dom.js";
 import { icon } from "./icons.js";
-import { menuAt } from "./menu.js";
+import { menuAt, openMenu } from "./menu.js";
 import { openFile } from "./tabs.js";
 import { flushPath, openMtime } from "./editor.js";
 import { doRename } from "./fileops.js";
@@ -29,7 +33,7 @@ const MIN_W = 60;
 const bus = new EventTarget();
 
 const labelOf = (key) => LABELS[key] || key;
-const widthOf = (view, key) => view.widths[key] || (key === "file.name" ? 240 : key === "file.path" ? 260 : key === "file.mtime" ? 150 : 150);
+const widthOf = (t, key) => t.widths[key] || (key === "file.name" ? 240 : key === "file.path" ? 260 : key === "file.mtime" ? 150 : 150);
 const isBuiltin = (key) => key.startsWith("file.");
 
 /** "due <= 2026-12-31" -> { key, op, value }, or null. The same reading as base.parse_filter. */
@@ -83,18 +87,23 @@ export function createBaseView(container, { paneIndex = () => state.focus } = {}
   let popover = null;
   let newPath = null; // the row made last: its name is edited in place
 
+  let drag = null; // { kind: "card", path, from } or { kind: "col", value } while something is dragged on a board
   const self = {};
+  /** The view on screen: an entry of `views`, or (a file without `views`) the file's own columns, sort and widths. */
+  const tab = () => (view.views && view.views.length ? view.views.find((t) => t.name === view.active_view) || view.views[0] : view);
+  const isBoard = () => !!view && tab().type === "board";
   const titleEl = el("span.bv-title");
   const countEl = el("span.bv-count");
   const filterBar = el("div.bv-filters");
-  const columnsBtn = el("button.bv-btn", { type: "button", "aria-haspopup": "dialog", onclick: (e) => openColumns(e.currentTarget) }, el("span", { html: icon("columns", 14) }), "Columns");
+  const columnsBtn = el("button.bv-btn", { type: "button", "aria-haspopup": "dialog", onclick: (e) => (isBoard() ? openBoardSettings(e.currentTarget) : openColumns(e.currentTarget)) }, el("span.bv-btn-ic"), el("span.bv-btn-label"));
   const head = el("div.bv-head", {}, el("span.bv-ic", { html: icon("table", 16) }), titleEl, countEl, el("span.bv-spacer"), columnsBtn);
+  const tabsBar = el("div.bv-tabs", { role: "tablist", "aria-label": "Views" });
   const scroll = el("div.bv-scroll");
-  const newBtn = el("button.bv-new", { type: "button", onclick: () => newRow() }, el("span", { html: icon("plus", 14, "", 2) }), "New row");
+  const newBtn = el("button.bv-new", { type: "button", onclick: () => newRow() }, el("span", { html: icon("plus", 14, "", 2) }), el("span.bv-new-label", {}, "New row"));
   const hint = el("span.bv-hint");
   const foot = el("div.bv-foot", {}, newBtn, hint);
   const msg = el("div.bv-msg", { hidden: true });
-  container.replaceChildren(head, filterBar, scroll, foot, msg);
+  container.replaceChildren(head, tabsBar, filterBar, scroll, foot, msg);
 
   // ---- loading and saving the view -----------------------------------------------------------------------
 
@@ -105,9 +114,13 @@ export function createBaseView(container, { paneIndex = () => state.focus } = {}
       if (path !== mine) return false;
       view = res.view;
       view.filters = view.filters || [];
-      view.sort = view.sort || [];
-      view.widths = view.widths || {};
-      if (!view.columns || !view.columns.length) view.columns = ["file.name"];
+      for (const t of view.views && view.views.length ? view.views : [view]) {
+        t.sort = t.sort || [];
+        t.widths = t.widths || {};
+        if (!t.columns || !t.columns.length) t.columns = ["file.name"];
+        if (t.type === "board") { t.group_by = t.group_by || ""; t.card_fields = t.card_fields || []; t.columns_order = t.columns_order || []; }
+      }
+      if (view.views && view.views.length && !view.views.some((t) => t.name === view.active_view)) view.active_view = view.views[0].name;
       mtime = res.mtime;
       msg.hidden = true;
       return true;
@@ -125,6 +138,7 @@ export function createBaseView(container, { paneIndex = () => state.focus } = {}
     msg.hidden = false;
     scroll.replaceChildren();
     filterBar.replaceChildren();
+    tabsBar.replaceChildren();
     titleEl.textContent = path ? fileTitle(path) : "";
     countEl.textContent = "";
     newBtn.disabled = true;
@@ -169,6 +183,18 @@ export function createBaseView(container, { paneIndex = () => state.focus } = {}
     refresh();
   }
 
+  /** What base.query and base.new_row get: the shared source and the columns and sort of the view on screen. */
+  function queryView() {
+    const t = tab();
+    const q = { name: view.name, folder: view.folder, tag: view.tag, filters: view.filters, sort: t.sort };
+    if (t.type === "board") {
+      q.columns = ["file.name", ...(t.group_by ? [t.group_by] : []), ...t.card_fields].filter((c, i, a) => a.indexOf(c) === i);
+    } else {
+      q.columns = t.columns;
+    }
+    return q;
+  }
+
   // ---- asking for the rows ---------------------------------------------------------------------------------
 
   function refreshSoon() {
@@ -183,7 +209,7 @@ export function createBaseView(container, { paneIndex = () => state.focus } = {}
     const mine = ++token;
     let res;
     try {
-      res = await request("base.query", { view });
+      res = await request("base.query", { view: queryView() });
     } catch (e) {
       if (mine !== token) return;
       toast("Could not read the notes: " + e.message);
@@ -202,9 +228,15 @@ export function createBaseView(container, { paneIndex = () => state.focus } = {}
     const left = scroll.scrollLeft;
     titleEl.textContent = view.name || fileTitle(path);
     newBtn.disabled = false;
+    newBtn.querySelector(".bv-new-label").textContent = isBoard() ? "New card" : "New row";
+    const board = isBoard();
+    container.classList.toggle("is-board", board);
+    columnsBtn.querySelector(".bv-btn-ic").innerHTML = icon(board ? "settings" : "columns", 14);
+    columnsBtn.querySelector(".bv-btn-label").textContent = board ? "Board" : "Columns";
     countEl.textContent = data ? `${data.total} note${data.total === 1 ? "" : "s"}${data.truncated ? " (first " + data.rows.length + ")" : ""}` : "";
+    renderTabs();
     renderFilters();
-    renderTable();
+    if (isBoard()) renderBoard(); else renderTable();
     hint.textContent = data && data.problems && data.problems.length ? data.problems.join(" · ") : "";
     scroll.scrollTop = top;
     scroll.scrollLeft = left;
@@ -235,10 +267,10 @@ export function createBaseView(container, { paneIndex = () => state.focus } = {}
   }
 
   function renderTable() {
-    const cols = view.columns;
+    const cols = tab().columns;
     const rows = data ? data.rows : [];
-    const total = cols.reduce((n, c) => n + widthOf(view, c), 0);
-    const colgroup = el("colgroup", {}, ...cols.map((c) => el("col", { style: `width:${widthOf(view, c)}px` })));
+    const total = cols.reduce((n, c) => n + widthOf(tab(), c), 0);
+    const colgroup = el("colgroup", {}, ...cols.map((c) => el("col", { style: `width:${widthOf(tab(), c)}px` })));
     const tr = el("tr", {}, ...cols.map((c, i) => headerCell(c, i)));
     const body = rows.map((r) => el("tr", { "data-path": r.path }, ...cols.map((c) => cell(r, c))));
     const table = el("table.bv-table", { style: `width:${total}px`, role: "grid", "aria-label": view.name || fileTitle(path) }, colgroup, el("thead", {}, tr), el("tbody", {}, ...body));
@@ -248,15 +280,15 @@ export function createBaseView(container, { paneIndex = () => state.focus } = {}
   }
 
   function headerCell(col, i) {
-    const at = view.sort.findIndex((s) => s.key === col);
-    const dir = at >= 0 ? view.sort[at].dir : null;
+    const at = tab().sort.findIndex((s) => s.key === col);
+    const dir = at >= 0 ? tab().sort[at].dir : null;
     const grip = el("span.bv-grip", { title: "Drag to resize" });
     grip.addEventListener("pointerdown", (e) => startResize(e, col, grip.parentNode));
     grip.addEventListener("click", (e) => e.stopPropagation());
     const th = el("th", { scope: "col", "data-col": col, "aria-sort": dir ? (dir === "asc" ? "ascending" : "descending") : "none" },
       el("button.bv-th", { type: "button", title: "Sort (Shift+click adds a second sort, right click for more)", onclick: (e) => sortBy(col, e.shiftKey) },
         el("span.bv-th-label", {}, labelOf(col)),
-        dir ? el("span.bv-sort", { "data-dir": dir }, view.sort.length > 1 ? el("span.bv-sort-n", {}, String(at + 1)) : null, el("span", { html: icon("arrow-up", 11, "", 2.2) })) : null),
+        dir ? el("span.bv-sort", { "data-dir": dir }, tab().sort.length > 1 ? el("span.bv-sort-n", {}, String(at + 1)) : null, el("span", { html: icon("arrow-up", 11, "", 2.2) })) : null),
       grip);
     th.addEventListener("contextmenu", (e) => headerMenu(e, col, i));
     return th;
@@ -423,48 +455,396 @@ export function createBaseView(container, { paneIndex = () => state.focus } = {}
     return input;
   }
 
-  async function newRow() {
+  async function newRow(fields) {
     if (!view) return;
     try {
-      const res = await request("base.new_row", { view });
+      const res = await request("base.new_row", { view: queryView(), fields });
       setTree(res.tree);
       newPath = res.path;
       editing = null;
       stale = false;
       data = null;
       await refresh();
-      const tr = [...scroll.querySelectorAll("tr")].find((r) => r.dataset.path === res.path);
-      if (tr) tr.scrollIntoView({ block: "nearest" });
+      const tr = [...scroll.querySelectorAll("tr, .bv-card")].find((r) => r.dataset.path === res.path);
+      if (tr) tr.scrollIntoView({ block: "nearest", inline: "nearest" });
     } catch (e) {
       newPath = null;
       toast("Could not add a row: " + e.message);
     }
   }
 
+  // ---- the view tabs ------------------------------------------------------------------------------------------------
+
+  const tabList = () => (view.views && view.views.length ? view.views : [{ name: "Table", type: "table" }]);
+
+  function renderTabs() {
+    const cur = tab();
+    const list = tabList();
+    tabsBar.replaceChildren(
+      ...list.map((t) => {
+        const active = view.views && view.views.length ? t === cur : true;
+        const b = el("button.bv-tab", { type: "button", role: "tab", "aria-selected": String(active), "data-view": t.name, title: "Right click to rename or delete", onclick: () => switchTo(t.name) },
+          el("span", { html: icon(t.type === "board" ? "board" : "table", 13) }), el("span.bv-tab-name", {}, t.name));
+        b.addEventListener("contextmenu", (e) => tabMenu(e, t));
+        return b;
+      }),
+      el("button.bv-tab-add", { type: "button", title: "Add a view", "aria-label": "Add a view", "aria-haspopup": "menu", onclick: (e) => addMenu(e.currentTarget), html: icon("plus", 14, "", 2) }));
+  }
+
+  /** The file's own columns, sort and widths become its first view (the `views` form is written only from now on). */
+  function toViews() {
+    if (view.views && view.views.length) return;
+    const t = { name: "Table", type: "table", columns: view.columns, sort: view.sort, widths: view.widths };
+    delete view.columns;
+    delete view.sort;
+    delete view.widths;
+    view.views = [t];
+    view.active_view = t.name;
+  }
+
+  function uniqueName(base) {
+    const names = tabList().map((t) => t.name);
+    if (!names.includes(base)) return base;
+    for (let i = 2; ; i++) if (!names.includes(`${base} ${i}`)) return `${base} ${i}`;
+  }
+
+  function switchTo(name) {
+    if (!view.views || !view.views.length || view.active_view === name) return;
+    closePopover();
+    view.active_view = name;
+    saveSoon();
+    render();
+    refresh();
+  }
+
+  function addMenu(anchor) {
+    const r = anchor.getBoundingClientRect();
+    openMenu(r.left, r.bottom + 2, [
+      { label: "Table", run: () => addView("table") },
+      { label: "Board", run: () => addView("board") },
+    ], { label: "Add a view" });
+  }
+
+  function scalarKeys() {
+    return allKeys().filter((k) => !isBuiltin(k));
+  }
+
+  function addView(type) {
+    toViews();
+    const keys = scalarKeys();
+    const t = { name: uniqueName(type === "board" ? "Board" : "Table"), type, columns: ["file.name"], sort: [], widths: {} };
+    if (type === "board") {
+      const pick = ["status", "stage", "state", "category", "type"].find((k) => keys.includes(k)) || keys[0] || "";
+      t.group_by = pick;
+      t.card_fields = keys.filter((k) => k !== pick).slice(0, 2);
+      t.columns_order = [];
+      delete t.columns;
+      delete t.widths;
+    } else {
+      t.columns = ["file.name", ...keys.slice(0, 4)];
+    }
+    view.views.push(t);
+    view.active_view = t.name;
+    closePopover();
+    changed();
+  }
+
+  function tabMenu(e, t) {
+    const list = tabList();
+    menuAt(e, [
+      { label: "Rename…", run: () => renameTab(t) },
+      { label: "Delete view", danger: true, disabled: list.length < 2, run: () => deleteTab(t) },
+    ], { label: "View menu" });
+  }
+
+  function deleteTab(t) {
+    if (!view.views || view.views.length < 2) return;
+    const i = view.views.indexOf(t);
+    view.views.splice(i, 1);
+    if (view.active_view === t.name) view.active_view = view.views[Math.max(0, i - 1)].name;
+    closePopover();
+    changed();
+  }
+
+  function renameTab(t) {
+    const b = [...tabsBar.querySelectorAll(".bv-tab")].find((x) => x.dataset.view === t.name);
+    if (!b) return;
+    const input = el("input.bv-tab-edit", { type: "text", "aria-label": "View name", spellcheck: "false", autocomplete: "off", value: t.name });
+    let done = false;
+    const finish = (save) => {
+      if (done) return;
+      done = true;
+      const name = input.value.trim();
+      if (save && name && name !== t.name && !tabList().some((x) => x !== t && x.name === name)) {
+        toViews();
+        const target = view.views[0] && !view.views.includes(t) ? view.views[0] : t;
+        if (view.active_view === target.name) view.active_view = name;
+        target.name = name;
+        changed();
+      } else {
+        renderTabs();
+      }
+    };
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); finish(true); }
+      else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); finish(false); }
+    });
+    input.addEventListener("blur", () => finish(true));
+    b.replaceWith(input);
+    input.focus();
+    input.select();
+  }
+
+  // ---- the board ------------------------------------------------------------------------------------------------------
+
+  /** The cards of a board by column: { cols: [{ text, raw, rows }], none: [rows] }. A list value puts a note in each of its columns. */
+  function boardGroups() {
+    const t = tab();
+    const g = t.group_by;
+    const map = new Map();
+    const none = [];
+    for (const r of data.rows) {
+      const v = r.values[g];
+      const vals = Array.isArray(v) ? v : v === undefined || v === null || v === "" ? [] : [v];
+      if (!vals.length) { none.push(r); continue; }
+      for (const x of vals) {
+        const k = String(x);
+        if (!map.has(k)) map.set(k, { text: k, raw: x, rows: [] });
+        const col = map.get(k);
+        if (!col.rows.includes(r)) col.rows.push(r);
+      }
+    }
+    const cols = [];
+    for (const k of t.columns_order) {
+      if (map.has(k)) { cols.push(map.get(k)); map.delete(k); }
+      else if (!cols.some((c) => c.text === k)) cols.push({ text: k, raw: coerceText(k), rows: [] });
+    }
+    const rest = [...map.values()].sort((a, b) => (a.text.toLowerCase() < b.text.toLowerCase() ? -1 : a.text.toLowerCase() > b.text.toLowerCase() ? 1 : 0));
+    return { cols: [...cols, ...rest], none };
+  }
+
+  /** The value a column named `text` stands for, in the type the field has in the notes. */
+  function coerceText(text) {
+    const kind = columnKind(tab().group_by);
+    if (kind === "number" && /^[-+]?\d+(\.\d+)?$/.test(text.trim())) return Number(text);
+    if (kind === "boolean" && /^(true|false)$/i.test(text.trim())) return text.trim().toLowerCase() === "true";
+    return text;
+  }
+
+  function renderBoard() {
+    const t = tab();
+    if (!t.group_by) {
+      scroll.replaceChildren(el("div.bv-empty", {}, "Choose the field to group the cards by in the Board settings."));
+      return;
+    }
+    if (!data) { scroll.replaceChildren(); return; }
+    const { cols, none } = boardGroups();
+    const board = el("div.bv-board", { role: "list", "aria-label": view.name || fileTitle(path) },
+      ...cols.map((c) => column(c)), column({ text: "", raw: null, rows: none }, true));
+    scroll.replaceChildren(board);
+  }
+
+  function column(c, isNone) {
+    const title = isNone ? "No value" : c.text;
+    const head = el("div.bv-col-head", { draggable: isNone ? null : "true", "data-value": isNone ? null : c.text, title: isNone ? null : "Drag to move this column" },
+      el("span.bv-col-title", {}, title), el("span.bv-col-count", {}, String(c.rows.length)));
+    const body = el("div.bv-cards", {}, ...c.rows.map((r) => card(r, isNone ? null : c.text)));
+    const add = el("button.bv-card-add", { type: "button", "aria-label": `Add a note to ${title}`, onclick: () => newRow(presetFor(isNone ? null : c)) }, el("span", { html: icon("plus", 13, "", 2) }), "New");
+    const col = el("section.bv-column" + (isNone ? ".bv-none" : ""), { role: "listitem", "data-value": isNone ? null : c.text, "data-none": isNone ? "1" : null, "aria-label": title }, head, body, add);
+    if (!isNone) {
+      head.addEventListener("dragstart", (e) => {
+        drag = { kind: "col", value: c.text };
+        e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", c.text);
+        requestAnimationFrame(() => col.classList.add("dragging"));
+      });
+      head.addEventListener("dragend", endDrag);
+    }
+    col.addEventListener("dragover", (e) => {
+      if (!drag) return;
+      if (drag.kind === "col") {
+        if (isNone || drag.value === c.text) return;
+        e.preventDefault();
+        const r = col.getBoundingClientRect();
+        const after = e.clientX > r.left + r.width / 2;
+        col.classList.toggle("drop-before", !after);
+        col.classList.toggle("drop-after", after);
+      } else if (!isBuiltin(tab().group_by)) {
+        e.preventDefault();
+        col.classList.add("over");
+      }
+    });
+    col.addEventListener("dragleave", (e) => {
+      if (!col.contains(e.relatedTarget)) col.classList.remove("over", "drop-before", "drop-after");
+    });
+    col.addEventListener("drop", (e) => {
+      if (!drag) return;
+      e.preventDefault();
+      const d = drag;
+      const after = col.classList.contains("drop-after");
+      endDrag();
+      if (d.kind === "col") reorderColumn(d.value, c.text, after);
+      else moveCard(d.path, d.from, isNone ? null : c);
+    });
+    return col;
+  }
+
+  function endDrag() {
+    drag = null;
+    for (const n of scroll.querySelectorAll(".dragging, .over, .drop-before, .drop-after")) n.classList.remove("dragging", "over", "drop-before", "drop-after");
+  }
+
+  function card(row, from) {
+    const t = tab();
+    const isNew = newPath === row.path;
+    const chips = t.card_fields.filter((f) => f !== "file.name").map((f) => fieldChip(f, row.values[f])).filter(Boolean);
+    const movable = !isNew && !isBuiltin(t.group_by);
+    const name = isNew
+      ? nameInput(row)
+      : el("a.bv-link.bv-card-name", { role: "link", tabindex: "0", title: row.path + " (Ctrl+click: other pane)", onclick: (e) => openNote(row.path, e), onkeydown: (e) => { if (e.key === "Enter") openNote(row.path, e); } }, row.name);
+    const c = el("div.bv-card", { "data-path": row.path, draggable: movable ? "true" : null }, name, chips.length ? el("div.bv-chips", {}, ...chips) : null);
+    c.addEventListener("dragstart", (e) => {
+      drag = { kind: "card", path: row.path, from };
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", row.path);
+      requestAnimationFrame(() => c.classList.add("dragging"));
+    });
+    c.addEventListener("dragend", endDrag);
+    return c;
+  }
+
+  function fieldChip(f, v) {
+    if (v === undefined || v === null || v === "" || (Array.isArray(v) && !v.length) || v === false) return null;
+    if (v === true) return el("span.bv-fchip.bv-fbool", { title: labelOf(f) }, el("span", { html: icon("check", 11, "", 2.4) }), labelOf(f));
+    if (Array.isArray(v)) return el("span.bv-fchip", { title: labelOf(f) }, ...v.map((x) => el("span.bv-pill", {}, String(x))));
+    const text = f === "file.mtime" ? formatTime(v) : String(v);
+    return el("span.bv-fchip", { title: labelOf(f) }, el("span.bv-fk", {}, labelOf(f) + ":"), text);
+  }
+
+  /** The front matter a new card gets: the group field set to the column's value. */
+  function presetFor(c) {
+    const g = tab().group_by;
+    if (!c || !g || isBuiltin(g)) return undefined;
+    return { [g]: columnKind(g) === "list" ? [c.raw] : c.raw };
+  }
+
+  function reorderColumn(value, target, after) {
+    const t = tab();
+    const order = boardGroups().cols.map((c) => c.text).filter((x) => x !== value);
+    const at = order.indexOf(target);
+    if (at < 0) return;
+    order.splice(after ? at + 1 : at, 0, value);
+    if (JSON.stringify(order) === JSON.stringify(boardGroups().cols.map((c) => c.text))) return;
+    t.columns_order = order;
+    saveSoon();
+    render();
+  }
+
+  /** Moves a card: the group field of the note becomes the column's value (a list field: that one value is replaced). */
+  async function moveCard(p, fromText, toCol) {
+    const t = tab();
+    const g = t.group_by;
+    const toText = toCol ? toCol.text : null;
+    if (!g || fromText === toText) return;
+    const row = data && data.rows.find((r) => r.path === p);
+    if (!row) return;
+    const old = row.values[g];
+    const isList = Array.isArray(old) || columnKind(g) === "list";
+    let next;
+    if (isList) {
+      const items = Array.isArray(old) ? [...old] : [];
+      const i = fromText === null ? -1 : items.findIndex((x) => String(x) === fromText);
+      if (toText !== null && items.some((x) => String(x) === toText)) { if (i >= 0) items.splice(i, 1); }
+      else if (i >= 0) { if (toText === null) items.splice(i, 1); else items[i] = toCol.raw; }
+      else if (toText !== null) items.push(toCol.raw);
+      next = items.length ? items : undefined;
+    } else {
+      next = toCol ? toCol.raw : undefined;
+    }
+    if (next === undefined) delete row.values[g]; else row.values[g] = next;
+    render();
+    const undo = () => { if (old === undefined) delete row.values[g]; else row.values[g] = old; render(); };
+    try {
+      await flushPath(row.path);
+      const base = openMtime(row.path) ?? row.mtime;
+      const res = next === undefined
+        ? await request("note.remove_field", { path: row.path, key: g, base_mtime: base })
+        : await request("note.set_field", { path: row.path, key: g, value: next, base_mtime: base });
+      if (res.conflict) {
+        undo();
+        toast(`“${row.name}” changed on disk. The board shows what it holds now; move the card again.`, "warn");
+      } else {
+        row.mtime = res.mtime;
+      }
+    } catch (e) {
+      undo();
+      toast(`Could not move “${row.name}”: ${e.message}`);
+    }
+    refresh();
+  }
+
+  /** The "Board" panel: the field to group by, the fields shown on a card and how the cards are sorted. */
+  function openBoardSettings(anchor) {
+    openPopover(anchor, "Board settings", () => {
+      const t = tab();
+      const keys = scalarKeys();
+      if (t.group_by && !keys.includes(t.group_by)) keys.push(t.group_by);
+      const groupSel = el("select.bv-in", { "aria-label": "Group by" }, el("option", { value: "" }, "(choose a field)"), ...keys.map((k) => el("option", { value: k }, k)));
+      groupSel.value = t.group_by;
+      groupSel.addEventListener("change", () => { t.group_by = groupSel.value; t.columns_order = []; changed(); draw(); });
+      const sortKeys = ["file.name", "file.mtime", ...keys];
+      const sortSel = el("select.bv-in", { "aria-label": "Sort cards by" }, el("option", { value: "" }, "(none)"), ...sortKeys.map((k) => el("option", { value: k }, labelOf(k))));
+      const dirSel = el("select.bv-in", { "aria-label": "Sort direction" }, el("option", { value: "asc" }, "ascending"), el("option", { value: "desc" }, "descending"));
+      sortSel.value = t.sort[0] ? t.sort[0].key : "";
+      dirSel.value = t.sort[0] ? t.sort[0].dir : "asc";
+      const sortChanged = () => { t.sort = sortSel.value ? [{ key: sortSel.value, dir: dirSel.value }] : []; changed(); };
+      sortSel.addEventListener("change", sortChanged);
+      dirSel.addEventListener("change", sortChanged);
+      const list = el("div.bv-cols");
+      function draw() {
+        const fields = [...new Set([...keys, "file.tags", "file.mtime"])].filter((k) => k !== t.group_by);
+        list.replaceChildren(...fields.map((k) => {
+          const box = el("input", { type: "checkbox", "data-key": k });
+          box.checked = t.card_fields.includes(k);
+          box.addEventListener("change", () => {
+            if (box.checked) t.card_fields.push(k); else t.card_fields = t.card_fields.filter((x) => x !== k);
+            changed();
+          });
+          return el("label.bv-col", {}, box, el("span.bv-col-name", {}, labelOf(k)), isBuiltin(k) ? el("span.bv-col-tag", {}, "built-in") : null);
+        }));
+      }
+      draw();
+      return el("div.bv-pop-body", {},
+        el("label.bv-lab", {}, "Group by", groupSel),
+        el("label.bv-lab", {}, "Sort cards", el("div.bv-pop-row", {}, sortSel, dirSel)),
+        el("div.bv-lab", {}, "Fields on the cards"), list);
+    });
+  }
+
   // ---- sorting, moving and hiding columns --------------------------------------------------------------------------
 
   function sortBy(col, additive) {
-    const i = view.sort.findIndex((s) => s.key === col);
+    const i = tab().sort.findIndex((s) => s.key === col);
     if (additive) {
-      if (i < 0) view.sort.push({ key: col, dir: "asc" });
-      else if (view.sort[i].dir === "asc") view.sort[i].dir = "desc";
-      else view.sort.splice(i, 1);
-    } else if (i >= 0 && view.sort.length === 1) {
-      if (view.sort[0].dir === "asc") view.sort[0].dir = "desc";
-      else view.sort = [];
+      if (i < 0) tab().sort.push({ key: col, dir: "asc" });
+      else if (tab().sort[i].dir === "asc") tab().sort[i].dir = "desc";
+      else tab().sort.splice(i, 1);
+    } else if (i >= 0 && tab().sort.length === 1) {
+      if (tab().sort[0].dir === "asc") tab().sort[0].dir = "desc";
+      else tab().sort = [];
     } else {
-      view.sort = [{ key: col, dir: "asc" }];
+      tab().sort = [{ key: col, dir: "asc" }];
     }
     changed();
   }
 
   function headerMenu(e, col, i) {
-    const cols = view.columns;
+    const cols = tab().columns;
     menuAt(e, [
-      { label: "Sort ascending", run: () => { view.sort = [{ key: col, dir: "asc" }]; changed(); } },
-      { label: "Sort descending", run: () => { view.sort = [{ key: col, dir: "desc" }]; changed(); } },
-      { label: "Add as second sort", disabled: !view.sort.length || view.sort.some((s) => s.key === col), run: () => { view.sort.push({ key: col, dir: "asc" }); changed(); } },
-      { label: "Remove sorting", disabled: !view.sort.length, run: () => { view.sort = []; changed(); } },
+      { label: "Sort ascending", run: () => { tab().sort = [{ key: col, dir: "asc" }]; changed(); } },
+      { label: "Sort descending", run: () => { tab().sort = [{ key: col, dir: "desc" }]; changed(); } },
+      { label: "Add as second sort", disabled: !tab().sort.length || tab().sort.some((s) => s.key === col), run: () => { tab().sort.push({ key: col, dir: "asc" }); changed(); } },
+      { label: "Remove sorting", disabled: !tab().sort.length, run: () => { tab().sort = []; changed(); } },
       { sep: true },
       { label: "Move left", disabled: i === 0, run: () => { [cols[i - 1], cols[i]] = [cols[i], cols[i - 1]]; changed(); } },
       { label: "Move right", disabled: i === cols.length - 1, run: () => { [cols[i + 1], cols[i]] = [cols[i], cols[i + 1]]; changed(); } },
@@ -473,8 +853,8 @@ export function createBaseView(container, { paneIndex = () => state.focus } = {}
   }
 
   function hideColumn(col) {
-    view.columns = view.columns.filter((c) => c !== col);
-    delete view.widths[col];
+    tab().columns = tab().columns.filter((c) => c !== col);
+    delete tab().widths[col];
   }
 
   function startResize(e, col, th) {
@@ -484,14 +864,14 @@ export function createBaseView(container, { paneIndex = () => state.focus } = {}
     const grip = e.currentTarget;
     grip.setPointerCapture(e.pointerId);
     const startX = e.clientX;
-    const start = widthOf(view, col);
-    const colEl = scroll.querySelectorAll("col")[view.columns.indexOf(col)];
+    const start = widthOf(tab(), col);
+    const colEl = scroll.querySelectorAll("col")[tab().columns.indexOf(col)];
     const table = scroll.querySelector("table");
     const move = (ev) => {
       const w = Math.max(MIN_W, Math.round(start + ev.clientX - startX));
-      view.widths[col] = w;
+      tab().widths[col] = w;
       if (colEl) colEl.style.width = w + "px";
-      if (table) table.style.width = view.columns.reduce((n, c) => n + widthOf(view, c), 0) + "px";
+      if (table) table.style.width = tab().columns.reduce((n, c) => n + widthOf(tab(), c), 0) + "px";
     };
     const end = () => {
       grip.removeEventListener("pointermove", move);
@@ -538,7 +918,7 @@ export function createBaseView(container, { paneIndex = () => state.focus } = {}
 
   function allKeys() {
     const out = [...(data ? data.keys : [])];
-    for (const c of view.columns) if (!isBuiltin(c) && !out.includes(c)) out.push(c);
+    for (const c of tab().columns || []) if (!isBuiltin(c) && !out.includes(c)) out.push(c);
     return out;
   }
 
@@ -608,13 +988,13 @@ export function createBaseView(container, { paneIndex = () => state.focus } = {}
         const q = filter.value.trim().toLowerCase();
         const keys = [...new Set([...BUILTINS, ...allKeys()])].filter((k) => !q || k.toLowerCase().includes(q) || labelOf(k).toLowerCase().includes(q));
         list.replaceChildren(...keys.map((k) => {
-          const on_ = view.columns.includes(k);
+          const on_ = tab().columns.includes(k);
           const box = el("input", { type: "checkbox", "data-key": k });
           box.checked = on_;
           const row = el("label.bv-col", {}, box, el("span.bv-col-name", {}, labelOf(k)), isBuiltin(k) ? el("span.bv-col-tag", {}, "built-in") : null);
           box.addEventListener("change", () => {
-            if (box.checked) view.columns.push(k);
-            else if (view.columns.length > 1) hideColumn(k);
+            if (box.checked) tab().columns.push(k);
+            else if (tab().columns.length > 1) hideColumn(k);
             else { box.checked = true; return; }
             changed();
           });

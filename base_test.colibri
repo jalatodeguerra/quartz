@@ -209,3 +209,66 @@ test "a new row starts with the fields its conditions ask for" {
     )
     assert_eq(base.new_row_text(view("{{}}")), "")
 }
+
+test "a file without views is one table view; the old form is written back unchanged" {
+    let v = view(
+        r"""{"folder": "Projects", "columns": ["file.name", "due"], "sort": ["due"], "widths": {"due": 90}}""",
+    )
+    assert(v.views.is_empty())
+    assert_eq(v.columns, ["file.name", "due"])
+    let text = base.encode(v).expect("encode")
+    assert(!text.contains("views"))
+    assert(!text.contains("active_view"))
+    assert(text.contains("\"columns\""))
+}
+
+test "views are read, defaulted and written; the top-level columns are left out" {
+    let v = view(
+        r"""{"folder": "P", "filters": ["a = b"], "views": [{"name": "T", "type": "table", "columns": ["file.name", "x"], "sort": ["-x"], "widths": {"x": 99}}, {"type": "board", "group_by": " status ", "card_fields": ["due", "due", "p"], "columns_order": ["idea", "done"], "sort": ["p"]}, 5, {"name": "Other"}], "active_view": "Board"}""",
+    )
+    assert_eq(v.views.len(), 3)
+    assert_eq(v.views[0].kind, "table")
+    assert_eq(v.views[0].columns, ["file.name", "x"])
+    assert(v.views[0].sort[0].desc)
+    assert_eq(v.views[0].widths["x"], 99)
+    assert_eq(v.views[1].name, "Board")
+    assert_eq(v.views[1].kind, "board")
+    assert_eq(v.views[1].group_by, "status")
+    assert_eq(v.views[1].card_fields, ["due", "p"])
+    assert_eq(v.views[1].columns_order, ["idea", "done"])
+    assert_eq(v.views[2].kind, "table")
+    assert_eq(v.views[2].columns, ["file.name"])
+    assert_eq(v.active_view, "Board")
+    assert_eq(v.filters, ["a = b"])
+    let text = base.encode(v).expect("encode")
+    let back = view(text)
+    assert_eq(back.views.len(), 3)
+    assert_eq(back.views[1].group_by, "status")
+    assert_eq(back.views[1].columns_order, ["idea", "done"])
+    assert_eq(back.views[0].widths["x"], 99)
+    assert_eq(back.active_view, "Board")
+    assert_eq(back.filters, ["a = b"])
+    let doc = json.parse(text).expect("json")
+    assert((doc.get("columns") or json.Value.null()).is_null())
+    assert((doc.get("sort") or json.Value.null()).is_null())
+}
+
+test "an unknown active view falls back to the first; a board needs no columns" {
+    let v = view(
+        r"""{"views": [{"name": "B", "type": "board", "group_by": "s"}], "active_view": "nope"}""",
+    )
+    assert_eq(v.active_view, "B")
+    let text = base.encode(v).expect("encode")
+    assert(!text.contains("\"columns\""))
+    assert(!text.contains("columns_order"))
+}
+
+test "new_row_text_with presets fields and they win over a condition" {
+    let v = view(r"""{"filters": ["status = idea", "kind = x"]}""")
+    let f = Map[str, json.Value]()
+    f["status"] = json.Value.str("in progress")
+    let t = base.new_row_text_with(v, f)
+    assert(t.contains("status: in progress"))
+    assert(!t.contains("status: idea"))
+    assert(t.contains("kind: x"))
+}

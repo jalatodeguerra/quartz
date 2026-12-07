@@ -11,6 +11,19 @@
 //       "widths": {"status": 120}                  column widths in pixels; optional
 //     }
 //
+// A file can hold several views of the same notes. `folder`, `tag` and `filters` stay shared at the top; `views`
+// holds the rest of each view, and `active_view` names the one shown:
+//
+//     "views": [
+//       {"name": "Table", "type": "table", "columns": ["file.name", "status"], "sort": [...], "widths": {...}},
+//       {"name": "Board", "type": "board", "group_by": "status", "card_fields": ["priority", "due"],
+//        "columns_order": ["idea", "active", "done"], "sort": [...]}
+//     ],
+//     "active_view": "Board"
+//
+// A file without `views` is the old form: its top-level `columns`, `sort` and `widths` are the one table view.
+// The new form is written only once `views` is not empty (then the top-level `columns`, `sort` and `widths` are left out).
+//
 // A filter is a text `KEY OP VALUE` with one of the operators `=` `!=` `<` `<=` `>` `>=` `contains`, or
 // `KEY exists` / `KEY missing`. Keys are front matter keys (case does not matter) or the built-ins
 // `file.name`, `file.folder`, `file.path`, `file.mtime` (seconds since 1970) and `file.tags`. Comparing
@@ -38,6 +51,18 @@ pub struct Sort {
     desc: bool
 }
 
+/// One of the views of a file: a table (columns, sort, widths) or a board (group_by, card_fields, columns_order, sort).
+pub struct Tab {
+    name: str
+    kind: str
+    columns: List[str]
+    sort: List[Sort]
+    widths: Map[str, int]
+    group_by: str
+    card_fields: List[str]
+    columns_order: List[str]
+}
+
 /// A saved view.
 pub struct View {
     name: str
@@ -47,6 +72,8 @@ pub struct View {
     columns: List[str]
     sort: List[Sort]
     widths: Map[str, int]
+    views: List[Tab]
+    active_view: str
 }
 
 /// One condition, read from its text.
@@ -65,6 +92,21 @@ pub fn new_view(name: str, folder: str) -> View {
         columns: ["file.name"],
         sort: [],
         widths: Map[str, int](),
+        views: [],
+        active_view: "",
+    }
+}
+
+pub fn new_tab(name: str, kind: str) -> Tab {
+    return Tab {
+        name: name,
+        kind: kind,
+        columns: ["file.name"],
+        sort: [],
+        widths: Map[str, int](),
+        group_by: "",
+        card_fields: [],
+        columns_order: [],
     }
 }
 
@@ -139,20 +181,105 @@ pub fn parse_view(text: str, name: str, folder: str) -> Result[View] {
     v.filters = str_list(doc, "filters")
     let cols = str_list(doc, "columns")
     v.columns = if cols.is_empty() { ["file.name"] } else { cols }
+    v.sort = sorts_of(doc)
+    v.widths = widths_of(doc)
+    for item in (doc.get("views") or json.Value.null()).as_list() or [] {
+        if item.kind() != "map" {
+            continue
+        }
+        let kind = str_field(item, "type").to_lower()
+        let mut t = new_tab(
+            str_field(item, "name").trim(),
+            if kind == "board" { "board" } else { "table" },
+        )
+        if t.name == "" {
+            t.name = if t.kind == "board" { "Board" } else { "Table" }
+        }
+        let tcols = str_list(item, "columns")
+        t.columns = if tcols.is_empty() { ["file.name"] } else { tcols }
+        t.sort = sorts_of(item)
+        t.widths = widths_of(item)
+        t.group_by = str_field(item, "group_by").trim()
+        t.card_fields = str_list(item, "card_fields")
+        t.columns_order = str_list(item, "columns_order")
+        v.views.push(t)
+    }
+    v.active_view = str_field(doc, "active_view").trim()
+    if !v.views.is_empty() && !v.views.any(fn(t) => t.name == v.active_view) {
+        v.active_view = v.views[0].name
+    }
+    return ok(v)
+}
+
+fn sorts_of(doc: json.Value) -> List[Sort] {
+    let out: List[Sort] = []
     for item in (doc.get("sort") or json.Value.null()).as_list() or [] {
         if let some(s) = sort_of(item) {
-            v.sort.push(s)
+            out.push(s)
         }
     }
+    return out
+}
+
+fn widths_of(doc: json.Value) -> Map[str, int] {
+    let out = Map[str, int]()
     if let some(w) = doc.get("widths") {
         for k in w.keys() {
             let n = (w.get(k) or json.Value.null()).as_int() or continue
             if n >= 30 && n <= 2000 {
-                v.widths[k] = n
+                out[k] = n
             }
         }
     }
-    return ok(v)
+    return out
+}
+
+fn strs_value(items: List[str]) -> json.Value {
+    return json.Value.list(items.map(fn(c) => json.Value.str(c)))
+}
+
+fn sort_value(sort: List[Sort]) -> json.Value {
+    return json.Value.list(
+        sort.map(
+            fn(s) {
+                let e = Map[str, json.Value]()
+                e["key"] = json.Value.str(s.key)
+                e["dir"] = json.Value.str(if s.desc { "desc" } else { "asc" })
+                return json.Value.map(e)
+            },
+        ),
+    )
+}
+
+fn widths_value(widths: Map[str, int]) -> json.Value {
+    let w = Map[str, json.Value]()
+    for (k, n) in widths {
+        w[k] = json.Value.int(n)
+    }
+    return json.Value.map(w)
+}
+
+fn tab_value(t: Tab) -> json.Value {
+    let m = Map[str, json.Value]()
+    m["name"] = json.Value.str(t.name)
+    m["type"] = json.Value.str(t.kind)
+    if t.kind == "board" {
+        m["group_by"] = json.Value.str(t.group_by)
+        m["card_fields"] = strs_value(t.card_fields)
+        if !t.columns_order.is_empty() {
+            m["columns_order"] = strs_value(t.columns_order)
+        }
+        if !t.sort.is_empty() {
+            m["sort"] = sort_value(t.sort)
+        }
+    } else {
+        m["columns"] = strs_value(t.columns)
+        m["sort"] = sort_value(t.sort)
+        if !t.widths.is_empty() {
+            m["widths"] = widths_value(t.widths)
+        }
+    }
+    return json.Value.map(m)
 }
 
 /// The view as the page sees it, and as the file holds it.
@@ -166,23 +293,15 @@ pub fn view_value(v: View) -> json.Value {
         m["tag"] = json.Value.str(v.tag)
     }
     m["filters"] = json.Value.list(v.filters.map(fn(f) => json.Value.str(f)))
-    m["columns"] = json.Value.list(v.columns.map(fn(c) => json.Value.str(c)))
-    m["sort"] = json.Value.list(
-        v.sort.map(
-            fn(s) {
-                let e = Map[str, json.Value]()
-                e["key"] = json.Value.str(s.key)
-                e["dir"] = json.Value.str(if s.desc { "desc" } else { "asc" })
-                return json.Value.map(e)
-            },
-        ),
-    )
-    if !v.widths.is_empty() {
-        let w = Map[str, json.Value]()
-        for (k, n) in v.widths {
-            w[k] = json.Value.int(n)
+    if v.views.is_empty() {
+        m["columns"] = strs_value(v.columns)
+        m["sort"] = sort_value(v.sort)
+        if !v.widths.is_empty() {
+            m["widths"] = widths_value(v.widths)
         }
-        m["widths"] = json.Value.map(w)
+    } else {
+        m["views"] = json.Value.list(v.views.map(fn(t) => tab_value(t)))
+        m["active_view"] = json.Value.str(v.active_view)
     }
     return json.Value.map(m)
 }
@@ -624,8 +743,20 @@ pub fn default_columns(st: search.Store, folder: str) -> List[str] {
 
 /// The text of a new note for a row of `v`: the front matter that makes it match (`key = value` conditions and the tag).
 pub fn new_row_text(v: View) -> str {
+    return new_row_text_with(v, Map[str, json.Value]())
+}
+
+/// The same with preset fields (`fields`, key to value) written first; a condition on the same key does not override them.
+pub fn new_row_text_with(v: View, fields: Map[str, json.Value]) -> str {
     let mut text = ""
     let seen: List[str] = []
+    for (k, value) in fields {
+        if k.starts_with("file.") || k.trim() == "" {
+            continue
+        }
+        seen.push(k.to_lower())
+        text = frontmatter.set_field(text, k, value) or text
+    }
     for t in v.filters {
         let f = parse_filter(t) or continue
         if f.op != "=" || f.key.starts_with("file.") || seen.contains(f.key.to_lower()) {

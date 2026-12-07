@@ -598,3 +598,40 @@ button.hover-title:hover { background: var(--hover); color: var(--acc); }
 .bv-col input { accent-color: var(--acc); margin: 0; }
 .bv-col-name { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bv-col-tag { font-size: 10.5px; color: var(--faint); }
+
+/* Views of a database: the tabs above the table and the board (kanban) */
+.bv-tabs { flex: 0 0 auto; display: flex; align-items: center; gap: 2px; padding: 0 12px; }
+.bv-tab { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 6px; color: var(--muted); font-size: 12.5px; white-space: nowrap; }
+.bv-tab:hover { background: var(--hover); color: var(--text); }
+.bv-tab[aria-selected="true"] { background: var(--acc-soft); color: var(--acc); font-weight: 600; }
+.bv-tab-add { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 6px; color: var(--faint); }
+.bv-tab-add:hover { background: var(--hover); color: var(--text); }
+.bv-tab-edit { width: 110px; height: 26px; padding: 0 8px; border: 1px solid var(--acc); border-radius: 6px; background: var(--input); color: var(--text); font-size: 12.5px; outline: none; }
+.bv-lab { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: var(--muted); }
+.bv-lab .bv-in { color: var(--text); }
+.is-board .bv-scroll { overflow-x: auto; overflow-y: hidden; display: flex; }
+.bv-board { display: flex; align-items: stretch; gap: 12px; padding: 14px 16px; min-width: min-content; height: 100%; box-sizing: border-box; }
+.bv-column { position: relative; flex: 0 0 264px; display: flex; flex-direction: column; min-height: 0; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); }
+.bv-column.over { border-color: var(--acc); background: var(--acc-soft); }
+.bv-column.dragging { opacity: 0.45; }
+.bv-column.drop-before::before, .bv-column.drop-after::after { content: ""; position: absolute; top: 0; bottom: 0; width: 3px; border-radius: 2px; background: var(--acc); }
+.bv-column.drop-before::before { left: -8px; }
+.bv-column.drop-after::after { right: -8px; }
+.bv-none { background: transparent; border-style: dashed; }
+.bv-col-head { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px; cursor: grab; user-select: none; }
+.bv-col-title { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 600; color: var(--soft); text-transform: capitalize; }
+.bv-none .bv-col-title { color: var(--muted); font-weight: 500; text-transform: none; }
+.bv-col-count { font-size: 11.5px; color: var(--faint); font-variant-numeric: tabular-nums; }
+.bv-cards { flex: 1 1 auto; min-height: 40px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 2px 8px 8px; }
+.bv-card { display: flex; flex-direction: column; gap: 7px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); cursor: grab; }
+.bv-card:hover { border-color: var(--thumb-h); }
+.bv-card.dragging { opacity: 0.5; box-shadow: var(--shadow); }
+.bv-card-name { font-size: 13px; font-weight: 500; cursor: pointer; overflow-wrap: anywhere; }
+.bv-card .bv-edit { height: 24px; min-height: 24px; padding: 0 6px; border: 1px solid var(--acc); border-radius: 5px; background: var(--input); }
+.bv-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.bv-fchip { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px; border-radius: 10px; background: var(--hover); color: var(--soft); font-size: 11.5px; }
+.bv-fk { color: var(--faint); }
+.bv-fbool { color: var(--acc); background: var(--acc-soft); }
+.bv-fbool svg { display: block; }
+.bv-card-add { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; height: 30px; margin: 0 6px 6px; padding: 0 8px; border-radius: 6px; color: var(--faint); font-size: 12px; }
+.bv-card-add:hover { background: var(--hover); color: var(--text); }
