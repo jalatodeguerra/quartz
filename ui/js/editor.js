@@ -60,6 +60,8 @@ let view = null; // the focused pane's EditorView
 let bar;
 let openSwitcherFn = () => {};
 const knownEds = new Set(); // every pane's editor parts (pane.ed), see buildEd
+const cardEds = new Set(); // the live note cards of canvases (attachNoteCard): a view on an entry, like a pane's, without a pane
+const allEds = () => [...knownEds, ...cardEds];
 const MIRROR = "mirror"; // the userEvent of a change mirrored from the other pane's view
 const lineNumbersSlot = new Compartment();
 const previewSlot = new Compartment();
@@ -72,7 +74,7 @@ let applyingExternal = false; // true while we replace the document with disk te
 const lineNumberExt = () => (state.settings.show_line_numbers ? lineNumbers() : []);
 
 function makeEntry(path, text, mtime) {
-  const entry = { path, st: null, mtime, diskText: text, dirty: false, rev: 0, timer: null, chain: Promise.resolve(), status: "Saved", scroll: 0 };
+  const entry = { path, st: null, mtime, diskText: text, dirty: false, rev: 0, timer: null, chain: Promise.resolve(), status: "Saved", scroll: 0, cards: 0 };
   if (isColibriFile(path)) {
     // A script: Colibri source, edited as code (highlighting, completions from the language server, squiggles for errors).
     entry.st = EditorState.create({
@@ -457,7 +459,7 @@ function syncAlias() {
 
 /** The panes whose view shows this entry (none, one, or both). */
 function edsShowing(entry) {
-  return [...knownEds].filter((ed) => ed.shown === entry);
+  return allEds().filter((ed) => ed.shown === entry);
 }
 
 /** Builds the parts of a pane: crumbs, the editor, the image viewer and the two messages. */
@@ -531,7 +533,7 @@ function mirror(ed, trs) {
   if (!entry) return;
   for (const tr of trs) {
     if (!tr.docChanged || tr.isUserEvent(MIRROR)) continue;
-    for (const other of knownEds) {
+    for (const other of allEds()) {
       if (other === ed || other.shown !== entry) continue;
       const v = other.view;
       const ann = [Transaction.addToHistory.of(false)];
@@ -570,7 +572,7 @@ function applySettings() {
   const mode = state.settings.live_preview !== false;
   if (applied.lineNumbers !== !!state.settings.show_line_numbers || applied.live !== mode) {
     applied = { lineNumbers: !!state.settings.show_line_numbers, live: mode };
-    for (const ed of knownEds) if (ed.shown || ed === focusedEd()) ed.view.dispatch({ effects: effects() });
+    for (const ed of allEds()) if (ed.shown || ed === focusedEd()) ed.view.dispatch({ effects: effects() });
   }
   renderStatus();
 }
@@ -578,14 +580,14 @@ let applied = {};
 
 /** Decorations that depend on the vault tree (wikilinks, pictures) look again. */
 function refreshView() {
-  for (const ed of knownEds) if (ed.shown) ed.view.dispatch({ effects: refreshPreview.of(null) });
+  for (const ed of allEds()) if (ed.shown) ed.view.dispatch({ effects: refreshPreview.of(null) });
 }
 
 /** A tab was closed: save what is unsaved, then forget the note. */
 function prune() {
   const open = openPaths();
   for (const [path, entry] of [...docs]) {
-    if (open.has(path)) continue;
+    if (open.has(path) || entry.cards > 0) continue;
     docs.delete(path);
     if (entry.dirty || entry.timer) {
       const p = save(entry);
@@ -682,11 +684,8 @@ async function showPane(ed) {
   let entry = docs.get(path);
   if (!entry) {
     try {
-      if (closing.has(path)) await closing.get(path); // a save of this very note is still running
-      const note = await request("note.read", { path });
+      entry = await loadEntry(path);
       if (mine !== ed.token) return;
-      entry = docs.get(path) || makeEntry(path, note.text, note.mtime);
-      docs.set(path, entry);
     } catch (e) {
       if (mine !== ed.token) return;
       ed.msg.replaceChildren(el("span", {}, "Can't show this file."), el("span", {}, e.message));
@@ -705,6 +704,52 @@ async function showPane(ed) {
   if (focused()) notifyEditor("shown");
   if (focused() && !isModalOpen()) ed.view.focus();
   applyReveal();
+}
+
+/** The text of a note as the editor has it (unsaved edits included), or null when the note is not open. */
+export function openText(path) {
+  const entry = docs.get(path);
+  return entry ? entry.st.doc.toString() : null;
+}
+
+/** The entry of a note (made, from the disk, when the note is not open yet). */
+async function loadEntry(path) {
+  let entry = docs.get(path);
+  if (entry) return entry;
+  if (closing.has(path)) await closing.get(path); // a save of this very note is still running
+  const note = await request("note.read", { path });
+  entry = docs.get(path) || makeEntry(path, note.text, note.mtime);
+  docs.set(path, entry);
+  return entry;
+}
+
+/**
+ * A live note card of a canvas: a real editor view (live preview, the same extensions) on the note's entry, so that the note
+ * open in a tab and on a canvas are one document (edits are mirrored, one dirty flag, one save, conflicts as usual).
+ * Returns { view, detach() }; `subpath` ("#Heading" or "#^block") scrolls the view there.
+ */
+export async function attachNoteCard(path, parent, { subpath = "", gone = () => false } = {}) {
+  const entry = await loadEntry(path);
+  if (gone() || !parent.isConnected) return null;
+  entry.cards++;
+  const ed = { pane: null, shown: entry, view: null, card: true };
+  ed.view = new EditorView({ state: entry.st, parent, dispatchTransactions: (trs, v) => { v.update(trs); mirror(ed, trs); } });
+  cardEds.add(ed);
+  ed.view.dispatch({ effects: refreshPreview.of(null) });
+  if (subpath) {
+    const target = subpath.startsWith("#^") ? findBlock(ed.view.state, subpath.slice(2)) : findHeading(ed.view.state, subpath.replace(/^#/, ""));
+    const pos = target && typeof target === "object" ? target.from : target;
+    if (typeof pos === "number") ed.view.dispatch({ effects: EditorView.scrollIntoView(pos, { y: "start" }) });
+  }
+  return {
+    view: ed.view,
+    detach() {
+      if (!cardEds.delete(ed)) return;
+      entry.cards--;
+      ed.view.destroy();
+      prune();
+    },
+  };
 }
 
 // ---- status bar ------------------------------------------------------------------------------------

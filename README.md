@@ -118,10 +118,37 @@ also opens in other apps; fields Quartz does not know are kept when it saves. *N
   Pasting an address makes a link card; *Add group* draws a labelled rectangle that moves the cards inside it.
 - Click, Shift+click or Shift+drag to select; drag to move (snaps to the grid, Alt turns that off), drag the handles to
   resize, Delete, Ctrl+D, the colour palette, Ctrl+Z / Ctrl+Shift+Z.
+- **Live cards.** A note card is the real live-preview editor on the note: read-only until you double-click it (or press
+  Enter), then you type in place; Esc (or a click outside) leaves. It shares the document of the editor tabs, so a note
+  open in a tab and on a canvas stay in sync and save, show as unsaved and resolve conflicts like any other view of the
+  note. `#Heading` (or `#^block`) on the card scrolls to that section. Editors exist only for cards in view at a zoom of
+  50% or more, at most 12 at a time; everything else shows the static preview (editors are also not used inside a canvas
+  embedded in a note). Use *Open* in the card's menu, Ctrl+click or double-click the title bar to open the note.
+- **Other cards** (all stored as JSON Canvas `file` nodes, so other apps show them as plain file cards): a `.base` file is
+  the database, live (table or board; `#Board` picks the view); a note with `"quartz": {"kind": "graph", "depth": 1}` is
+  the local graph of that note (depth slider on the card, or *Graph depth* in its menu); a `.canvas` file is a thumbnail of
+  that canvas (double-click opens it). The toolbar *Add* menu (plus) adds them; dragging a `.base` or `.canvas` from the
+  tree works too.
+- **Layout.** The grid button (or `G`) turns snapping on and off; the choice is kept per canvas in the file's top-level
+  `quartz` field (`{"quartz": {"snap": false}}`, absent when on). Smart guides (pink lines) show while dragging a card
+  near the edges or centres of others and pull it into line; Alt turns guides and snapping off for the drag. The layout
+  button, the context menu and the keys do the rest, for the selected cards:
+
+  | Command | Keys |
+  | --- | --- |
+  | Align left / centre / right | `Alt+Shift+L` / `C` / `R` |
+  | Align top / middle / bottom | `Alt+Shift+T` / `M` / `B` |
+  | Distribute horizontally / vertically (3 or more) | `Alt+Shift+H` / `V` |
+  | Tidy up: a neat grid in reading order from the top left | `Alt+Shift+G` |
+  | Auto-layout, layers along the edges, left to right / top to bottom (the selection, else all cards) | `Alt+Shift+Y` / `U` |
+
+  A group moves with the cards inside it; auto-layout treats a group and its cards as one box, so cards stay inside their
+  group (the arrangement inside a group is not changed). Tidy up and auto-layout glide to the new places, and each
+  command is one undo step.
 - Drag from a dot on the side of a card to another card to connect them; double-click an edge to name it.
 - Saved after a short pause (`canvas.read`, `canvas.write` with `base_mtime`, `canvas.create`); a change on disk
-  reloads the canvas. `sample-vault/Ideas.canvas` is an example. Limitation: an image used only on a canvas still shows
-  as an unused attachment in the health report.
+  reloads the canvas. `sample-vault/Ideas.canvas` is an example. Limitations: an image used only on a canvas still shows
+  as an unused attachment in the health report; the static preview of a note card is plain markdown, not live preview.
 
 ## Embedding a database or a canvas in a note
 

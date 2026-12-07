@@ -49,8 +49,8 @@ export function highlight(text, positions) {
   return out;
 }
 
-function search(query) {
-  const files = [...state.files.values()].filter((n) => n.kind === "file" && !n.virtual);
+function search(query, accept = null) {
+  const files = [...state.files.values()].filter((n) => n.kind === "file" && !n.virtual && (!accept || accept(n)));
   const q = query.trim();
   if (!q) {
     return files.sort((a, b) => a.path.toLowerCase().localeCompare(b.path.toLowerCase())).slice(0, 60).map((node) => ({ node, titlePos: [], pathPos: [] }));
@@ -70,8 +70,8 @@ function search(query) {
   return hits.sort((a, b) => b.score - a.score).slice(0, 60);
 }
 
-/** The quick switcher. With `onPick(path)` it picks a file for the caller instead of opening it (`placeholder` words the prompt). */
-export function openSwitcher({ onPick, placeholder } = {}) {
+/** The quick switcher. With `onPick(path)` it picks a file for the caller instead of opening it (`placeholder` words the prompt, `accept(node)` limits the files). */
+export function openSwitcher({ onPick, placeholder, accept } = {}) {
   openModal("switcher", { top: true }, (close) => {
     let results = [];
     let sel = 0;
@@ -108,7 +108,7 @@ export function openSwitcher({ onPick, placeholder } = {}) {
       if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: "nearest" });
     }
 
-    input.addEventListener("input", () => { results = search(input.value); sel = 0; render(); });
+    input.addEventListener("input", () => { results = search(input.value, accept); sel = 0; render(); });
     input.addEventListener("keydown", (e) => {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
@@ -121,7 +121,7 @@ export function openSwitcher({ onPick, placeholder } = {}) {
       }
     });
 
-    results = search("");
+    results = search("", accept);
     render();
     return el("div.dialog.switcher", { role: "dialog", "aria-label": "Quick switcher" },
       el("div.switcher-top", {}, input, el("button.esc", { onclick: close, "aria-label": "Close" }, "Esc")),
