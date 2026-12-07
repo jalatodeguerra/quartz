@@ -3,7 +3,7 @@
 // is not part of the text (no selection, undo or find match can reach it). Every pane's view has its own panel element
 // (attach); the widget only hands that element to CodeMirror. The data are the ones of the right panel (links.backlinks,
 // links.unlinked) and are drawn with the same pieces (backlinks.js). It is looked up again when the note shown in a pane
-// changes, when a note is saved and when the backend says the index changed. "backlinks_in_note" turns it off. Whether the
+// changes, when a note is saved and when the backend says the index changed. "backlinks_below_note" turns it off. Whether the
 // two sections are open is remembered per vault (localStorage).
 import { StateField, Decoration, WidgetType, EditorView } from "../vendor/codemirror.js";
 import { state, on } from "./state.js";
@@ -82,7 +82,7 @@ export function syncBacklinks(ed) {
   const p = panels.get(ed.view);
   if (!p) return;
   const path = ed.mode === "doc" && ed.shown ? ed.shown.path : null;
-  const on_ = state.settings.backlinks_in_note !== false && isNote(path) && !!state.vault;
+  const on_ = state.settings.backlinks_below_note === true && isNote(path) && !!state.vault;
   if (!on_) {
     p.token++;
     p.path = null;

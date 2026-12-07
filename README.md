@@ -301,7 +301,7 @@ executable (`colibri build`) takes the program's arguments directly and does not
 - **Following links**: `Ctrl+click` (also on a rendered link in live preview) opens the note, at its `#Heading`
   when it names one, and creates the note when no note is found. A plain click only puts the cursor in the link.
   Right-click offers Open, Open in new tab (a note is open once, so it activates the tab) and Copy link target.
-- **Right panel**: under the outline, *Linked mentions* (the notes that link here, with the line of each link and
+- **Right panel**: under the outline, *Linked mentions* (also below the note text if you turn on "Backlinks below the note") (the notes that link here, with the line of each link and
   the link highlighted; click opens the note at that line) and *Outgoing links*, with counts.
 - **Back and forward**: `Alt+Left` / `Alt+Right`, the mouse's back and forward buttons and the arrows in the title
   bar walk through the notes visited (and the cursor in them). Notes that are gone are skipped; renamed ones follow.
