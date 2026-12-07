@@ -3,7 +3,7 @@
 
 export const state = {
   version: "",
-  settings: { theme: "dark", font_size: 16, open_last_vault: true, readable_line_length: true, show_line_numbers: false, live_preview: true, backlinks_in_note: true, update_links_on_rename: true, code_timeout: 5, code_allow_write: true },
+  settings: { theme: "dark", font_size: 16, open_last_vault: true, readable_line_length: true, show_line_numbers: false, live_preview: true, drag_handles: true, backlinks_in_note: true, update_links_on_rename: true, code_timeout: 5, code_allow_write: true },
   recent: [],
   vault: null, // { path, name }
   tree: [], // [Node]

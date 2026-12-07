@@ -82,7 +82,7 @@ export function createMockBackend(deliver) {
   const params = new URLSearchParams(location.search);
   const selftest = params.has("selftest");
   const log = [];
-  const settings = { theme: "dark", font_size: 16, open_last_vault: true, readable_line_length: true, show_line_numbers: false, live_preview: true, backlinks_in_note: true, update_links_on_rename: true, code_timeout: 5, code_allow_write: true, use_windows_accent: false, close_to_tray: false, capture_hotkey: "Ctrl+Alt+Space", capture_target: "Inbox.md", capture_format: "timestamped" };
+  const settings = { theme: "dark", font_size: 16, open_last_vault: true, readable_line_length: true, show_line_numbers: false, live_preview: true, drag_handles: true, backlinks_in_note: true, update_links_on_rename: true, code_timeout: 5, code_allow_write: true, use_windows_accent: false, close_to_tray: false, capture_hotkey: "Ctrl+Alt+Space", capture_target: "Inbox.md", capture_format: "timestamped" };
   const SETTING_KEYS = Object.keys(settings);
   let recent = [
     { path: "/home/user/Notes", name: "Notes", opened_at: 1796400000, exists: true },

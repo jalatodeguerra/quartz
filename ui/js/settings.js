@@ -44,6 +44,7 @@ const SECTIONS = {
     toggle("readable_line_length", "Readable line length", "Keep lines to about 70 characters wide."),
     toggle("show_line_numbers", "Show line numbers", "Show numbers in the gutter."),
     toggle("live_preview", "Live preview", "Hide markdown symbols until the cursor is on them. Off shows the plain text with coloured syntax."),
+    toggle("drag_handles", "Drag handles", "Show a grip in the margin of the block under the mouse: drag it to move the block, click it for a menu."),
   ],
   "Files and links": () => [
     toggle("open_last_vault", "Open last vault on start", "Skip the welcome screen and reopen the vault you used last."),

@@ -27,6 +27,8 @@ struct Settings {
     show_line_numbers: bool = false
     /// Live preview in the editor (markup hides off the cursor); off means plain source mode.
     live_preview: bool = true
+    /// Show the grips in the editor's margin that drag blocks (and open their menu).
+    drag_handles: bool = true
     /// Show the "Linked mentions" of a note below its text in the editor.
     backlinks_in_note: bool = true
     /// Rewrite the links to a note (and from a moved note) when it is renamed or moved.
@@ -103,6 +105,7 @@ const KEYS = [
     "readable_line_length",
     "show_line_numbers",
     "live_preview",
+    "drag_handles",
     "backlinks_in_note",
     "update_links_on_rename",
     "code_timeout",
@@ -148,6 +151,10 @@ pub fn apply(settings: Settings, key: str, value: json.Value) -> Result[Settings
         s.live_preview = value.as_bool() or return err(
             error("`live_preview` must be true or false"),
         )
+    } else if key == "drag_handles" {
+        s.drag_handles = value.as_bool() or {
+            return err(error("`drag_handles` must be true or false"))
+        }
     } else if key == "backlinks_in_note" {
         s.backlinks_in_note = value.as_bool() or {
             return err(error("`backlinks_in_note` must be true or false"))

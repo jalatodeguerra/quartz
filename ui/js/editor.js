@@ -28,6 +28,7 @@ import { markdownSupport } from "./md-lang.js";
 import { livePreview, sourceLinks, refreshPreview } from "./preview.js";
 import { folding, initialFolds } from "./fold.js";
 import { helpers } from "./helpers.js";
+import { dragHandles } from "./drag-handles.js";
 import { linkClicks, tagClicks, linkMenuItems } from "./links.js";
 import { findHeading, findBlock } from "./headings.js";
 import { codeStyle, previewProse, sourceProse } from "./highlight.js";
@@ -99,6 +100,7 @@ function makeEntry(path, text, mtime) {
       EditorView.lineWrapping,
       markdownSupport(),
       helpers,
+      dragHandles,
       folding,
       linkClicks,
       tagClicks,

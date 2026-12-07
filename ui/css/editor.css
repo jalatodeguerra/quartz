@@ -204,3 +204,20 @@
 .nb-empty { padding: 4px 0 2px 16px; color: var(--faint); font-size: 12.5px; }
 .nb .bl-ctx { font-size: 12.5px; }
 .nb .bl-card, .nb .bl-title, .nb .bl-ctx, .nb .ul-link { cursor: pointer; }
+
+/* ---- drag handles ---- */
+.drag-grip {
+  position: absolute; z-index: 5; width: 16px; height: 22px; padding: 0; display: flex; align-items: center; justify-content: center;
+  border: 0; border-radius: 4px; background: transparent; color: var(--faint); cursor: grab; opacity: 0.85;
+}
+.drag-grip[hidden], .drag-indicator[hidden] { display: none; }
+.drag-grip:hover { background: var(--hover); color: var(--text); }
+.drag-grip:active { cursor: grabbing; }
+.drag-indicator { position: absolute; z-index: 5; height: 2px; border-radius: 1px; background: var(--acc); pointer-events: none; }
+.drag-indicator::before { content: ""; position: absolute; left: -3px; top: -2px; width: 6px; height: 6px; border-radius: 50%; background: var(--acc); }
+.drag-ghost {
+  position: fixed; left: 0; top: 0; z-index: 1000; max-width: 320px; padding: 4px 10px; border-radius: 6px; pointer-events: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  background: var(--panel, var(--bg)); color: var(--text); border: 1px solid var(--acc); box-shadow: 0 6px 18px rgb(0 0 0 / 0.35); font-size: 13px; opacity: 0.95;
+}
+body.dragging-block, body.dragging-block * { cursor: grabbing !important; user-select: none; }
+.cm-editor .cm-line.cm-drag-source { opacity: 0.4; }
