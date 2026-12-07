@@ -50,6 +50,16 @@ const errors = [];
 let step = "start";
 const failures = [];
 
+/** A locator's box once it is attached and laid out (a re-render between the wait and the measure gives null once). */
+async function boxOf(loc) {
+  for (let i = 0; i < 50; i++) {
+    const b = await loc.first().boundingBox();
+    if (b) return b;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error("no bounding box for " + loc);
+}
+
 function check(cond, message) {
   if (!cond) throw new Error(`[${step}] ${message}`);
 }
@@ -363,8 +373,8 @@ try {
   await p3.locator('#left .tnode.folder[data-path="Daily"]').click();
   await row("Inbox.md").click();
   await p3.waitForSelector('.tab[data-path="Inbox.md"].active');
-  const from = await row("Inbox.md").boundingBox();
-  const to = await p3.locator('#left .tnode.folder[data-path="Daily"]').boundingBox();
+  const from = await boxOf(row("Inbox.md"));
+  const to = await boxOf(p3.locator('#left .tnode.folder[data-path="Daily"]'));
   await p3.mouse.move(from.x + 40, from.y + from.height / 2);
   await p3.mouse.down();
   await p3.mouse.move(from.x + 50, from.y + 40, { steps: 4 });
@@ -379,8 +389,9 @@ try {
   check((await mock(() => window.__mock.files.has("Daily/Inbox.md"))), "mock has the moved file");
   // Invalid target: a folder onto its own child is refused visually and nothing moves.
   await p3.locator('#left .tnode.folder[data-path="Projects/Quartz"]').waitFor();
-  const proj = await p3.locator('#left .tnode.folder[data-path="Projects"]').boundingBox();
-  const child = await p3.locator('#left .tnode.folder[data-path="Projects/Quartz"]').boundingBox();
+  await p3.locator('#left .tnode.folder[data-path="Projects"]').waitFor();
+  const proj = await boxOf(p3.locator('#left .tnode.folder[data-path="Projects"]'));
+  const child = await boxOf(p3.locator('#left .tnode.folder[data-path="Projects/Quartz"]'));
   await p3.mouse.move(proj.x + 60, proj.y + proj.height / 2);
   await p3.mouse.down();
   await p3.mouse.move(proj.x + 70, proj.y + 8, { steps: 3 });
@@ -2783,6 +2794,7 @@ try {
   await pbd.waitForFunction(() => window.__mock.text("Projects/Quartz/Ideas.md").startsWith("---\nstatus: active\n---\n# Ideas"));
   await pbd.locator('.bv-card[data-path="Projects/Quartz/Ideas.md"]').dragTo(pbd.locator('.bv-column[data-none="1"] .bv-cards'));
   await pbd.waitForFunction(() => window.__mock.text("Projects/Quartz/Ideas.md").startsWith("# Ideas"));
+  await pbd.waitForFunction(() => document.querySelectorAll('.bv-column[data-none="1"] .bv-card').length === 1 && document.querySelectorAll('.bv-column[data-value="active"] .bv-card').length === 1);
   check((await pbd.locator('.bv-column[data-none="1"] .bv-card').count()) === 1, "back in No value, the field is removed");
 
   step = "board: a failed move is rolled back";
@@ -3369,7 +3381,7 @@ try {
   await pc2.waitForSelector('.cv-node[data-id="c"]');
   await pc2.keyboard.press("Control+Shift+r");
   const c2 = () => pc2.evaluate(() => JSON.parse(window.__mock.text("Style.canvas")));
-  const c2Box = async (sel) => { const b = await pc2.locator(sel).first().boundingBox(); return { x: b.x + b.width / 2, y: b.y + b.height / 2, b }; };
+  const c2Box = async (sel) => { await pc2.locator(sel).first().waitFor({ state: "attached" }); const b = await boxOf(pc2.locator(sel)); return { x: b.x + b.width / 2, y: b.y + b.height / 2, b }; };
   const c2EdgePoint = (id, t) => pc2.evaluate(([i, k]) => { const p = document.querySelector(`.cv-edge[data-id="${i}"] .cv-edge-line`); const pt = p.getPointAtLength(p.getTotalLength() * k); const m = p.getScreenCTM(); return { x: m.a * pt.x + m.c * pt.y + m.e, y: m.b * pt.x + m.d * pt.y + m.f }; }, [id, t]);
   const c2ClickEdge = async (id, opts = {}, t = 0.5) => { const p = await c2EdgePoint(id, t); if (opts.shift) await pc2.keyboard.down("Shift"); await pc2.mouse.click(p.x, p.y); if (opts.shift) await pc2.keyboard.up("Shift"); };
   await c2ClickEdge("e1");

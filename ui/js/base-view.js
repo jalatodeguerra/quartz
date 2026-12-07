@@ -86,6 +86,7 @@ export function createBaseView(container, { paneIndex = () => state.focus, embed
   let refreshTimer = null;
   let chain = Promise.resolve();
   let editing = null; // { close } while a cell is being edited
+  let moving = 0; // card moves whose write is not done yet
   let stale = false; // a refresh was asked for while editing
   let popover = null;
   let newPath = null; // the row made last: its name is edited in place
@@ -226,6 +227,8 @@ export function createBaseView(container, { paneIndex = () => state.focus, embed
       return;
     }
     if (mine !== token || editing) { if (editing) stale = true; return; }
+    // A card move in flight: this answer may predate its write and would put the card back; moveCard refreshes when done.
+    if (moving > 0) return;
     data = res;
     render();
   }
@@ -772,6 +775,7 @@ export function createBaseView(container, { paneIndex = () => state.focus, embed
       next = toCol ? toCol.raw : undefined;
     }
     if (next === undefined) delete row.values[g]; else row.values[g] = next;
+    moving++;
     render();
     const undo = () => { if (old === undefined) delete row.values[g]; else row.values[g] = old; render(); };
     try {
@@ -790,6 +794,7 @@ export function createBaseView(container, { paneIndex = () => state.focus, embed
       undo();
       toast(`Could not move “${row.name}”: ${e.message}`);
     }
+    moving--;
     refresh();
   }
 
