@@ -20,6 +20,7 @@ import { el, toast } from "./dom.js";
 import { icon, fileIcon, fileKind, isPreviewable } from "./icons.js";
 import { createImageView } from "./imageview.js";
 import { createBaseView } from "./base-view.js";
+import { createCanvasView, flushCanvases } from "./canvas-view.js";
 import { isModalOpen } from "./modal.js";
 import { menuAt } from "./menu.js";
 import { markdownSupport } from "./md-lang.js";
@@ -293,15 +294,16 @@ export function openMtime(path) {
 /** Resolves when every unsaved note under `path` (the note itself or a folder) is on disk. */
 export function flushPath(path) {
   const inside = (p) => p === path || p.startsWith(path + "/");
-  return Promise.all([...docs.values()].filter((e) => inside(e.path) && (e.dirty || e.timer)).map(save));
+  return Promise.all([...docs.values()].filter((e) => inside(e.path) && (e.dirty || e.timer)).map(save), flushCanvases());
 }
 
 export function flushAll() {
-  return Promise.all([...docs.values()].filter((e) => e.dirty || e.timer).map(save));
+  return Promise.all([...docs.values()].filter((e) => e.dirty || e.timer).map(save), flushCanvases());
 }
 
 /** Ctrl+S: saves the shown note now. */
 export async function saveActive() {
+  await flushCanvases();
   if (!shown) return;
   if (!shown.dirty) { shown.status = "Saved"; renderStatus(); return; }
   await save(shown);
@@ -464,6 +466,8 @@ function buildEd(pane) {
     imageHost: el("div.image-view", { hidden: true }),
     baseHost: el("div.base-view", { hidden: true }),
     base: null,
+    canvasHost: el("div.canvas-host", { hidden: true }),
+    canvas: null,
     msg: el("div.note-msg", { hidden: true }),
     empty: el("div.note-msg", { hidden: true }),
     view: null,
@@ -472,9 +476,10 @@ function buildEd(pane) {
     mode: "empty",
     token: 0,
   };
-  pane.dom.body.replaceChildren(ed.crumbs, ed.host, ed.imageHost, ed.baseHost, ed.msg, ed.empty);
+  pane.dom.body.replaceChildren(ed.crumbs, ed.host, ed.imageHost, ed.baseHost, ed.canvasHost, ed.msg, ed.empty);
   ed.images = createImageView(ed.imageHost);
   ed.base = createBaseView(ed.baseHost, { paneIndex: () => state.panes.indexOf(pane) });
+  ed.canvas = createCanvasView(ed.canvasHost, { paneIndex: () => state.panes.indexOf(pane) });
   ed.view = new EditorView({ parent: ed.host, dispatchTransactions: (trs, v) => { v.update(trs); mirror(ed, trs); } });
   ed.empty.replaceChildren(
     el("span", {}, "No note open"),
@@ -488,6 +493,7 @@ function buildEd(pane) {
 function destroyEd(ed) {
   ed.images.destroy();
   ed.base.destroy();
+  ed.canvas.destroy();
   detachBacklinks(ed);
   ed.view.destroy();
   ed.pane.ed = null;
@@ -503,7 +509,7 @@ function syncEds() {
   state.panes.forEach((pane, i) => {
     const ed = pane.ed;
     if (!ed) return;
-    for (const [part, id] of [["crumbs", "crumbs"], ["host", "editor-host"], ["imageHost", "image-view"], ["baseHost", "base-view"], ["msg", "note-msg"], ["empty", "empty"]]) {
+    for (const [part, id] of [["crumbs", "crumbs"], ["host", "editor-host"], ["imageHost", "image-view"], ["baseHost", "base-view"], ["canvasHost", "canvas-host"], ["msg", "note-msg"], ["empty", "empty"]]) {
       if (i === 0) ed[part].id = id;
       else ed[part].removeAttribute("id");
     }
@@ -589,6 +595,8 @@ function setMode(ed, mode) {
   if (mode !== "image") ed.images.hide();
   ed.baseHost.hidden = mode !== "base";
   if (mode !== "base") ed.base.hide();
+  ed.canvasHost.hidden = mode !== "canvas";
+  if (mode !== "canvas") ed.canvas.hide();
   ed.msg.hidden = mode !== "msg";
   ed.empty.hidden = mode !== "empty";
   ed.crumbs.hidden = mode === "empty";
@@ -646,6 +654,11 @@ async function showPane(ed) {
   if (node && fileKind(node.ext) === "base") {
     setMode(ed, "base");
     ed.base.show(path);
+    return;
+  }
+  if (node && fileKind(node.ext) === "canvas") {
+    setMode(ed, "canvas");
+    ed.canvas.show(path);
     return;
   }
   if (node && !isPreviewable(node.ext)) {

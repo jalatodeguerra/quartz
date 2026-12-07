@@ -1,0 +1,117 @@
+// The canvas methods through the request dispatch: canvas.read, canvas.write and canvas.create.
+import fs
+import json
+import os
+import path
+import protocol
+
+fn fresh() -> (protocol.App, str) {
+    let dir = fs.make_temp_dir("quartz-canvas-").expect("temp")
+    os.set_env("QUARTZ_CONFIG_DIR", path.join(dir, "cfg"))
+    return (protocol.new_app(false), dir)
+}
+
+fn call(app: protocol.App, method: str, params: str) -> json.Value {
+    let text = "{{\"id\":1,\"method\":\"{method}\",\"params\":" + params + "}}"
+    return json.parse(protocol.handle(app, text)).expect("the answer is JSON")
+}
+
+fn field(v: json.Value, key: str) -> json.Value => v.get(key) or json.Value.null()
+
+fn answer(v: json.Value) -> json.Value {
+    assert(v.get("error").is_none(), "unexpected error: {v}")
+    return field(v, "ok")
+}
+
+fn open_vault() -> (protocol.App, str, str) {
+    let (app, dir) = fresh()
+    let root = path.join(dir, "V")
+    fs.create_dir(path.join(root, "Sub")).expect("dirs")
+    fs.write(path.join(root, "Other.md"), "x").expect("o")
+    let v = json.encode(root).expect("json")
+    let _ = answer(call(app, "vault.open", "{{\"path\":{v}}}"))
+    return (app, dir, root)
+}
+
+test "a new canvas is an empty JSON canvas, numbered when the name is taken" {
+    let (app, dir, root) = open_vault()
+    defer fs.remove_tree(dir).expect("cleanup")
+    let made = answer(call(app, "canvas.create", r#"{"folder":"Sub"}"#))
+    assert_eq(field(made, "path").as_str(), some("Sub/Untitled.canvas"))
+    assert(field(made, "tree").len() > 0)
+    let again = answer(call(app, "canvas.create", r#"{"folder":"Sub"}"#))
+    assert_eq(field(again, "path").as_str(), some("Sub/Untitled 1.canvas"))
+    let named = answer(call(app, "canvas.create", r#"{"name":"Plan"}"#))
+    assert_eq(field(named, "path").as_str(), some("Plan.canvas"))
+    assert(fs.exists(path.join(root, "Plan.canvas")))
+    let read = answer(call(app, "canvas.read", r#"{"path":"Sub/Untitled.canvas"}"#))
+    assert_eq(field(read, "canvas").to_json().expect("c"), r#"{"nodes":[],"edges":[]}"#)
+}
+
+test "canvas.write keeps unknown fields, writes pretty JSON and refuses a stale write" {
+    let (app, dir, root) = open_vault()
+    defer fs.remove_tree(dir).expect("cleanup")
+    fs.write(path.join(root, "Empty.canvas"), "").expect("empty")
+    let read = answer(call(app, "canvas.read", r#"{"path":"Empty.canvas"}"#))
+    assert_eq(field(field(read, "canvas"), "nodes").len(), 0)
+    let mtime = field(read, "mtime").as_float().expect("mtime")
+    let doc = r#"{"nodes":[{"id":"a","type":"text","x":10,"y":-20,"width":250,"height":60,"text":"Hi","color":"3","plugin":{"k":[1,2]}}],"edges":[{"id":"e","fromNode":"a","toNode":"a","label":"loop"}],"metadata":{"v":1}}"#
+    let w = answer(
+        call(
+            app,
+            "canvas.write",
+            "{{\"path\":\"Empty.canvas\",\"base_mtime\":{mtime},\"canvas\":{doc}}}",
+        ),
+    )
+    let m2 = field(w, "mtime").as_float().expect("m2")
+    let text = fs.read(path.join(root, "Empty.canvas")).expect("file")
+    assert(text.contains("\n  \"nodes\": ["))
+    assert(text.ends_with("\n"))
+    assert(text.contains("\"plugin\""))
+    assert(text.contains("\"x\": 10"))
+    assert(!text.contains("10.0"))
+    let back = answer(call(app, "canvas.read", r#"{"path":"Empty.canvas"}"#))
+    assert_eq(field(back, "mtime").as_float(), some(m2))
+    assert_eq(field(back, "canvas").to_json().expect("c"), doc)
+    // Another program changed the file: the write is refused and the file is left alone.
+    fs.write(path.join(root, "Empty.canvas"), r#"{"nodes":[]}"#).expect("outside")
+    let stale = answer(
+        call(
+            app,
+            "canvas.write",
+            "{{\"path\":\"Empty.canvas\",\"base_mtime\":{m2 - 5.0},\"canvas\":{doc}}}",
+        ),
+    )
+    assert_eq(field(stale, "conflict").as_bool(), some(true))
+    assert_eq(fs.read(path.join(root, "Empty.canvas")).expect("file"), r#"{"nodes":[]}"#)
+}
+
+test "canvases only read and write .canvas files that are not hidden, and only JSON objects" {
+    let (app, dir, root) = open_vault()
+    defer fs.remove_tree(dir).expect("cleanup")
+    assert(call(app, "canvas.read", r#"{"path":"Other.md"}"#).get("error").is_some())
+    assert(call(app, "canvas.read", r#"{"path":".colibri/x.canvas"}"#).get("error").is_some())
+    assert(call(app, "canvas.read", r#"{"path":"Missing.canvas"}"#).get("error").is_some())
+    assert(
+        call(app, "canvas.write", r#"{"path":"Other.md","base_mtime":0,"canvas":{}}"#)
+            .get("error")
+            .is_some(),
+    )
+    assert(
+        call(app, "canvas.write", r#"{"path":"N.canvas","base_mtime":0,"canvas":[]}"#)
+            .get("error")
+            .is_some(),
+    )
+    assert(
+        call(app, "canvas.write", r#"{"path":"N.canvas","base_mtime":0,"canvas":{"nodes":5}}"#)
+            .get("error")
+            .is_some(),
+    )
+    fs.write(path.join(root, "Bad.canvas"), "{{not json").expect("bad")
+    let a = call(app, "canvas.read", r#"{"path":"Bad.canvas"}"#)
+    assert(field(a, "error").as_str().expect("error").contains("Bad.canvas"))
+    // A canvas that is only a JSON object with other fields is fine (nodes and edges are optional).
+    fs.write(path.join(root, "Min.canvas"), r#"{"x":1}"#).expect("min")
+    let m = answer(call(app, "canvas.read", r#"{"path":"Min.canvas"}"#))
+    assert_eq(field(field(m, "canvas"), "x").as_int(), some(1))
+}

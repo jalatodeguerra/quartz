@@ -49,10 +49,10 @@ pub fn is_known(o: Own, rel: str, mtime: float) -> bool {
     return (seen - mtime).abs() < SAME_TIME
 }
 
-/// Whether the page shows this kind of file as text that can change under it (notes and databases).
+/// Whether the page shows this kind of file as text that can change under it (notes, databases and canvases).
 pub fn is_note(rel: str) -> bool {
     let ext = (path.ext(rel) or "").to_lower()
-    return ext == "md" || ext == "txt" || ext == "base"
+    return ext == "md" || ext == "txt" || ext == "base" || ext == "canvas"
 }
 
 /// Remembers the modification time of the note `rel` and of every note below it when it is a

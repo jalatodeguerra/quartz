@@ -70,16 +70,17 @@ function search(query) {
   return hits.sort((a, b) => b.score - a.score).slice(0, 60);
 }
 
-export function openSwitcher() {
+/** The quick switcher. With `onPick(path)` it picks a file for the caller instead of opening it (`placeholder` words the prompt). */
+export function openSwitcher({ onPick, placeholder } = {}) {
   openModal("switcher", { top: true }, (close) => {
     let results = [];
     let sel = 0;
-    const input = el("input", { id: "switcher-input", placeholder: "Find a note…", "data-autofocus": "1", autocomplete: "off", spellcheck: "false", "aria-label": "Find a note" });
+    const input = el("input", { id: "switcher-input", placeholder: placeholder || "Find a note…", "data-autofocus": "1", autocomplete: "off", spellcheck: "false", "aria-label": placeholder || "Find a note" });
     const list = el("div.switcher-list", { role: "listbox" });
 
     function pick(r) {
       close();
-      openFile(r.node.path);
+      if (onPick) onPick(r.node.path); else openFile(r.node.path);
     }
 
     function render() {

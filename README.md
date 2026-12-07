@@ -28,6 +28,7 @@ Colibri is the backend; the page in `ui/` is the front end.
 - **Search**: full-text search of the whole vault (`Ctrl+Shift+F`) with phrases, exclusions and `path:`, `file:`,
   `tag:` filters; results by note with the matching lines.
 - **Tags**: `#tag`, `#nested/tags` and front matter `tags:`; pills in the note, `#` completion, a tag tree with counts.
+- **Canvas**: a `.canvas` file is an infinite whiteboard of cards, notes, images, links and groups joined by edges (see below).
 - **Databases**: a `.base` file is a table over the front matter of your notes: filters, columns, sorting, editing cells in place (see below).
 - **Colibri in notes**: run ```` ```colibri ```` blocks in place and use a console (below).
 - **Command palette** (`Ctrl+P`): every action by name, recently used first; the hotkeys are listed in Settings.
@@ -102,6 +103,24 @@ Keys are front matter keys (case does not matter) or `file.name`, `file.folder`,
 The front matter reader understands plain and quoted scalars, inline lists `[a, b]` and block lists; nested maps are
 shown as text and left alone. `sample-vault/Projects/Projects.base` is an example. Backend: `frontmatter.colibri`,
 `base.colibri`; the messages (`base.*`, `note.set_field`, `note.remove_field`) are documented in `protocol.colibri`.
+
+## Canvas
+
+A `.canvas` file is an infinite whiteboard in the open [JSON Canvas 1.0](https://jsoncanvas.org/spec/1.0/) format, so it
+also opens in other apps; fields Quartz does not know are kept when it saves. *New canvas* (palette, tree menus) makes an
+`Untitled.canvas`. It opens in either pane like a note.
+
+- Pan: drag empty space, Space + drag, middle button or the wheel. Zoom: Ctrl+wheel, pinch, `+` / `-` / `0`, or the zoom
+  buttons; Shift+1 (or the fit button) shows everything.
+- Double-click empty space for a text card (markdown, Esc or click away to finish). Drag a note or image from the tree
+  onto the board, or use *Add note*, to make a file card (double-click opens the note, Ctrl+click in the other pane).
+  Pasting an address makes a link card; *Add group* draws a labelled rectangle that moves the cards inside it.
+- Click, Shift+click or Shift+drag to select; drag to move (snaps to the grid, Alt turns that off), drag the handles to
+  resize, Delete, Ctrl+D, the colour palette, Ctrl+Z / Ctrl+Shift+Z.
+- Drag from a dot on the side of a card to another card to connect them; double-click an edge to name it.
+- Saved after a short pause (`canvas.read`, `canvas.write` with `base_mtime`, `canvas.create`); a change on disk
+  reloads the canvas. `sample-vault/Ideas.canvas` is an example. Limitation: an image used only on a canvas still shows
+  as an unused attachment in the health report.
 
 ## How it fits together
 

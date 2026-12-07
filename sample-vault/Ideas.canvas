@@ -1,0 +1,96 @@
+{
+  "nodes": [
+    {
+      "id": "g1",
+      "type": "group",
+      "x": -40,
+      "y": -60,
+      "width": 760,
+      "height": 520,
+      "label": "Launch plan",
+      "color": "4"
+    },
+    {
+      "id": "t1",
+      "type": "text",
+      "x": 0,
+      "y": 0,
+      "width": 260,
+      "height": 120,
+      "text": "# Ideas\n\nA canvas is an **infinite** board. Double-click empty space to add a card.",
+      "color": "6"
+    },
+    {
+      "id": "n1",
+      "type": "file",
+      "x": 320,
+      "y": 0,
+      "width": 360,
+      "height": 280,
+      "file": "Welcome.md"
+    },
+    {
+      "id": "i1",
+      "type": "file",
+      "x": 0,
+      "y": 190,
+      "width": 260,
+      "height": 240,
+      "file": "Attachments/quartz.png"
+    },
+    {
+      "id": "t2",
+      "type": "text",
+      "x": 320,
+      "y": 340,
+      "width": 360,
+      "height": 100,
+      "text": "Drag a note from the file tree onto the canvas to add it as a card.",
+      "color": "2"
+    },
+    {
+      "id": "l1",
+      "type": "link",
+      "x": 780,
+      "y": 20,
+      "width": 280,
+      "height": 90,
+      "url": "https://jsoncanvas.org"
+    },
+    {
+      "id": "t3",
+      "type": "text",
+      "x": 780,
+      "y": 190,
+      "width": 240,
+      "height": 110,
+      "text": "Edges connect cards: drag from a side dot to another card."
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "fromNode": "t1",
+      "fromSide": "right",
+      "toNode": "n1",
+      "toSide": "left",
+      "toEnd": "arrow"
+    },
+    {
+      "id": "e2",
+      "fromNode": "n1",
+      "fromSide": "right",
+      "toNode": "l1",
+      "toSide": "left",
+      "label": "see also",
+      "color": "5"
+    },
+    {
+      "id": "e3",
+      "fromNode": "t1",
+      "fromSide": "bottom",
+      "toNode": "i1",
+      "toSide": "top"
+    }
+  ]
+}

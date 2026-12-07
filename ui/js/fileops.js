@@ -99,6 +99,21 @@ export async function createBase(folder = defaultFolder()) {
   return res.path;
 }
 
+/** A new canvas (`Untitled.canvas`) in `folder`, opened in a tab. */
+export async function createCanvas(folder = defaultFolder()) {
+  let res;
+  try {
+    res = await op(() => request("canvas.create", { folder }));
+  } catch (e) {
+    toast("Could not create the canvas: " + e.message);
+    return null;
+  }
+  setTree(res.tree);
+  expand(folder);
+  openFile(res.path);
+  return res.path;
+}
+
 export async function createFolder(parent = defaultFolder(), { rename = true } = {}) {
   let res;
   try {

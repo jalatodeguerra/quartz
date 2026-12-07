@@ -68,7 +68,7 @@ export function findNote(page, from = state.active) {
   if (!t) return from;
   if (t.startsWith("/")) t = t.slice(1);
   const exact = state.files.get(t);
-  if (exact && exact.kind !== "folder" && /\.(md|txt|base)$/i.test(t)) return t;
+  if (exact && exact.kind !== "folder" && /\.(md|txt|base|canvas)$/i.test(t)) return t;
   t = t.replace(/\.md$/i, "");
   const lower = t.toLowerCase();
   if (lower.includes("/")) {

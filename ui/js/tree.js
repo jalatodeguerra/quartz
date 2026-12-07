@@ -7,7 +7,7 @@ import { toggleLeft } from "./panels.js";
 import { menuAt } from "./menu.js";
 import { initSearch } from "./search.js";
 import { initScripts } from "./scripts.js";
-import { createNote, createBase, createFolder, renameEntry, moveEntry, trashEntry, canMoveTo, doMove, defaultFolder } from "./fileops.js";
+import { createNote, createBase, createCanvas, createFolder, renameEntry, moveEntry, trashEntry, canMoveTo, doMove, defaultFolder } from "./fileops.js";
 
 let treeBox, titleEl, filesPane, searchPane, scriptsPane, vaultName, headActions;
 let dragPath = null; // path of the entry being dragged (dataTransfer is not readable during dragover)
@@ -31,7 +31,7 @@ export function initTree() {
     el("div.panel-head", {}, titleEl,
       el("span.head-btns", {},
         headActions = el("span.head-actions", {},
-          el("button.ic.ic-28", { id: "new-note", "aria-label": "New note", title: "New note (Ctrl+N)", onclick: () => createNote(defaultFolder()), oncontextmenu: (e) => menuAt(e, [{ label: "New note", run: () => createNote(defaultFolder()) }, { label: "New database", run: () => createBase(defaultFolder()) }], { label: "New file menu" }), html: icon("note-plus", 16) }),
+          el("button.ic.ic-28", { id: "new-note", "aria-label": "New note", title: "New note (Ctrl+N)", onclick: () => createNote(defaultFolder()), oncontextmenu: (e) => menuAt(e, [{ label: "New note", run: () => createNote(defaultFolder()) }, { label: "New database", run: () => createBase(defaultFolder()) }, { label: "New canvas", run: () => createCanvas(defaultFolder()) }], { label: "New file menu" }), html: icon("note-plus", 16) }),
           el("button.ic.ic-28", { id: "new-folder", "aria-label": "New folder", title: "New folder", onclick: () => createFolder(defaultFolder()), html: icon("folder-plus", 16) })),
         el("button.ic.ic-28", { "aria-label": "Collapse left panel", title: "Collapse left panel", onclick: () => toggleLeft(false), html: icon("panel-left-close") }))),
     filesPane,
@@ -46,6 +46,7 @@ export function initTree() {
     menuAt(e, [
       { label: "New note", run: () => createNote("") },
       { label: "New database", run: () => createBase("") },
+      { label: "New canvas", run: () => createCanvas("") },
       { label: "New folder", run: () => createFolder("") },
     ], { label: "Files menu" });
   });
@@ -114,7 +115,7 @@ function render() {
           el("span.label", {}, node.name)));
         if (open && node.children) walk(node.children, depth + 1);
       } else {
-        const label = node.name.replace(/\.(md|base)$/i, "");
+        const label = node.name.replace(/\.(md|base|canvas)$/i, "");
         rows.push(el("button.tnode" + (node.path === state.active ? ".active" : ""), {
           role: "treeitem", "data-path": node.path, title: node.path, style: `padding-left:${indent + 18}px`,
           draggable: "true",
@@ -155,6 +156,7 @@ function openFolderMenu(e, node) {
   menuAt(e, [
     { label: "New note", run: () => createNote(node.path) },
     { label: "New database", run: () => createBase(node.path) },
+    { label: "New canvas", run: () => createCanvas(node.path) },
     { label: "New folder", run: () => createFolder(node.path) },
     { sep: true },
     { label: "Rename…", keys: "F2", run: () => renameEntry(node.path) },

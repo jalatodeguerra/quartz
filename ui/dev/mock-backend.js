@@ -25,6 +25,23 @@ const PROJECTS_BASE = {
   active_view: "Table",
 };
 
+const IDEAS_CANVAS = {
+  nodes: [
+    { id: "g1", type: "group", x: -40, y: -60, width: 760, height: 520, label: "Launch plan", color: "4" },
+    { id: "t1", type: "text", x: 0, y: 0, width: 260, height: 120, text: "# Ideas\n\nA canvas is an **infinite** board. Double-click empty space to add a card.", color: "6" },
+    { id: "n1", type: "file", x: 320, y: 0, width: 360, height: 280, file: "Welcome.md" },
+    { id: "i1", type: "file", x: 0, y: 190, width: 260, height: 240, file: "Attachments/quartz.png" },
+    { id: "t2", type: "text", x: 320, y: 340, width: 360, height: 100, text: "Drag a note from the file tree onto the canvas to add it as a card.", color: "2" },
+    { id: "l1", type: "link", x: 780, y: 20, width: 280, height: 90, url: "https://jsoncanvas.org" },
+    { id: "t3", type: "text", x: 780, y: 190, width: 240, height: 110, text: "Edges connect cards: drag from a side dot to another card." },
+  ],
+  edges: [
+    { id: "e1", fromNode: "t1", fromSide: "right", toNode: "n1", toSide: "left", toEnd: "arrow" },
+    { id: "e2", fromNode: "n1", fromSide: "right", toNode: "l1", toSide: "left", label: "see also", color: "5" },
+    { id: "e3", fromNode: "t1", fromSide: "bottom", toNode: "i1", toSide: "top" },
+  ],
+};
+
 const SAMPLE = {
   "Welcome.md": "# Welcome to Quartz\n\nQuartz is a small, fast notes app. Your notes are plain **markdown** files in a folder.\n\n- Press `Ctrl+O` to jump to any note\n- Browse the file tree on the left\n- See [[Getting started]] for the basics\n\n> Notes are editable: changes save by themselves.\n",
   "Getting started.md": "# Getting started\n\n1. Open a folder as a vault\n2. Pick a note from the tree\n3. Open several notes in tabs\n\n```js\nconsole.log(\"hello\");\n```\n\nBack to [[Welcome]]. Plans live in [[Projects/Quartz/Roadmap#Milestones|the roadmap]].\n",
@@ -39,6 +56,7 @@ const SAMPLE = {
   "Projects/Quartz/Design.md": "---\nstatus: review\npriority: 2\ndue: 2026-12-10\nreviewed: false\n---\n# Design notes\n\nThe UI is a web page; the backend is written in Colibri.\n",
   "Projects/Garden notes.md": "---\nstatus: idea\npriority: 3\nreviewed: false\n---\n# Garden notes\n\nA place for small observations about the garden.\n",
   "Projects/Website refresh.md": "---\nstatus: done\npriority: 2\ndue: 2026-11-15\nreviewed: true\n---\n# Website refresh\n\nNew colours and a shorter front page. Shipped in November.\n",
+  "Ideas.canvas": JSON.stringify(IDEAS_CANVAS, null, 2) + "\n",
   "Projects/Projects.base": JSON.stringify(PROJECTS_BASE, null, 2) + "\n",
   "Projects/Quartz/Ideas.md": "# Ideas\n\n- Graph view\n- Canvas\n- Daily notes\n\nSome `inline code` and a [link](https://example.com).\n",
 };
@@ -55,7 +73,7 @@ export function vaultUrl(rel) {
   return new URL(IMAGE_FILE.test(rel) ? "dev/sample-image.png" : "dev/missing", document.baseURI).href;
 }
 const MTIME0 = 1796400000.5;
-const TEXT_EXT = /\.(md|txt|base)$/i;
+const TEXT_EXT = /\.(md|txt|base|canvas)$/i;
 const BAD_NAME = /[\/\\:*?"<>|]/;
 
 export function createMockBackend(deliver) {
@@ -280,6 +298,50 @@ export function createMockBackend(deliver) {
   const native = createMockNative({ params, settings, deliver, mock: mockHooks });
   const handlers = {
     ...Object.fromEntries(Object.entries(scripts.handlers).map(([k, fn]) => [k, k.startsWith("scripts.") ? (p) => { needVault(); return fn(p); } : fn])),
+    "canvas.read"({ path }) {
+      needVault();
+      checkRel(path);
+      if (!/\.canvas$/i.test(path)) throw new Error(`\`${path}\` is not a canvas (\`.canvas\`)`);
+      const f = files.get(path);
+      if (!f || f.text === null) throw new Error("File not found: " + path);
+      let canvas = { nodes: [], edges: [] };
+      if (f.text.trim()) {
+        try { canvas = JSON.parse(f.text); } catch (e) { throw new Error(`\`${path}\`: not a canvas file`); }
+        if (!canvas || typeof canvas !== "object" || Array.isArray(canvas)) throw new Error(`\`${path}\`: a canvas file holds a JSON object`);
+      }
+      return { path, canvas, mtime: f.mtime };
+    },
+    "canvas.write"({ path, canvas, base_mtime }) {
+      needVault();
+      checkRel(path);
+      if (!/\.canvas$/i.test(path)) throw new Error(`\`${path}\` is not a canvas (\`.canvas\`)`);
+      if (!canvas || typeof canvas !== "object" || Array.isArray(canvas)) throw new Error("a canvas file holds a JSON object");
+      for (const k of ["nodes", "edges"]) if (k in canvas && !Array.isArray(canvas[k])) throw new Error(`\`${k}\` of a canvas must be a list`);
+      const f = files.get(path);
+      const text = JSON.stringify(canvas, null, 2) + "\n";
+      if (!f) {
+        if (base_mtime !== 0) throw new Error("File not found: " + path);
+        files.set(path, { text, mtime: nextMtime() });
+        emitTreeSoon();
+        return { mtime: files.get(path).mtime };
+      }
+      if (f.mtime !== base_mtime) return { conflict: true, mtime: f.mtime };
+      f.text = text;
+      f.mtime = nextMtime();
+      return { mtime: f.mtime };
+    },
+    "canvas.create"({ folder = "", name }) {
+      needVault();
+      checkFolder(folder);
+      let file;
+      if (name === undefined || name === null || name === "") file = freeName(folder, "Untitled", ".canvas");
+      else { checkName(name); file = freeName(folder, name.replace(/\.canvas$/i, ""), ".canvas"); }
+      const path = joinPath(folder, file);
+      const f = { text: JSON.stringify({ nodes: [], edges: [] }, null, 2) + "\n", mtime: nextMtime() };
+      files.set(path, f);
+      emitTreeSoon();
+      return { path, mtime: f.mtime, tree: buildTree() };
+    },
     "base.read"({ path }) {
       needVault();
       checkRel(path);

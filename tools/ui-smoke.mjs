@@ -302,11 +302,11 @@ try {
   await p3.keyboard.press("Escape");
   check((await p3.locator(".menu").count()) === 0, "Esc closes the menu");
   await p3.locator('#left .tnode.folder[data-path="Daily"]').click({ button: "right" });
-  check(JSON.stringify(await menuItems()) === JSON.stringify(["New note", "New database", "New folder", "Rename…", "Move to…", "Reveal in File Explorer", "Delete"]), "folder menu items: " + JSON.stringify(await menuItems()));
+  check(JSON.stringify(await menuItems()) === JSON.stringify(["New note", "New database", "New canvas", "New folder", "Rename…", "Move to…", "Reveal in File Explorer", "Delete"]), "folder menu items: " + JSON.stringify(await menuItems()));
   await p3.mouse.click(700, 500); // outside click closes
   check((await p3.locator(".menu").count()) === 0, "outside click closes the menu");
   await p3.locator("#left .tree").click({ button: "right", position: { x: 100, y: 600 } });
-  check(JSON.stringify(await menuItems()) === JSON.stringify(["New note", "New database", "New folder"]), "empty area menu items: " + JSON.stringify(await menuItems()));
+  check(JSON.stringify(await menuItems()) === JSON.stringify(["New note", "New database", "New canvas", "New folder"]), "empty area menu items: " + JSON.stringify(await menuItems()));
   await p3.keyboard.press("Escape");
   await tab("Welcome.md").click({ button: "right" });
   check(JSON.stringify(await menuItems()) === JSON.stringify(["Close", "Close others", "Close tabs to the right", "Split right", "Split down", "Move to other pane", "Close pane", "Copy path", "Reveal in File Explorer"]), "tab menu items: " + JSON.stringify(await menuItems()));
@@ -2978,6 +2978,174 @@ try {
   await nbp.waitForSelector(".nb:not([hidden]) .bl-card");
   check((await nbp.evaluate(() => window.__mock.settings.backlinks_in_note)) === true, "the switch turns it back on");
   await nbp.context().close();
+
+  // ---- canvas ----
+  step = "canvas: opening a .canvas shows its cards and edges";
+  const pcv = await newPage("?vault=1");
+  await pcv.waitForSelector("#left .tnode");
+  await pcv.locator('#left .tnode[data-path="Ideas.canvas"]').click();
+  await pcv.waitForSelector(".cv-node");
+  await pcv.waitForFunction(() => document.querySelectorAll(".cv-node").length === 7 && document.querySelectorAll(".cv-edge").length === 3);
+  check((await pcv.locator(".cv-node.cv-group").count()) === 1, "one group");
+  check((await pcv.locator(".cv-node.cv-file").count()) === 2, "a note card and an image card");
+  await pcv.waitForFunction(() => document.querySelector('.cv-node[data-id="n1"] .cv-notebody h1')?.textContent.includes("Welcome to Quartz"));
+  check(await pcv.locator('.cv-node[data-id="i1"] img').count() === 1, "the image card shows the picture");
+  check((await pcv.locator(".cv-link-open").first().textContent()) === "https://jsoncanvas.org", "the link card shows the address");
+  const cvWorld = () => pcv.evaluate(() => getComputedStyle(document.querySelector(".cv-world")).transform);
+  const cvScreen = (wx, wy) => pcv.evaluate(([x, y]) => {
+    const m = new DOMMatrix(getComputedStyle(document.querySelector(".cv-world")).transform);
+    const r = document.querySelector(".cv-view").getBoundingClientRect();
+    return { x: r.left + m.a * x + m.e, y: r.top + m.d * y + m.f };
+  }, [wx, wy]);
+  const cvSaved = () => pcv.evaluate(() => JSON.parse(window.__mock.text("Ideas.canvas")));
+  await pcv.screenshot({ path: `${shots}/canvas.png` });
+
+  step = "canvas: zoom changes the transform, fit and the buttons";
+  const cvT0 = await cvWorld();
+  await pcv.locator('.canvas-host [data-act="zoom-in"]').click();
+  const cvT1 = await cvWorld();
+  check(cvT0 !== cvT1, "zoom in changed the transform");
+  const cvVbox = await pcv.locator(".cv-view").boundingBox();
+  await pcv.mouse.move(cvVbox.x + 300, cvVbox.y + 300);
+  await pcv.keyboard.down("Control");
+  await pcv.mouse.wheel(0, -200);
+  await pcv.keyboard.up("Control");
+  await pcv.waitForFunction((a) => getComputedStyle(document.querySelector(".cv-world")).transform !== a, cvT1);
+  await pcv.mouse.wheel(0, 120); // a plain wheel pans
+  const cvT2 = await cvWorld();
+  await pcv.locator('.canvas-host [data-act="zoom-fit"]').click();
+  check((await cvWorld()) !== cvT2, "fit changed the view");
+  check(/%$/.test(await pcv.locator(".cv-zoom").textContent()), "the zoom label");
+
+  step = "canvas: double-click on empty space adds a text card and typing saves it";
+  const cvEmpty = await cvScreen(900, 450);
+  await pcv.mouse.dblclick(cvEmpty.x, cvEmpty.y);
+  await pcv.waitForSelector("textarea.cv-edit-text");
+  await pcv.keyboard.type("Hello **canvas**");
+  await pcv.keyboard.press("Escape");
+  await pcv.waitForFunction(() => document.querySelectorAll(".cv-node.cv-text").length === 4);
+  check((await pcv.locator(".cv-node.cv-text strong").filter({ hasText: "canvas" }).count()) === 1, "the text card is rendered");
+  await pcv.waitForFunction(() => JSON.parse(window.__mock.text("Ideas.canvas")).nodes.some((n) => n.text === "Hello **canvas**"));
+  check((await cvSaved()).nodes.length === 8, "saved with 8 nodes");
+
+  step = "canvas: moving a card saves new coordinates";
+  const cvBefore = (await cvSaved()).nodes.find((n) => n.id === "t3");
+  const cvC3 = await pcv.locator('.cv-node[data-id="t3"] .cv-card').boundingBox();
+  await pcv.mouse.move(cvC3.x + cvC3.width / 2, cvC3.y + cvC3.height / 2);
+  await pcv.mouse.down();
+  await pcv.mouse.move(cvC3.x + cvC3.width / 2 + 60, cvC3.y + cvC3.height / 2 + 40, { steps: 6 });
+  await pcv.mouse.up();
+  await pcv.waitForFunction((b) => { const n = JSON.parse(window.__mock.text("Ideas.canvas")).nodes.find((x) => x.id === "t3"); return n.x !== b.x || n.y !== b.y; }, cvBefore);
+  const cvAfter = (await cvSaved()).nodes.find((n) => n.id === "t3");
+  check(cvAfter.x % 20 === 0 && cvAfter.y % 20 === 0, "snapped to the grid");
+  check(cvAfter.future === undefined && cvAfter.id === "t3", "other fields untouched");
+
+  step = "canvas: dragging from a side dot to another card saves an edge";
+  const cvHd = await pcv.locator('.cv-node[data-id="t2"] .cv-handle[data-side="right"]').boundingBox();
+  const cvTgt = await pcv.locator('.cv-node[data-id="t3"] .cv-card').boundingBox();
+  await pcv.mouse.move(cvHd.x + cvHd.width / 2, cvHd.y + cvHd.height / 2);
+  await pcv.mouse.down();
+  await pcv.mouse.move(cvTgt.x + 20, cvTgt.y + 20, { steps: 8 });
+  await pcv.mouse.up();
+  await pcv.waitForFunction(() => document.querySelectorAll(".cv-edge").length === 4);
+  await pcv.waitForFunction(() => JSON.parse(window.__mock.text("Ideas.canvas")).edges.some((e) => e.fromNode === "t2" && e.toNode === "t3" && e.fromSide === "right"));
+
+  step = "canvas: an edge can be named, coloured and deleted";
+  await pcv.locator(".cv-edge.sel .cv-edge-hit").first().dblclick({ force: true });
+  await pcv.waitForSelector("input.cv-edit-elabel");
+  await pcv.keyboard.type("leads to");
+  await pcv.keyboard.press("Enter");
+  await pcv.waitForFunction(() => JSON.parse(window.__mock.text("Ideas.canvas")).edges.some((e) => e.label === "leads to"));
+  await pcv.locator('.cv-seltools [data-color="4"]').click();
+  await pcv.waitForFunction(() => JSON.parse(window.__mock.text("Ideas.canvas")).edges.some((e) => e.label === "leads to" && e.color === "4"));
+  await pcv.keyboard.press("Delete");
+  await pcv.waitForFunction(() => document.querySelectorAll(".cv-edge").length === 3);
+
+  step = "canvas: delete, undo and redo, colour and duplicate of a card";
+  await pcv.locator('.cv-node[data-id="t3"] .cv-card').click();
+  await pcv.locator('.cv-seltools [data-color="1"]').click();
+  await pcv.waitForFunction(() => JSON.parse(window.__mock.text("Ideas.canvas")).nodes.find((n) => n.id === "t3").color === "1");
+  await pcv.keyboard.press("Control+d");
+  await pcv.waitForFunction(() => document.querySelectorAll(".cv-node").length === 9);
+  await pcv.keyboard.press("Control+z");
+  await pcv.waitForFunction(() => document.querySelectorAll(".cv-node").length === 8);
+  await pcv.keyboard.press("Control+Shift+z");
+  await pcv.waitForFunction(() => document.querySelectorAll(".cv-node").length === 9);
+  await pcv.locator('.cv-node[data-id="t3"] .cv-card').click({ position: { x: 6, y: 6 } });
+  await pcv.keyboard.press("Delete");
+  await pcv.waitForFunction(() => document.querySelectorAll(".cv-node").length === 8);
+  await pcv.keyboard.press("Control+z");
+  await pcv.waitForFunction(() => document.querySelectorAll(".cv-node").length === 9);
+  await pcv.waitForFunction(() => JSON.parse(window.__mock.text("Ideas.canvas")).nodes.length === 9);
+
+  step = "canvas: a rubber band selects, a group moves its cards";
+  const cvG0 = await cvScreen(-100, -120);
+  const cvG1 = await cvScreen(1100, 520);
+  await pcv.keyboard.down("Shift");
+  await pcv.mouse.move(cvG0.x, cvG0.y);
+  await pcv.mouse.down();
+  await pcv.mouse.move(cvG1.x, cvG1.y, { steps: 6 });
+  await pcv.mouse.up();
+  await pcv.keyboard.up("Shift");
+  check((await pcv.locator(".cv-node.sel").count()) >= 7, "the rubber band selected the cards");
+  await pcv.keyboard.press("Escape");
+  const cvGrp = await cvSaved();
+  const t1a = cvGrp.nodes.find((n) => n.id === "t1");
+  const cvLab = await pcv.locator('.cv-node[data-id="g1"] .cv-glabel').boundingBox();
+  await pcv.mouse.move(cvLab.x + 10, cvLab.y + 8);
+  await pcv.mouse.down();
+  await pcv.mouse.move(cvLab.x + 70, cvLab.y + 8 + 60, { steps: 6 });
+  await pcv.mouse.up();
+  await pcv.waitForFunction((a) => { const n = JSON.parse(window.__mock.text("Ideas.canvas")).nodes.find((x) => x.id === "t1"); return n.x !== a.x; }, t1a);
+
+  step = "canvas: a note dragged from the tree becomes a card";
+  const cvCards = await pcv.locator(".cv-node").count();
+  await pcv.locator('#left .tnode[data-path="Inbox.md"]').dragTo(pcv.locator(".cv-view"), { targetPosition: { x: 200, y: 600 } });
+  await pcv.waitForFunction((n) => document.querySelectorAll(".cv-node").length === n + 1, cvCards);
+  await pcv.waitForFunction(() => JSON.parse(window.__mock.text("Ideas.canvas")).nodes.some((n) => n.file === "Inbox.md"));
+
+  step = "canvas: link cards open the address, notes open on double-click and Ctrl+click in the other pane";
+  await pcv.locator(".cv-link-open").first().click();
+  await pcv.waitForFunction(() => window.__mock.calls.some((c) => c.method === "app.open_url" && c.params.url === "https://jsoncanvas.org"));
+  await pcv.locator('.cv-node[data-id="n1"] .cv-head').dblclick();
+  await pcv.waitForSelector(".tab.active[data-path='Welcome.md']");
+  await pcv.locator('#left .tnode[data-path="Ideas.canvas"]').click();
+  await pcv.waitForSelector(".cv-node");
+  await pcv.locator('.cv-node[data-id="n1"] .cv-head').click({ modifiers: ["Control"] });
+  await pcv.waitForFunction(() => document.querySelectorAll("#panes .pane").length === 2);
+  check((await pcv.locator("#panes .pane").nth(0).locator(".tab.active").getAttribute("data-path")) === "Ideas.canvas", "the canvas stays in its pane");
+  await pcv.waitForFunction(() => document.querySelectorAll("#panes .pane")[1].querySelector(".tab.active[data-path='Welcome.md']"));
+
+  step = "canvas: Add note picks a note from the switcher";
+  await pcv.locator("#panes .pane").nth(0).locator('.canvas-host [data-act="add-note"]').click();
+  await pcv.waitForSelector("#switcher-input");
+  await pcv.keyboard.type("Formatting");
+  await pcv.keyboard.press("Enter");
+  await pcv.waitForFunction(() => JSON.parse(window.__mock.text("Ideas.canvas")).nodes.some((n) => n.file === "Formatting.md"));
+  await pcv.locator("#panes .pane").nth(0).locator('.canvas-host [data-act="zoom-fit"]').click();
+
+  step = "canvas: unknown fields survive a save, and a change on disk is picked up";
+  await pcv.evaluate(() => window.__mock.outside.write("Extra.canvas", JSON.stringify({ nodes: [{ id: "a", type: "text", x: 0, y: 0, width: 200, height: 60, text: "x", future: { k: [1] } }], edges: [], meta: "keep" })));
+  await pcv.waitForSelector('#left .tnode[data-path="Extra.canvas"]');
+  await pcv.locator('#left .tnode[data-path="Extra.canvas"]').click();
+  await pcv.waitForSelector('.cv-node[data-id="a"]');
+  await pcv.locator('.cv-node[data-id="a"] .cv-card').click();
+  await pcv.keyboard.press("Control+d");
+  await pcv.waitForFunction(() => JSON.parse(window.__mock.text("Extra.canvas")).nodes.length === 2);
+  const cvExtra = JSON.parse(await pcv.evaluate(() => window.__mock.text("Extra.canvas")));
+  check(cvExtra.meta === "keep" && cvExtra.nodes.every((n) => n.future && n.future.k[0] === 1), "unknown fields kept on the file and on the cards");
+  await pcv.evaluate(() => window.__mock.outside.write("Extra.canvas", JSON.stringify({ nodes: [], edges: [] })));
+  await pcv.waitForFunction(() => document.querySelectorAll(".canvas-host:not([hidden]) .cv-node").length === 0);
+
+  step = "canvas: New canvas command and the tree menu";
+  await pcv.keyboard.press("Control+p");
+  await pcv.keyboard.type("new canvas");
+  await pcv.keyboard.press("Enter");
+  await pcv.waitForFunction(() => window.__mock.files.has("Untitled.canvas") || window.__mock.files.has("Daily/Untitled.canvas"));
+  await pcv.locator('#left .tnode.folder[data-path="Daily"]').click({ button: "right" });
+  await pcv.getByRole("menuitem", { name: "New canvas" }).click();
+  await pcv.waitForFunction(() => window.__mock.files.has("Daily/Untitled.canvas"));
+  await pcv.context().close();
 
   step = "selftest flow";
   const page2 = await newPage("?selftest");
