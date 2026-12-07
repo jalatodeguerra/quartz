@@ -122,8 +122,12 @@ export function openGraphTab() {
  * One graph inside `container`. mode "global": fills the container and has the settings panel; "local": the graph around the
  * open note, with a depth slider. Returns { show, hide, destroy, api }.
  */
-export function createGraphView(container, { mode = "global", paneIndex = () => state.focus } = {}) {
+export function createGraphView(container, { mode = "global", paneIndex = () => state.focus, pin = null } = {}) {
+  // `pin` ({ note, depth, onDepth(d) }): a local graph of one fixed note with its own depth (a graph card on a canvas)
+  // instead of the note that is open and the depth of the settings.
   const local = mode === "local";
+  const hereNote = () => (pin ? pin.note : currentNote());
+  const depthNow = () => (pin ? pin.depth : state.graph.depth);
   const canvas = el("canvas.gv-canvas", { tabindex: "0", role: "img", "aria-label": local ? "Local graph" : "Graph of the vault" });
   const ctx = canvas.getContext("2d");
   const info = el("div.gv-info", { "aria-live": "polite" });
@@ -209,9 +213,9 @@ export function createGraphView(container, { mode = "global", paneIndex = () => 
       links = links.filter((e) => ok.has(e.from) && ok.has(e.to));
     }
     if (local) {
-      const here = currentNote();
+      const here = hereNote();
       if (here && list.some((n) => n.path === here)) {
-        const set = neighbourhood(links, here, s.depth);
+        const set = neighbourhood(links, here, depthNow());
         list = list.filter((n) => set.has(n.path));
         links = links.filter((e) => set.has(e.from) && set.has(e.to));
       } else {
@@ -287,7 +291,7 @@ export function createGraphView(container, { mode = "global", paneIndex = () => 
 
   function updateInfo() {
     if (local) {
-      const here = currentNote();
+      const here = hereNote();
       empty.hidden = nodes.length > 0 || !loaded;
       empty.textContent = here ? "No links yet." : "Open a note to see its links.";
       info.textContent = "";
@@ -331,7 +335,7 @@ export function createGraphView(container, { mode = "global", paneIndex = () => 
   }
 
   function nodeColor(o) {
-    if (o.path === currentNote() && o.kind === "note") return colors.acc;
+    if (o.path === hereNote() && o.kind === "note") return colors.acc;
     if (o.group) return o.group;
     if (o.kind === "attachment") return colors.image;
     if (o.kind === "tag") return colors.tag;
@@ -455,9 +459,12 @@ export function createGraphView(container, { mode = "global", paneIndex = () => 
   function resize() {
     const r = container.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return;
-    dpr = window.devicePixelRatio || 1;
-    w = Math.round(r.width);
-    h = Math.round(r.height);
+    // The layout size, not the drawn one: on a zoomed canvas card the box is scaled, the pixels are sharpened by that scale.
+    const lw = container.clientWidth || r.width;
+    const lh = container.clientHeight || r.height;
+    dpr = (window.devicePixelRatio || 1) * (pin && lw ? Math.min(3, Math.max(0.5, r.width / lw)) : 1);
+    w = Math.round(lw);
+    h = Math.round(lh);
     canvas.width = Math.round(w * dpr);
     canvas.height = Math.round(h * dpr);
     canvas.style.width = w + "px";
@@ -472,7 +479,10 @@ export function createGraphView(container, { mode = "global", paneIndex = () => 
 
   function local2(e) {
     const r = canvas.getBoundingClientRect();
-    return { x: e.clientX - r.left, y: e.clientY - r.top };
+    // On a transformed page (a graph card on a zoomed canvas) the box is scaled: back to the canvas' own pixels.
+    const kx = r.width ? w / r.width : 1;
+    const ky = r.height ? h / r.height : 1;
+    return { x: (e.clientX - r.left) * kx, y: (e.clientY - r.top) * ky };
   }
 
   function nodeAt(sx, sy) {
@@ -648,7 +658,7 @@ export function createGraphView(container, { mode = "global", paneIndex = () => 
 
   function buildLocalBar() {
     const out = el("span.gv-depth-value", { id: "gvl-depth-value" });
-    const input = el("input", { type: "range", id: "gvl-depth", min: "1", max: "3", step: "1", "aria-label": "Depth of the local graph", oninput: () => { state.graph.depth = +input.value; emit("graph"); } });
+    const input = el("input", { type: "range", id: "gvl-depth", min: "1", max: "3", step: "1", "aria-label": "Depth of the local graph", oninput: () => { if (pin) { pin.depth = +input.value; if (pin.onDepth) pin.onDepth(pin.depth); syncControls(); rebuild({ refit: true }); } else { state.graph.depth = +input.value; emit("graph"); } } });
     controls.depth = input;
     controls.depthOut = out;
     const bar = el("div.gv-lbar", {},
@@ -669,8 +679,8 @@ export function createGraphView(container, { mode = "global", paneIndex = () => 
   function syncControls() {
     const s = state.graph;
     for (const key of ["tags", "attachments", "unresolved", "orphans"]) if (controls[key]) controls[key].checked = !!s[key];
-    for (const key of ["nodeSize", "linkDistance", "repulsion", "depth"]) if (controls[key] && document.activeElement !== controls[key]) controls[key].value = String(s[key]);
-    if (controls.depthOut) controls.depthOut.textContent = String(s.depth);
+    for (const key of ["nodeSize", "linkDistance", "repulsion", "depth"]) if (controls[key] && document.activeElement !== controls[key]) controls[key].value = String(key === "depth" ? depthNow() : s[key]);
+    if (controls.depthOut) controls.depthOut.textContent = String(depthNow());
     if (controls.search && document.activeElement !== controls.search) controls.search.value = s.search;
     if (controls.groups && document.activeElement !== controls.groups) controls.groups.value = s.groups;
     if (panel) {
@@ -693,13 +703,13 @@ export function createGraphView(container, { mode = "global", paneIndex = () => 
     if (s.repulsion !== was.repulsion) { sim.params.repulsion = s.repulsion; sim.reheat(0.6); }
     if (s.nodeSize !== was.nodeSize) { sizeNodes(); sim.reheat(0.3); }
     if (s.unresolved !== was.unresolved || s.attachments !== was.attachments || s.tags !== was.tags) { load(); return; }
-    if (s.search !== was.search || s.orphans !== was.orphans || s.groups !== was.groups || (local && s.depth !== was.depth)) rebuild({ refit: true });
+    if (s.search !== was.search || s.orphans !== was.orphans || s.groups !== was.groups || (local && !pin && s.depth !== was.depth)) rebuild({ refit: true });
     invalidate();
   }
 
   const offs = [
     on("graph", onSettings),
-    on("graphcurrent", () => { if (!visible) return; if (local) rebuild(); else invalidate(); }),
+    on("graphcurrent", () => { if (!visible || pin) return; if (local) rebuild(); else invalidate(); }),
     on("tree", () => { if (visible) soon(250); }),
   ];
   onEvent("links.changed", () => { if (visible) soon(); });
@@ -725,7 +735,8 @@ export function createGraphView(container, { mode = "global", paneIndex = () => 
     get frames() { return frames; },
     get canvas() { return canvas; },
     get loaded() { return loaded; },
-    get current() { return currentNote(); },
+    get current() { return hereNote(); },
+    get depth() { return depthNow(); },
     get dpr() { return dpr; },
     /** Where a node is on the page, in client coordinates (for the tests to point at it). */
     pointOf(path) {
@@ -745,7 +756,8 @@ export function createGraphView(container, { mode = "global", paneIndex = () => 
       visible = true;
       resize();
       if (was) { invalidate(); return; }
-      if (local) window.__graphLocal = api; else window.__graph = api;
+      if (pin) (window.__graphCards = window.__graphCards || new Set()).add(api);
+      else if (local) window.__graphLocal = api; else window.__graph = api;
       trackCurrent();
       applied = { ...state.graph };
       sim.params.linkDistance = state.graph.linkDistance;
@@ -754,12 +766,14 @@ export function createGraphView(container, { mode = "global", paneIndex = () => 
       if (!loaded || sig !== JSON.stringify(wanted())) load(); else rebuild();
       invalidate();
     },
+    resize() { if (visible) resize(); },
     hide() {
       visible = false;
       cancelAnimationFrame(raf);
       raf = 0;
       pointers.clear();
       session = null;
+      if (pin && window.__graphCards) window.__graphCards.delete(api);
       const mine = local ? window.__graphLocal : window.__graph;
       if (mine === api) { if (local) window.__graphLocal = null; else window.__graph = null; }
     },

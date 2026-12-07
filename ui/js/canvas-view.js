@@ -9,6 +9,12 @@
 //  - Pan: drag empty space, Space + drag, middle button, wheel; zoom: Ctrl+wheel, pinch, + / - / 0, Shift+1 (fit).
 //    Select: click, Shift+click, Shift+drag on empty space (rubber band). Move and resize snap to the grid; Alt turns that off.
 //  - Edges: drag from a dot on the side of a card to another card. Double-click an edge to name it.
+//  - File cards by kind: a note is a live editor (the real live-preview CodeMirror on the note's shared document, see
+//    editor.js attachNoteCard; read-only until double-clicked, Esc leaves; only for cards in view at a legible zoom, at most
+//    LIVE_MAX of them, otherwise a static preview), a .base is the database (base-view embed), a file with
+//    `quartz: {kind: "graph", depth}` is the local graph of its note, a .canvas is a thumbnail of that canvas.
+//  - Layout: snap to grid (a toggle kept in the file's top level `quartz` field), smart guides while dragging, align,
+//    distribute, tidy up and a layered auto-layout (canvas-layout.js), from the toolbar, the context menu and the keyboard.
 //  - Everything that changes the canvas goes through history (Ctrl+Z / Ctrl+Shift+Z) and a debounced save (canvas.write with
 //    base_mtime). Fields the view does not know are kept: the cards and edges are the very objects read from the file.
 import { request, onEvent, vaultUrl } from "./backend.js";
@@ -19,7 +25,11 @@ import { openFile } from "./tabs.js";
 import { splitPane } from "./panes.js";
 import { openExternal, gotoNote } from "./links.js";
 import { openSwitcher } from "./switcher.js";
-import { menuAt } from "./menu.js";
+import { menuAt, openMenu } from "./menu.js";
+import { attachNoteCard, openText } from "./editor.js";
+import { createBaseView } from "./base-view.js";
+import { createGraphView } from "./graph-view.js";
+import * as L from "./canvas-layout.js";
 import { renderMarkdown, stripFrontMatter } from "./canvas-md.js";
 import * as M from "./canvas-model.js";
 
@@ -28,11 +38,17 @@ const MIN_ZOOM = 0.1;
 const MAX_ZOOM = 3;
 const NS = "http://www.w3.org/2000/svg";
 const DRAG_PX = 3;
+const LIVE_MAX = { note: 12, base: 6, graph: 6 }; // live cards at a time, by kind
+const LIVE_MIN_ZOOM = { note: 0.5, base: 0.3, graph: 0.3 }; // below this zoom a card shows its static preview
+const LIVE_MARGIN = 240; // screen px around the view in which cards are already made live
+const GUIDE_PX = 6;
+const ANIM_MS = 260;
 
 const bus = new EventTarget(); // "saved" (a canvas was written) and "preview" (a note changed)
 const instances = new Set();
 const viewports = new Map(); // path -> { x, y, z }, kept while the page lives
 const previews = new Map(); // note path -> Promise of its text (null when it can't be read)
+const thumbs = new Map(); // canvas path -> Promise of its parsed file (null when it can't be read)
 
 /** Writes every canvas with unsaved changes now (the editor calls this on Ctrl+S, closing and quitting). */
 export function flushCanvases() {
@@ -50,6 +66,39 @@ function loadPreview(path) {
     previews.set(path, request("note.read", { path }).then((r) => r.text, () => null));
   }
   return previews.get(path);
+}
+
+function loadThumb(path) {
+  if (!thumbs.has(path)) thumbs.set(path, request("canvas.read", { path }).then((r) => r.canvas, () => null));
+  return thumbs.get(path);
+}
+
+/** A small picture of a canvas: its cards as boxes (with the first words) and its edges, in one SVG. */
+function thumbnail(c) {
+  const list = (Array.isArray(c.nodes) ? c.nodes : []).filter((n) => n && Number.isFinite(n.x) && Number.isFinite(n.y) && Number.isFinite(n.width) && Number.isFinite(n.height));
+  const b = M.bounds(list);
+  if (!b) return el("span.cv-placeholder", {}, "Empty canvas");
+  const pad = Math.max(b.w, b.h) * 0.04 + 10;
+  const svg = svgEl("svg", { class: "cv-thumb", viewBox: `${b.x - pad} ${b.y - pad} ${b.w + pad * 2} ${b.h + pad * 2}`, preserveAspectRatio: "xMidYMid meet" });
+  const fs = Math.max(14, Math.max(b.w, b.h) / 45);
+  const byId = new Map(list.map((n) => [n.id, n]));
+  for (const n of list.filter((x) => x.type === "group")) svg.append(svgEl("rect", { class: "cv-thumb-group", x: n.x, y: n.y, width: n.width, height: n.height, rx: fs, style: M.colorOf(n.color) ? `--c:${M.colorOf(n.color)}` : "" }));
+  for (const e of Array.isArray(c.edges) ? c.edges : []) {
+    const a = byId.get(e.fromNode);
+    const z = byId.get(e.toNode);
+    if (a && z) svg.append(svgEl("path", { class: "cv-thumb-edge", d: M.edgeGeometry(e, a, z).d, style: M.colorOf(e.color) ? `--c:${M.colorOf(e.color)}` : "" }));
+  }
+  for (const n of list.filter((x) => x.type !== "group")) {
+    svg.append(svgEl("rect", { class: "cv-thumb-card", x: n.x, y: n.y, width: n.width, height: n.height, rx: fs * 0.5, style: M.colorOf(n.color) ? `--c:${M.colorOf(n.color)}` : "" }));
+    const label = n.type === "text" ? String(n.text || "").replace(/^#+\s*/, "").split("\n").find((x) => x.trim()) : n.type === "file" ? fileTitle(String(n.file || "")) : n.type === "link" ? String(n.url || "") : "";
+    if (label) {
+      const max = Math.max(3, Math.floor(n.width / (fs * 0.62)));
+      const t = svgEl("text", { class: "cv-thumb-text", x: n.x + fs * 0.6, y: n.y + fs * 1.5, "font-size": fs });
+      t.textContent = label.length > max ? label.slice(0, max - 1) + "…" : label;
+      svg.append(t);
+    }
+  }
+  return svg;
 }
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -78,6 +127,10 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   const nodeEls = new Map(); // id -> element of a card
   const edgeEls = new Map(); // id -> { g, hit, line, to, from, label }
   const touches = new Map();
+  const lives = new Map(); // node id -> { kind, host, inst, detach, gone } for the cards that are live (editor, database, graph)
+  let liveFrame = 0;
+  let zoomTimer = null;
+  let anim = null; // the layout animation running: { finish() }
   const self = {};
 
   // ---- the DOM -----------------------------------------------------------------------------------------------
@@ -87,13 +140,15 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   const tempPath = svgEl("path", { class: "cv-temp" });
   edgesSvg.append(tempPath);
   const nodesLayer = el("div.cv-nodes");
-  const world = el("div.cv-world", {}, groupsLayer, edgesSvg, nodesLayer);
+  const guidesLayer = el("div.cv-guides");
+  const world = el("div.cv-world", {}, groupsLayer, edgesSvg, nodesLayer, guidesLayer);
   const rubber = el("div.cv-rubber", { hidden: true });
   const hint = el("div.cv-hint", {}, "Double-click to add a card. Drag a note from the file tree to add it.");
   const view = el("div.cv-view", { tabindex: "0", role: "application", "aria-label": "Canvas" }, world, rubber, hint);
   const msg = el("div.cv-msg", { hidden: true });
 
   const btn = (act, label, ic, extra = {}) => el("button.cv-btn", { type: "button", "data-act": act, title: label, "aria-label": label, html: icon(ic, 16), ...extra });
+  let snapBtn;
   const undoBtn = btn("undo", "Undo (Ctrl+Z)", "undo");
   const redoBtn = btn("redo", "Redo (Ctrl+Shift+Z)", "redo");
   const bar = el("div.cv-bar", { role: "toolbar", "aria-label": "Canvas tools" },
@@ -101,6 +156,10 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     btn("add-note", "Add note from the vault", "note"),
     btn("add-link", "Add link card", "link"),
     btn("add-group", "Add group", "group"),
+    btn("add-menu", "Add a card, database, graph or canvas…", "plus", { "aria-haspopup": "menu" }),
+    el("span.cv-sep"),
+    snapBtn = btn("snap", "Snap to grid (G)", "grid", { "aria-pressed": "true" }),
+    btn("layout-menu", "Align, distribute and lay out…", "layout", { "aria-haspopup": "menu" }),
     el("span.cv-sep"), undoBtn, redoBtn);
   const zoomLabel = el("button.cv-zoom", { type: "button", "data-act": "zoom-reset", title: "Reset zoom to 100%", "aria-label": "Reset zoom" }, "100%");
   const zoomBar = el("div.cv-bar.cv-zoombar", { role: "toolbar", "aria-label": "Zoom" },
@@ -121,7 +180,12 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   const edges = () => doc.edges;
   const byId = (id) => doc.nodes.find((n) => n.id === id);
   const snapshot = () => JSON.stringify([doc.nodes, doc.edges]);
+  const byIdSafe = (id) => (doc ? byId(id) : null);
   const shownNow = () => path !== null && doc !== null;
+  const quartzOf = () => (doc && doc.quartz && typeof doc.quartz === "object" && !Array.isArray(doc.quartz) ? doc.quartz : {});
+  const snapOn = () => quartzOf().snap !== false;
+  /** Snaps a coordinate to the grid when snapping is on (`flip`: Alt held, which turns it the other way for one drag). */
+  const sn = (v, flip = false) => ((snapOn() !== flip) ? M.snap(v) : Math.round(v));
 
   function toWorld(cx, cy) {
     const r = view.getBoundingClientRect();
@@ -211,6 +275,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   }
 
   const onSaved = (e) => {
+    if (thumbs.delete(e.detail.path) && shownNow()) for (const n of nodes()) if (n.type === "file" && n.file === e.detail.path) fillNode(n, true);
     if (e.detail.from === self || !path || e.detail.path !== path || dirty || container.hidden) return;
     load().then((ok) => { if (ok) { history.clear(); pruneSelection(); renderAll(); } });
   };
@@ -229,6 +294,9 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     zoomLabel.textContent = Math.round(vp.z * 100) + "%";
     if (path && !embed) viewports.set(path, { ...vp });
     placeSeltools();
+    scheduleLive();
+    clearTimeout(zoomTimer);
+    zoomTimer = setTimeout(() => { for (const l of lives.values()) if (l.kind === "graph" && l.inst) l.inst.resize(); }, 250); // sharper pixels at the new zoom
   }
 
   function zoomAt(factor, cx, cy) {
@@ -269,6 +337,9 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     }
     // In a note the page keeps scrolling until the canvas was clicked.
     if (embed && !view.contains(document.activeElement)) return;
+    // A card being worked in (editor, table) scrolls itself.
+    const act = e.target.closest && e.target.closest(".cv-live");
+    if (act && !act.inert) return;
     // A card with more text than fits scrolls itself first.
     const sc = e.target.closest && e.target.closest(".cv-scroll");
     if (sc && sc.scrollHeight > sc.clientHeight + 1 && ((e.deltaY < 0 && sc.scrollTop > 0) || (e.deltaY > 0 && sc.scrollTop + sc.clientHeight < sc.scrollHeight - 1))) return;
@@ -308,6 +379,8 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     for (const [id, e] of nodeEls) e.classList.toggle("sel", sel.has(id));
     for (const [id, p] of edgeEls) p.g.classList.toggle("sel", id === selEdge);
     world.classList.toggle("single", sel.size === 1 && !selEdge);
+    snapBtn.setAttribute("aria-pressed", String(snapOn()));
+    snapBtn.classList.toggle("on", snapOn());
     undoBtn.disabled = !history.canUndo();
     redoBtn.disabled = !history.canRedo();
     const any = sel.size > 0 || selEdge !== null;
@@ -384,13 +457,16 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     return e;
   }
 
+  const keyOf = (n) => n.type + "|" + (n.type === "text" ? n.text : n.type === "file" ? n.file + "#" + (n.subpath || "") + "|" + (n.quartz && n.quartz.kind || "") : n.type === "link" ? n.url : n.label);
+
   /** Puts the content of a card in place (again only when what it shows changed, or `force`). */
   function fillNode(n, force = false) {
     const e = nodeEls.get(n.id);
     if (!e || (editing && editing.id === n.id)) return;
-    const key = n.type + "|" + (n.type === "text" ? n.text : n.type === "file" ? n.file + "#" + (n.subpath || "") : n.type === "link" ? n.url : n.label);
+    const key = keyOf(n);
     if (!force && e._key === key) return;
     e._key = key;
+    if (lives.has(n.id)) { unmountLive(n.id, { refill: false }); scheduleLive(); }
     const p = e._parts;
     if (n.type === "group") {
       p.label.textContent = n.label || "";
@@ -433,13 +509,30 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
       const img = el("img", { src: vaultUrl(file), alt: fileTitle(file), draggable: "false" });
       img.addEventListener("error", () => p.body.replaceChildren(el("span.cv-missing", {}, "Can't load " + file)));
       p.body.replaceChildren(img);
+    } else if (kind === "md" && isGraph(n)) {
+      p.body.className = "cv-body cv-statusbody";
+      p.body.replaceChildren(el("span", { html: icon("graph", 28, "", 1.4) }), el("span", {}, "Local graph of " + fileTitle(file)));
+      p.head.replaceChildren(el("span.cv-ic", { html: icon("graph", 14) }), el("span.cv-title", {}, "Graph · " + fileTitle(file)));
     } else if (kind === "md") {
       p.body.className = "cv-body cv-md cv-scroll cv-notebody";
       if (!p.body.firstChild) p.body.textContent = "Loading…";
+      const open = openText(file);
+      if (open !== null) { renderMarkdown(p.body, stripFrontMatter(open).replace(/^\s+/, ""), 4000); return; }
       loadPreview(file).then((text) => {
         if (nodeEls.get(n.id) !== e || e._key.split("|")[1] !== file + "#" + (n.subpath || "")) return;
         if (text === null) { p.body.className = "cv-body cv-missing"; p.body.replaceChildren(el("span", {}, "Can't read " + file)); return; }
         renderMarkdown(p.body, stripFrontMatter(text).replace(/^\s+/, ""), 4000);
+      });
+    } else if (kind === "base") {
+      p.body.className = "cv-body cv-statusbody";
+      p.body.replaceChildren(el("span", { html: icon("table", 28, "", 1.4) }), el("span", {}, "Database " + fileTitle(file) + (n.subpath ? " · " + n.subpath.replace(/^#/, "") : "")));
+    } else if (kind === "canvas") {
+      p.body.className = "cv-body cv-canvasbody";
+      if (!p.body.firstChild) p.body.textContent = "Loading…";
+      loadThumb(file).then((c) => {
+        if (nodeEls.get(n.id) !== e || e._key.split("|")[1] !== file + "#" + (n.subpath || "")) return;
+        if (!c) { p.body.className = "cv-body cv-missing"; p.body.replaceChildren(el("span", {}, "Can't read " + file)); return; }
+        p.body.replaceChildren(thumbnail(c));
       });
     } else {
       p.body.className = "cv-body cv-filebody";
@@ -447,9 +540,148 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     }
   }
 
+  const isGraph = (n) => !!(n.quartz && typeof n.quartz === "object" && n.quartz.kind === "graph");
+
+  // ---- live cards: the editor, the database and the graph of a file card --------------------------------------------
+
+  /** "note", "base" or "graph" for a file card that can be made live, else "". */
+  function liveKind(n) {
+    if (n.type !== "file" || typeof n.file !== "string") return "";
+    const node = state.files.get(n.file);
+    if (!node) return "";
+    const k = fileKind(node.ext);
+    if (k === "base") return "base";
+    if (k === "md") return isGraph(n) ? "graph" : embed ? "" : "note"; // no editors inside the embed of a note
+    return "";
+  }
+
+  function scheduleLive() {
+    if (liveFrame || !shownNow()) return;
+    liveFrame = requestAnimationFrame(() => { liveFrame = 0; refreshLive(); });
+  }
+
+  /** Makes the cards that are in sight and big enough live, unmakes the others, at most LIVE_MAX of each kind. */
+  function refreshLive() {
+    if (!shownNow() || container.hidden || !view.clientWidth) return;
+    const vw = view.clientWidth;
+    const vh = view.clientHeight;
+    const want = [];
+    for (const n of nodes()) {
+      const k = liveKind(n);
+      if (!k || vp.z < LIVE_MIN_ZOOM[k]) continue;
+      const x0 = vp.x + n.x * vp.z;
+      const y0 = vp.y + n.y * vp.z;
+      const x1 = x0 + n.width * vp.z;
+      const y1 = y0 + n.height * vp.z;
+      if (x1 < -LIVE_MARGIN || y1 < -LIVE_MARGIN || x0 > vw + LIVE_MARGIN || y0 > vh + LIVE_MARGIN) continue;
+      want.push({ n, k, d: Math.hypot((x0 + x1) / 2 - vw / 2, (y0 + y1) / 2 - vh / 2) });
+    }
+    want.sort((a, b) => a.d - b.d);
+    const used = { note: 0, base: 0, graph: 0 };
+    const keep = new Set();
+    for (const w of want) {
+      const active = editing && editing.id === w.n.id;
+      if (used[w.k] >= LIVE_MAX[w.k] && !active) continue;
+      used[w.k]++;
+      keep.add(w.n.id);
+    }
+    if (editing) keep.add(editing.id);
+    for (const id of [...lives.keys()]) if (!keep.has(id)) unmountLive(id);
+    for (const w of want) if (keep.has(w.n.id) && !lives.has(w.n.id)) mountLive(w.n, w.k);
+  }
+
+  async function mountLive(n, kind) {
+    const e = nodeEls.get(n.id);
+    if (!e || !e._parts.card || lives.has(n.id)) return;
+    const host = el("div.cv-live.cv-live-" + kind, { "data-kind": kind });
+    host.inert = true;
+    const rec = { kind, host, inst: null, detach: null, gone: false, view: null };
+    lives.set(n.id, rec);
+    e._parts.card.append(host);
+    try {
+      const fresh = () => (doc && byId(n.id)) || n;
+      if (kind === "note") {
+        const r = await attachNoteCard(n.file, host, { subpath: n.subpath, gone: () => rec.gone });
+        if (!r) return;
+        rec.view = r.view;
+        rec.detach = r.detach;
+        if (rec.gone) { r.detach(); return; }
+      } else if (kind === "base") {
+        host.classList.add("base-view", "bv-embed");
+        const inst = createBaseView(host, { paneIndex, embed: { view: String(n.subpath || "").replace(/^#/, ""), onOpen: (ev) => openNode(fresh(), ev), onSize: () => {} } });
+        rec.inst = inst;
+        rec.detach = () => inst.destroy();
+        await inst.show(n.file);
+      } else {
+        const pin = {
+          note: n.file,
+          depth: clamp(Math.round(Number(n.quartz.depth) || 1), 1, 3),
+          onDepth: (d) => {
+            const cur = fresh();
+            change(() => { cur.quartz = { ...cur.quartz, depth: d }; });
+          },
+        };
+        const inst = createGraphView(host, { mode: "local", paneIndex, pin });
+        rec.inst = inst;
+        rec.detach = () => inst.destroy();
+        inst.show();
+      }
+      if (rec.gone) return;
+      e.classList.add("has-live");
+    } catch (err) {
+      unmountLive(n.id);
+    }
+  }
+
+  function unmountLive(id, { refill = true } = {}) {
+    const rec = lives.get(id);
+    if (!rec) return;
+    lives.delete(id);
+    rec.gone = true;
+    if (editing && editing.id === id) endEditing(true);
+    // What the card shows statically from now on is what the editor had (the note may not be open anywhere else).
+    const file = byIdSafe(id) && byIdSafe(id).file;
+    if (rec.view && file) {
+      previews.set(file, Promise.resolve(rec.view.state.doc.toString()));
+      bus.dispatchEvent(new CustomEvent("preview", { detail: { path: file } }));
+    }
+    try { if (rec.inst && rec.inst.hide) rec.inst.hide(); if (rec.detach) rec.detach(); } catch (err) { /* the view is gone anyway */ }
+    rec.host.remove();
+    const e = nodeEls.get(id);
+    if (e) e.classList.remove("has-live", "cv-active");
+    const n = refill && doc ? byId(id) : null;
+    if (n && e) fillNode(n, true); // the static preview, with what was typed
+  }
+
+  /** Double-click or Enter on a live card: it takes the keyboard (Esc gives it back). */
+  function activateLive(n) {
+    const rec = lives.get(n.id);
+    const e = nodeEls.get(n.id);
+    if (!rec || !e || !e.classList.contains("has-live")) return false;
+    if (editing && editing.id === n.id) return true;
+    endEditing(true);
+    rec.host.inert = false;
+    e.classList.add("cv-active");
+    editing = {
+      id: n.id,
+      close: () => {
+        if (!editing || editing.id !== n.id) return;
+        editing = null;
+        rec.host.inert = true;
+        e.classList.remove("cv-active");
+        if (rec.gone) return;
+        if (document.activeElement && rec.host.contains(document.activeElement)) document.activeElement.blur();
+        view.focus({ preventScroll: true });
+      },
+    };
+    if (rec.view) rec.view.focus();
+    else (rec.host.querySelector("canvas, input, button, [tabindex]") || rec.host).focus?.({ preventScroll: true });
+    return true;
+  }
+
   function syncNodes() {
     const live = new Set(nodes().map((n) => n.id));
-    for (const [id, e] of nodeEls) if (!live.has(id)) { e.remove(); nodeEls.delete(id); }
+    for (const [id, e] of nodeEls) if (!live.has(id)) { unmountLive(id, { refill: false }); e.remove(); nodeEls.delete(id); }
     for (const n of nodes()) applyNode(n);
   }
 
@@ -508,12 +740,14 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     syncEdges();
     hint.hidden = nodes().length > 0;
     markSelection();
+    scheduleLive();
   }
 
   // ---- changing the canvas ---------------------------------------------------------------------------------------
 
   /** Runs `fn` as one undoable change and saves afterwards. */
   function change(fn) {
+    if (anim) anim.finish();
     history.push(snapshot());
     fn();
     renderAll();
@@ -530,11 +764,13 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   }
 
   function undo() {
+    if (anim) anim.finish();
     const s = history.undo(snapshot());
     if (s !== null) restore(s);
   }
 
   function redo() {
+    if (anim) anim.finish();
     const s = history.redo(snapshot());
     if (s !== null) restore(s);
   }
@@ -548,7 +784,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     const c = at || viewCenter();
     const w = props.width ?? 250;
     const h = props.height ?? 60;
-    const pos = freeSpot(M.snap(c.x - w / 2), M.snap(c.y - h / 2));
+    const pos = freeSpot(sn(c.x - w / 2), sn(c.y - h / 2));
     const n = { id: M.newId(), x: pos.x, y: pos.y, width: w, height: h, ...props };
     n.width = w;
     n.height = h;
@@ -564,16 +800,44 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     return n;
   }
 
-  function addNote() {
-    openSwitcher({ placeholder: "Add a note to the canvas…", onPick: (p) => { addFile(p); view.focus({ preventScroll: true }); } });
-  }
+  function addNote() { pickAndAdd("note"); }
 
   function addFile(p, at) {
     const node = state.files.get(p);
-    if (!node || node.kind === "folder") return null;
+    if (!node || node.kind === "folder" || p === path) return null;
     const kind = fileKind(node.ext);
-    const size = kind === "image" ? { width: 320, height: 240 } : kind === "md" ? { width: 400, height: 300 } : { width: 260, height: 80 };
+    const size = kind === "image" ? { width: 320, height: 240 } : kind === "md" ? { width: 400, height: 300 }
+      : kind === "base" ? { width: 560, height: 360 } : kind === "canvas" ? { width: 360, height: 240 } : { width: 260, height: 80 };
     return addNode({ type: "file", file: p, ...size }, { at });
+  }
+
+  function addGraph(p, at) {
+    if (!state.files.has(p)) return null;
+    return addNode({ type: "file", file: p, width: 380, height: 320, quartz: { kind: "graph", depth: 1 } }, { at });
+  }
+
+  /** Picks a file of one kind from the switcher and adds it as a card. */
+  function pickAndAdd(what, at) {
+    const spec = {
+      note: { placeholder: "Add a note to the canvas…", accept: () => true, add: addFile },
+      base: { placeholder: "Add a database to the canvas…", accept: (f) => fileKind(f.ext) === "base", add: addFile },
+      canvas: { placeholder: "Add a canvas to the canvas…", accept: (f) => fileKind(f.ext) === "canvas" && f.path !== path, add: addFile },
+      graph: { placeholder: "Local graph of which note?", accept: (f) => fileKind(f.ext) === "md", add: addGraph },
+    }[what];
+    openSwitcher({ placeholder: spec.placeholder, accept: spec.accept, onPick: (p) => { spec.add(p, at); view.focus({ preventScroll: true }); } });
+  }
+
+  function addMenuItems(at) {
+    return [
+      { label: "Text card", run: () => addText(at) },
+      { label: "Note…", run: () => pickAndAdd("note", at) },
+      { label: "Database…", run: () => pickAndAdd("base", at) },
+      { label: "Local graph of a note…", run: () => pickAndAdd("graph", at) },
+      { label: "Canvas…", run: () => pickAndAdd("canvas", at) },
+      { label: "Link card", run: () => addLink("", at) },
+      { sep: true },
+      { label: "Group", run: addGroup },
+    ];
   }
 
   function addLink(url, at) {
@@ -656,6 +920,193 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     const out = new Set(picked);
     for (const g of picked) if (g.type === "group") for (const m of M.groupMembers(nodes(), g)) out.add(m);
     return [...out];
+  }
+
+  // ---- layout: snap, align, distribute, tidy up, auto-layout -------------------------------------------------------------
+
+  function setSnap(on) {
+    if (!doc) return;
+    const q = { ...quartzOf() };
+    if (on) delete q.snap; else q.snap = false;
+    if (Object.keys(q).length) doc.quartz = q; else delete doc.quartz;
+    markSelection();
+    scheduleSave();
+  }
+
+  /** The selected cards, without those that lie inside a selected group (they move with it). */
+  function topSelection() {
+    const picked = nodes().filter((n) => sel.has(n.id));
+    const inside = new Set();
+    for (const g of picked) if (g.type === "group") for (const m of M.groupMembers(nodes(), g)) inside.add(m);
+    return picked.filter((n) => !inside.has(n));
+  }
+
+  /** Where every card ends up when `moves` (card -> {x, y}) is applied: a group takes the cards inside it along. */
+  function withMembers(moves) {
+    const out = new Map();
+    for (const [n, p] of moves) {
+      out.set(n, p);
+      if (n.type !== "group") continue;
+      for (const m of M.groupMembers(nodes(), n)) if (!moves.has(m)) out.set(m, { x: m.x + p.x - n.x, y: m.y + p.y - n.y });
+    }
+    return out;
+  }
+
+  function finishMoves(final) {
+    for (const [n, p] of final) { n.x = p.x; n.y = p.y; }
+  }
+
+  /** Applies new positions as one undoable change, gliding there when `glide`. */
+  function moveCards(moves, { glide = false } = {}) {
+    const final = withMembers(moves);
+    if (!final.size) return;
+    if (anim) anim.finish();
+    const reduce = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!glide || reduce) { change(() => finishMoves(final)); return; }
+    const before = snapshot();
+    history.push(before);
+    const from = new Map([...final.keys()].map((n) => [n, { x: n.x, y: n.y }]));
+    const ids = new Set([...final.keys()].map((n) => n.id));
+    const t0 = performance.now();
+    let raf = 0;
+    const draw = (k) => {
+      for (const [n, p] of final) {
+        const f = from.get(n);
+        n.x = Math.round(f.x + (p.x - f.x) * k);
+        n.y = Math.round(f.y + (p.y - f.y) * k);
+        const ne = nodeEls.get(n.id);
+        if (ne) applyGeometry(n, ne);
+      }
+      for (const ed of edgesOf(ids)) applyEdge(ed);
+      placeSeltools();
+    };
+    const finish = () => {
+      cancelAnimationFrame(raf);
+      anim = null;
+      finishMoves(final);
+      for (const n of final.keys()) { const ne = nodeEls.get(n.id); if (ne) applyGeometry(n, ne); }
+      syncEdges();
+      if (snapshot() === before) history.drop(); else scheduleSave();
+      markSelection();
+      scheduleLive();
+    };
+    const step = (now) => {
+      const t = Math.min(1, (now - t0) / ANIM_MS);
+      if (t >= 1) { finish(); return; }
+      draw(1 - Math.pow(1 - t, 3));
+      raf = requestAnimationFrame(step);
+    };
+    anim = { finish };
+    raf = requestAnimationFrame(step);
+  }
+
+  function alignSel(mode) {
+    const list = topSelection();
+    if (list.length < 2) { toast("Select two or more cards to align."); return; }
+    moveCards(L.align(list, mode));
+  }
+
+  function distributeSel(axis) {
+    const list = topSelection();
+    if (list.length < 3) { toast("Select three or more cards to distribute."); return; }
+    moveCards(L.distribute(list, axis));
+  }
+
+  function tidySel() {
+    const list = topSelection();
+    if (list.length < 2) { toast("Select two or more cards to tidy up."); return; }
+    moveCards(L.tidy(list), { glide: true });
+  }
+
+  /** Layers along the edges: the selection if there is one (two or more cards), else every card. A group and what it holds
+   *  move as one box, so cards stay inside their group. */
+  function autoLayout(dir) {
+    const picked = topSelection();
+    const scope = picked.length >= 2 ? picked : nodes();
+    const groups = nodes().filter((n) => n.type === "group");
+    const owner = new Map(); // card -> the group that holds it (the smallest)
+    for (const g of groups) for (const m of M.groupMembers(nodes(), g)) {
+      const cur = owner.get(m);
+      if (!cur || g.width * g.height < cur.width * cur.height) owner.set(m, g);
+    }
+    const top = (n) => { let c = n; while (owner.has(c)) c = owner.get(c); return c; };
+    const units = scope.filter((n) => !owner.has(n));
+    const inScope = new Set(units.map((u) => u.id));
+    const links = edges().map((e) => {
+      const a = byId(e.fromNode);
+      const b = byId(e.toNode);
+      return a && b ? { from: top(a).id, to: top(b).id } : null;
+    }).filter((l) => l && inScope.has(l.from) && inScope.has(l.to));
+    if (units.length < 2) { toast("Nothing to lay out."); return; }
+    moveCards(L.layered(units, links, dir), { glide: true });
+  }
+
+  const layoutItems = () => {
+    const n = topSelection().length;
+    const some = n >= 2;
+    return [
+      { label: "Align left", keys: "Alt+Shift+L", disabled: !some, run: () => alignSel("left") },
+      { label: "Align centre", keys: "Alt+Shift+C", disabled: !some, run: () => alignSel("center") },
+      { label: "Align right", keys: "Alt+Shift+R", disabled: !some, run: () => alignSel("right") },
+      { label: "Align top", keys: "Alt+Shift+T", disabled: !some, run: () => alignSel("top") },
+      { label: "Align middle", keys: "Alt+Shift+M", disabled: !some, run: () => alignSel("middle") },
+      { label: "Align bottom", keys: "Alt+Shift+B", disabled: !some, run: () => alignSel("bottom") },
+      { sep: true },
+      { label: "Distribute horizontally", keys: "Alt+Shift+H", disabled: n < 3, run: () => distributeSel("h") },
+      { label: "Distribute vertically", keys: "Alt+Shift+V", disabled: n < 3, run: () => distributeSel("v") },
+      { label: "Tidy up", keys: "Alt+Shift+G", disabled: !some, run: tidySel },
+      { sep: true },
+      { label: "Auto-layout left to right", keys: "Alt+Shift+Y", run: () => autoLayout("LR") },
+      { label: "Auto-layout top to bottom", keys: "Alt+Shift+U", run: () => autoLayout("TB") },
+      { sep: true },
+      { label: snapOn() ? "Turn off snap to grid" : "Turn on snap to grid", keys: "G", run: () => setSnap(!snapOn()) },
+    ];
+  };
+
+  const LAYOUT_KEYS = {
+    KeyL: () => alignSel("left"), KeyC: () => alignSel("center"), KeyR: () => alignSel("right"),
+    KeyT: () => alignSel("top"), KeyM: () => alignSel("middle"), KeyB: () => alignSel("bottom"),
+    KeyH: () => distributeSel("h"), KeyV: () => distributeSel("v"), KeyG: tidySel,
+    KeyY: () => autoLayout("LR"), KeyU: () => autoLayout("TB"),
+  };
+
+  function menuUnder(button, items, label) {
+    const r = button.getBoundingClientRect();
+    openMenu(r.left, r.bottom + 4, items, { label });
+  }
+
+  // ---- smart guides ------------------------------------------------------------------------------------------------------
+
+  function showGuides(gx, gy, moving) {
+    guidesLayer.replaceChildren();
+    const others = nodes().filter((o) => !moving.includes(o));
+    const line = (cls, a, b, at) => guidesLayer.append(el("div.cv-guide." + cls, { style: cls === "v" ? `left:${at}px;top:${a}px;height:${b - a}px` : `top:${at}px;left:${a}px;width:${b - a}px` }));
+    if (gx !== null) {
+      const hit = others.filter((o) => [o.x, o.x + o.width / 2, o.x + o.width].some((v) => Math.abs(v - gx) < 0.5));
+      const all = [...hit, ...moving];
+      line("v", Math.min(...all.map((o) => o.y)), Math.max(...all.map((o) => o.y + o.height)), gx);
+    }
+    if (gy !== null) {
+      const hit = others.filter((o) => [o.y, o.y + o.height / 2, o.y + o.height].some((v) => Math.abs(v - gy) < 0.5));
+      const all = [...hit, ...moving];
+      line("h", Math.min(...all.map((o) => o.x)), Math.max(...all.map((o) => o.x + o.width)), gy);
+    }
+  }
+
+  function clearGuides() { guidesLayer.replaceChildren(); }
+
+  /** The nudge that lines the box `b` (moved by mx, my) up with the edges or centres of other cards, within a few screen px. */
+  function guideSnap(b, mx, my, others) {
+    const thr = GUIDE_PX / vp.z;
+    let gx = null;
+    let gy = null;
+    const xs = [b.x + mx, b.x + mx + b.w / 2, b.x + mx + b.w];
+    const ys = [b.y + my, b.y + my + b.h / 2, b.y + my + b.h];
+    for (const o of others) {
+      for (const t of [o.x, o.x + o.width / 2, o.x + o.width]) for (const v of xs) { const d = t - v; if (Math.abs(d) <= thr && (gx === null || Math.abs(d) < Math.abs(gx.d))) gx = { d, at: t }; }
+      for (const t of [o.y, o.y + o.height / 2, o.y + o.height]) for (const v of ys) { const d = t - v; if (Math.abs(d) <= thr && (gy === null || Math.abs(d) < Math.abs(gy.d))) gy = { d, at: t }; }
+    }
+    return { gx, gy };
   }
 
   // ---- editing text, labels and addresses ---------------------------------------------------------------------------
@@ -828,6 +1279,8 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     const moving = movingSet([...sel].map(byId).filter(Boolean));
     const starts = new Map(moving.map((m) => [m, { x: m.x, y: m.y }]));
     const ids = new Set(moving.map((m) => m.id));
+    const others = nodes().filter((o) => !ids.has(o.id));
+    const box0 = M.bounds(moving);
     const before = snapshot();
     let pushed = false;
     track(e, {
@@ -835,19 +1288,28 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
         if (!pushed) { history.push(before); pushed = true; }
         let mx = dx / vp.z;
         let my = dy / vp.z;
-        if (!ev.altKey) {
-          const s0 = starts.get(n) || { x: n.x, y: n.y };
-          mx = M.snap(s0.x + mx) - s0.x;
-          my = M.snap(s0.y + my) - s0.y;
+        const s0 = starts.get(n) || { x: n.x, y: n.y };
+        mx = sn(s0.x + mx, ev.altKey) - s0.x;
+        my = sn(s0.y + my, ev.altKey) - s0.y;
+        let gx = null;
+        let gy = null;
+        if (!ev.altKey && box0) {
+          // Smart guides: line up with the edges and centres of the other cards (they win over the grid).
+          const g = guideSnap(box0, mx, my, others);
+          if (g.gx) { mx += g.gx.d; gx = g.gx.at; }
+          if (g.gy) { my += g.gy.d; gy = g.gy.at; }
         }
         for (const [m, s] of starts) { m.x = s.x + mx; m.y = s.y + my; const me = nodeEls.get(m.id); if (me) applyGeometry(m, me); }
+        if (gx !== null || gy !== null) showGuides(gx, gy, moving); else clearGuides();
         for (const ed of edgesOf(ids)) applyEdge(ed);
         placeSeltools();
       },
       up: (ev, moved) => {
+        clearGuides();
         if (moved) {
           if (snapshot() === before) history.drop(); else scheduleSave();
           markSelection();
+          scheduleLive();
         } else if (!e.shiftKey && sel.size > 1) {
           selectNodes([n.id]);
         }
@@ -865,19 +1327,19 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
         if (!pushed) { history.push(before); pushed = true; }
         const mx = dx / vp.z;
         const my = dy / vp.z;
-        const sn = (v) => (ev.altKey ? v : M.snap(v));
+        const sv = (v) => sn(v, ev.altKey);
         let { x, y, w, h } = s0;
-        if (dir.includes("e")) w = Math.max(M.MIN_W, sn(s0.x + s0.w + mx) - s0.x);
-        if (dir.includes("s")) h = Math.max(M.MIN_H, sn(s0.y + s0.h + my) - s0.y);
-        if (dir.includes("w")) { const nx = Math.min(sn(s0.x + mx), s0.x + s0.w - M.MIN_W); w = s0.x + s0.w - nx; x = nx; }
-        if (dir.includes("n")) { const ny = Math.min(sn(s0.y + my), s0.y + s0.h - M.MIN_H); h = s0.y + s0.h - ny; y = ny; }
+        if (dir.includes("e")) w = Math.max(M.MIN_W, sv(s0.x + s0.w + mx) - s0.x);
+        if (dir.includes("s")) h = Math.max(M.MIN_H, sv(s0.y + s0.h + my) - s0.y);
+        if (dir.includes("w")) { const nx = Math.min(sv(s0.x + mx), s0.x + s0.w - M.MIN_W); w = s0.x + s0.w - nx; x = nx; }
+        if (dir.includes("n")) { const ny = Math.min(sv(s0.y + my), s0.y + s0.h - M.MIN_H); h = s0.y + s0.h - ny; y = ny; }
         Object.assign(n, { x, y, width: w, height: h });
         applyGeometry(n, nodeEls.get(n.id));
         for (const ed of edgesOf(new Set([n.id]))) applyEdge(ed);
         placeSeltools();
       },
       up: (ev, moved) => {
-        if (moved) { if (snapshot() === before) history.drop(); else scheduleSave(); }
+        if (moved) { if (snapshot() === before) history.drop(); else scheduleSave(); scheduleLive(); }
       },
     });
   }
@@ -951,6 +1413,8 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
       }
     }
     if (e.target.closest("textarea, input")) return;
+    const act = e.target.closest(".cv-live");
+    if (act && !act.inert && e.button === 0) return; // working in a card: the editor or the table takes the mouse
     if (editing) endEditing(true);
     if (session) return;
     const t = e.target;
@@ -997,7 +1461,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   });
 
   view.addEventListener("dblclick", (e) => {
-    if (!shownNow() || e.target.closest("textarea, input")) return;
+    if (!shownNow() || e.target.closest("textarea, input, .cv-live:not([inert])")) return;
     if (!editable) {
       const ne = e.target.closest(".cv-node");
       const n = ne ? byId(ne.dataset.id) : null;
@@ -1011,7 +1475,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     const n = ne ? byId(ne.dataset.id) : null;
     if (n && t.closest(".cv-card, .cv-glabel, .cv-gedge")) {
       e.preventDefault();
-      if (n.type === "file") openNode(n, e); else editNode(n);
+      if (n.type === "file") { if (!(t.closest(".cv-head") || e.ctrlKey || e.metaKey) && activateLive(n)) return; openNode(n, e); } else editNode(n);
       return;
     }
     if (!n) {
@@ -1021,7 +1485,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   });
 
   view.addEventListener("contextmenu", (e) => {
-    if (!shownNow() || !editable || e.target.closest("textarea, input")) return;
+    if (!shownNow() || !editable || e.target.closest("textarea, input, .cv-live:not([inert])")) return;
     const ne = e.target.closest(".cv-node");
     const n = ne ? byId(ne.dataset.id) : null;
     const at = toWorld(e.clientX, e.clientY);
@@ -1029,14 +1493,23 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     if (n) {
       if (!sel.has(n.id)) selectNodes([n.id]);
       if (n.type === "file") items.push({ label: "Open", run: () => openNode(n) });
+      if (n.type === "file" && liveKind(n) && nodeEls.get(n.id).classList.contains("has-live")) items.push({ label: liveKind(n) === "note" ? "Edit here" : "Use here", run: () => activateLive(n) });
+      if (n.type === "file" && isGraph(n)) for (const d of [1, 2, 3]) items.push({ label: "Graph depth " + d, run: () => { change(() => { n.quartz = { ...n.quartz, depth: d }; }); const cur = byId(n.id); if (cur) fillNode(cur, true); } });
       if (n.type === "file" && state.split) items.push({ label: "Open in other pane", run: () => openNode(n, { ctrlKey: true }) });
       if (n.type !== "file") items.push({ label: n.type === "group" ? "Rename group" : n.type === "link" ? "Edit address" : "Edit", run: () => editNode(n) });
       items.push({ label: "Duplicate", run: duplicateSelection }, { label: "Delete", run: deleteSelection });
+      if (topSelection().length >= 2) items.push({ sep: true }, ...layoutItems());
     } else {
       items.push(
         { label: "New text card", run: () => addText(at) },
-        { label: "Add note…", run: addNote },
+        { label: "Add note…", run: () => pickAndAdd("note", at) },
+        { label: "Add database…", run: () => pickAndAdd("base", at) },
+        { label: "Add local graph…", run: () => pickAndAdd("graph", at) },
+        { label: "Add canvas…", run: () => pickAndAdd("canvas", at) },
         { label: "New group", run: addGroup },
+        { sep: true },
+        ...layoutItems().filter((it) => it.sep || /Auto-layout|snap/.test(it.label)),
+        { sep: true },
         { label: "Zoom to fit", run: () => fit() });
     }
     menuAt(e, items, { label: "Canvas menu" });
@@ -1062,7 +1535,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   });
 
   view.addEventListener("paste", (e) => {
-    if (!shownNow() || !editable || e.target.closest("textarea, input")) return;
+    if (!shownNow() || !editable || e.target.closest("textarea, input, .cv-live:not([inert])")) return;
     const text = ((e.clipboardData && e.clipboardData.getData("text/plain")) || "").trim();
     if (!text) return;
     e.preventDefault();
@@ -1075,6 +1548,12 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   view.addEventListener("keydown", (e) => {
     if (!shownNow()) return;
     if (e.target.closest("textarea, input")) return;
+    const live = e.target.closest(".cv-live");
+    if (live && !live.inert) {
+      // Working in a card: its editor has the keys; Esc (when the editor did not use it) gives the canvas back.
+      if (e.key === "Escape" && !e.defaultPrevented && editing) { e.preventDefault(); e.stopPropagation(); endEditing(true); }
+      return;
+    }
     const mod = e.ctrlKey || e.metaKey;
     const key = e.key;
     if (!editable) {
@@ -1088,6 +1567,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
       e.preventDefault();
       return;
     }
+    if (e.altKey && e.shiftKey && !mod && LAYOUT_KEYS[e.code]) { e.preventDefault(); LAYOUT_KEYS[e.code](); return; }
     if (key === " " && !mod) { spaceDown = true; view.classList.add("pan-ready"); e.preventDefault(); return; }
     let handled = true;
     if (mod && key.toLowerCase() === "z") (e.shiftKey ? redo : undo)();
@@ -1099,11 +1579,12 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     else if (key === "Escape") { clearSelection(); markSelection(); }
     else if (key === "Enter" || key === "F2") {
       const n = sel.size === 1 ? byId([...sel][0]) : null;
-      if (n && n.type !== "file") editNode(n); else if (n) openNode(n, e); else if (selEdge) editEdgeLabel(edges().find((x) => x.id === selEdge)); else handled = false;
+      if (n && n.type !== "file") editNode(n); else if (n) { if (!e.ctrlKey && !e.metaKey && activateLive(n)) { /* typing goes into the card */ } else openNode(n, e); } else if (selEdge) editEdgeLabel(edges().find((x) => x.id === selEdge)); else handled = false;
     }
     else if (key === "+" || key === "=") zoomAt(1.25);
     else if (key === "-" || key === "_") zoomAt(0.8);
     else if (key === "0" && !e.shiftKey) zoomTo(1);
+    else if ((key === "g" || key === "G") && !e.altKey && !e.shiftKey) setSnap(!snapOn());
     else if (key === "!" || (key === "1" && e.shiftKey)) fit();
     else if (key === "2" && e.shiftKey) fit(nodes().filter((n) => sel.has(n.id)));
     else if (key.startsWith("Arrow") && (sel.size || selEdge)) {
@@ -1122,6 +1603,9 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     "add-note": addNote,
     "add-link": () => addLink(""),
     "add-group": addGroup,
+    "add-menu": () => menuUnder(bar.querySelector('[data-act="add-menu"]'), addMenuItems(), "Add to the canvas"),
+    "layout-menu": () => menuUnder(bar.querySelector('[data-act="layout-menu"]'), layoutItems(), "Layout"),
+    snap: () => setSnap(!snapOn()),
     undo, redo,
     "zoom-in": () => zoomAt(1.25),
     "zoom-out": () => zoomAt(0.8),
@@ -1137,7 +1621,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
       if (!b || b.disabled) return;
       if (b.dataset.color !== undefined) { setColor(b.dataset.color); return; }
       const fn = acts[b.dataset.act];
-      if (fn) { fn(); if (b.dataset.act !== "add-note" && !editing) view.focus({ preventScroll: true }); }
+      if (fn) { fn(); if (!["add-note", "add-menu", "layout-menu"].includes(b.dataset.act) && !editing) view.focus({ preventScroll: true }); }
     });
   }
 
@@ -1164,6 +1648,8 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   // ---- the part editor.js uses ----------------------------------------------------------------------------------------------
 
   function clearScene() {
+    if (anim) anim.finish();
+    for (const id of [...lives.keys()]) unmountLive(id, { refill: false });
     for (const e of nodeEls.values()) e.remove();
     nodeEls.clear();
     for (const p of edgeEls.values()) p.g.remove();
@@ -1200,6 +1686,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   }
 
   function hideCanvas() {
+    if (anim) anim.finish();
     endEditing(true);
     if (dirty) save();
     if (session) session.end();
@@ -1213,6 +1700,8 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   function destroy() {
     hideCanvas();
     ro.disconnect();
+    cancelAnimationFrame(liveFrame);
+    clearTimeout(zoomTimer);
     bus.removeEventListener("saved", onSaved);
     bus.removeEventListener("preview", onPreview);
     for (const off of offs) off();

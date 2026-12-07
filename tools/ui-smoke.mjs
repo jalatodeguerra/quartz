@@ -3048,7 +3048,8 @@ try {
   await pcv.mouse.up();
   await pcv.waitForFunction((b) => { const n = JSON.parse(window.__mock.text("Ideas.canvas")).nodes.find((x) => x.id === "t3"); return n.x !== b.x || n.y !== b.y; }, cvBefore);
   const cvAfter = (await cvSaved()).nodes.find((n) => n.id === "t3");
-  check(cvAfter.x % 20 === 0 && cvAfter.y % 20 === 0, "snapped to the grid");
+  const cvAligned = (n, others) => others.some((o) => [o.x, o.x + o.width / 2, o.x + o.width].some((u) => [n.x, n.x + n.width / 2, n.x + n.width].includes(u)) || [o.y, o.y + o.height / 2, o.y + o.height].some((u) => [n.y, n.y + n.height / 2, n.y + n.height].includes(u)));
+  check((cvAfter.x % 20 === 0 && cvAfter.y % 20 === 0) || cvAligned(cvAfter, (await cvSaved()).nodes.filter((o) => o.id !== "t3")), "snapped to the grid or lined up with another card");
   check(cvAfter.future === undefined && cvAfter.id === "t3", "other fields untouched");
 
   step = "canvas: dragging from a side dot to another card saves an edge";
@@ -3157,6 +3158,198 @@ try {
   await pcv.getByRole("menuitem", { name: "New canvas" }).click();
   await pcv.waitForFunction(() => window.__mock.files.has("Daily/Untitled.canvas"));
   await pcv.context().close();
+
+  // ---- canvas, batch 1: live note cards, layout tools, database / graph / canvas cards ----
+  step = "canvas cards: a note card is a live editor, read-only until double-clicked";
+  const pcc = await newPage("?vault=1");
+  await pcc.waitForSelector("#left .tnode");
+  const cardNodes = [
+    { id: "n1", type: "file", x: 0, y: 0, width: 420, height: 300, file: "Inbox.md" },
+    { id: "b1", type: "file", x: 500, y: 0, width: 560, height: 360, file: "Projects/Projects.base", subpath: "#Board" },
+    { id: "g1", type: "file", x: 0, y: 380, width: 420, height: 320, file: "Welcome.md", quartz: { kind: "graph", depth: 1 }, future: { keep: true } },
+    { id: "c1", type: "file", x: 500, y: 420, width: 360, height: 240, file: "Ideas.canvas" },
+  ];
+  await pcc.evaluate((n) => window.__mock.outside.write("Cards.canvas", JSON.stringify({ nodes: n, edges: [], other: { app: 1 } })), cardNodes);
+  await pcc.waitForSelector('#left .tnode[data-path="Cards.canvas"]');
+  await pcc.locator('#left .tnode[data-path="Cards.canvas"]').click();
+  await pcc.waitForSelector('.cv-node[data-id="n1"] .cv-live .cm-editor');
+  const ccSaved = () => pcc.evaluate(() => JSON.parse(window.__mock.text("Cards.canvas")));
+  check(await pcc.locator('.cv-node[data-id="n1"] .cv-live').evaluate((e) => e.inert), "the editor is read-only (inert) until activated");
+  check((await pcc.locator('.cv-node[data-id="n1"] .cv-live .cm-editor.cm-live').count()) === 1 && (await pcc.locator('.cv-node[data-id="n1"] .cv-live .cm-content').textContent()).includes("Read the roadmap"), "the real live-preview editor with the note's text");
+  const ccCard = pcc.locator('.cv-node[data-id="n1"] .cv-card');
+  await ccCard.dblclick({ position: { x: 150, y: 140 } });
+  check(!(await pcc.locator('.cv-node[data-id="n1"] .cv-live').evaluate((e) => e.inert)), "double-click activates the editor");
+  await pcc.keyboard.press("Control+End");
+  await pcc.keyboard.type(" CARDTEXT");
+  await pcc.waitForFunction(() => window.__mock.text("Inbox.md").includes("CARDTEXT"));
+  check((await pcc.evaluate(() => [...window.__mock.files.keys()].some((k) => k.includes("conflict")))) === false, "no conflict copy");
+
+  step = "canvas cards: the same note in the other pane stays in sync both ways";
+  await pcc.evaluate(async () => { (await import("/js/panes.js")).splitPane("right", "Inbox.md"); });
+  await pcc.waitForFunction(() => document.querySelectorAll("#panes .pane").length === 2 && document.querySelectorAll("#panes .pane")[1].querySelector(".cm-content")?.textContent.includes("CARDTEXT"));
+  const ccTab = pcc.locator("#panes .pane").nth(1).locator(".cm-content");
+  await ccTab.click();
+  await pcc.keyboard.press("Control+End");
+  await pcc.keyboard.type(" TABTEXT");
+  await pcc.waitForFunction(() => document.querySelector('.cv-node[data-id="n1"] .cv-live .cm-content')?.textContent.includes("TABTEXT"));
+  await pcc.waitForFunction(() => window.__mock.text("Inbox.md").includes("TABTEXT"));
+  await pcc.keyboard.press("Control+End");
+  await pcc.locator("#panes .pane").nth(0).locator('.cv-node[data-id="n1"] .cv-card').dblclick({ position: { x: 150, y: 140 } });
+  await pcc.keyboard.press("Control+End");
+  await pcc.keyboard.type(" CARD2");
+  await pcc.waitForFunction(() => document.querySelectorAll("#panes .pane")[1].querySelector(".cm-content").textContent.includes("CARD2"));
+  await pcc.waitForFunction(() => window.__mock.text("Inbox.md").includes("CARD2"));
+  step = "canvas cards: Esc leaves the editor";
+  await pcc.keyboard.press("Escape");
+  check((await pcc.locator(".cv-node.cv-active").count()) === 0, "no active card after Esc");
+  check(await pcc.locator('.cv-node[data-id="n1"] .cv-live').evaluate((e) => e.inert), "read-only again");
+  await pcc.evaluate(async () => { (await import("/js/panes.js")).closePane?.(1); });
+  await pcc.screenshot({ path: `${shots}/canvas-cards.png` });
+
+  step = "canvas cards: the database card shows the rows of its view, the graph card draws, the canvas card is a picture";
+  await pcc.waitForFunction(() => document.querySelectorAll('.cv-node[data-id="b1"] .cv-live-base .bv-scroll .bv-col, .cv-node[data-id="b1"] .cv-live-base .bv-scroll tbody tr, .cv-node[data-id="b1"] .cv-live-base .bv-card').length >= 3);
+  check((await pcc.locator('.cv-node[data-id="b1"] .cv-live-base .bv-tab[aria-selected="true"]').textContent()).includes("Board"), "#Board picks the view");
+  await pcc.waitForFunction(() => window.__graphCards && window.__graphCards.size === 1 && [...window.__graphCards][0].loaded && [...window.__graphCards][0].nodes.length >= 2);
+  await pcc.waitForTimeout(300);
+  check(await pcc.evaluate(() => { const c = [...window.__graphCards][0].canvas; const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data; for (let i = 3; i < d.length; i += 4) if (d[i]) return true; return false; }), "the graph card has drawn pixels");
+  check((await pcc.evaluate(() => [...window.__graphCards][0].current)) === "Welcome.md", "the graph is the one of the card's note");
+  await pcc.locator('.cv-node[data-id="g1"] #gvl-depth').evaluate((i) => { i.value = "2"; i.dispatchEvent(new Event("input", { bubbles: true })); });
+  await pcc.waitForFunction(() => JSON.parse(window.__mock.text("Cards.canvas")).nodes.find((n) => n.id === "g1").quartz.depth === 2);
+  const ccG = (await ccSaved()).nodes.find((n) => n.id === "g1");
+  check(ccG.quartz.kind === "graph" && ccG.future.keep === true && (await ccSaved()).other.app === 1, "graph card stores quartz {kind, depth}; unknown fields kept");
+  check((await pcc.locator('.cv-node[data-id="c1"] svg.cv-thumb rect.cv-thumb-card').count()) >= 5, "the canvas card draws its cards as a thumbnail");
+  await pcc.locator('.cv-node[data-id="c1"] .cv-card').dblclick();
+  await pcc.waitForSelector(".tab.active[data-path='Ideas.canvas']");
+  await pcc.locator('.tab[data-path="Cards.canvas"]').click();
+  await pcc.waitForSelector('.cv-node[data-id="n1"]');
+
+  step = "canvas cards: zooming out swaps the editors for static previews, zooming in brings them back";
+  await pcc.waitForSelector('.cv-node[data-id="n1"] .cv-live .cm-editor');
+  for (let i = 0; i < 4; i++) await pcc.locator('.canvas-host:not([hidden]) [data-act="zoom-out"]').click();
+  await pcc.waitForFunction(() => document.querySelectorAll(".cv-live .cm-editor").length === 0);
+  check((await pcc.locator('.cv-node[data-id="n1"] .cv-notebody').isVisible()), "the static preview is shown");
+  check((await pcc.locator('.cv-node[data-id="n1"] .cv-notebody').textContent()).includes("CARD2"), "and it has what was typed");
+  for (let i = 0; i < 4; i++) await pcc.locator('.canvas-host:not([hidden]) [data-act="zoom-in"]').click();
+  await pcc.waitForSelector('.cv-node[data-id="n1"] .cv-live .cm-editor');
+
+  step = "canvas cards: Add menu adds a database, a local graph and a canvas card; a .base from the tree too";
+  const ccAdd = async (item, query) => {
+    await pcc.locator('.canvas-host:not([hidden]) [data-act="add-menu"]').click();
+    await pcc.getByRole("menuitem", { name: item }).click();
+    await pcc.waitForSelector("#switcher-input");
+    await pcc.keyboard.type(query);
+    await pcc.keyboard.press("Enter");
+  };
+  await ccAdd("Database…", "Projects");
+  await pcc.waitForFunction(() => JSON.parse(window.__mock.text("Cards.canvas")).nodes.filter((n) => n.file === "Projects/Projects.base").length === 2);
+  await ccAdd("Local graph of a note…", "Formatting");
+  await pcc.waitForFunction(() => JSON.parse(window.__mock.text("Cards.canvas")).nodes.some((n) => n.file === "Formatting.md" && n.quartz && n.quartz.kind === "graph" && n.quartz.depth === 1));
+  await ccAdd("Canvas…", "Ideas");
+  await pcc.waitForFunction(() => JSON.parse(window.__mock.text("Cards.canvas")).nodes.filter((n) => n.file === "Ideas.canvas").length === 2);
+  await pcc.locator('#left .tnode[data-path="Projects"]').click();
+  await pcc.waitForSelector('#left .tnode[data-path="Projects/Projects.base"]');
+  await pcc.locator('#left .tnode[data-path="Projects/Projects.base"]').dragTo(pcc.locator(".cv-view"), { targetPosition: { x: 300, y: 560 } });
+  await pcc.waitForFunction(() => JSON.parse(window.__mock.text("Cards.canvas")).nodes.filter((n) => n.file === "Projects/Projects.base").length === 3);
+  await pcc.context().close();
+
+  step = "canvas cards: at most 12 editors at once";
+  const pcm = await newPage("?vault=1");
+  await pcm.waitForSelector("#left .tnode");
+  const many = Array.from({ length: 16 }, (_, i) => ({ id: "m" + i, type: "file", x: (i % 4) * 140, y: Math.floor(i / 4) * 110, width: 120, height: 90, file: i % 2 ? "Welcome.md" : "Inbox.md" }));
+  await pcm.evaluate((n) => window.__mock.outside.write("Many.canvas", JSON.stringify({ nodes: n, edges: [] })), many);
+  await pcm.waitForSelector('#left .tnode[data-path="Many.canvas"]');
+  await pcm.locator('#left .tnode[data-path="Many.canvas"]').click();
+  await pcm.waitForFunction(() => document.querySelectorAll(".cv-live .cm-editor").length === 12);
+  await pcm.waitForTimeout(400);
+  check((await pcm.locator(".cv-live .cm-editor").count()) === 12, "twelve editors, not more");
+  await pcm.context().close();
+
+  step = "canvas layout: align, distribute, tidy up, one undo per command";
+  const pcl = await newPage("?vault=1");
+  await pcl.waitForSelector("#left .tnode");
+  const layNodes = [
+    { id: "a", type: "text", x: 0, y: 0, width: 200, height: 100, text: "A" },
+    { id: "b", type: "text", x: 300, y: 60, width: 200, height: 100, text: "B" },
+    { id: "c", type: "text", x: 700, y: 20, width: 200, height: 100, text: "C" },
+    { id: "d", type: "text", x: 100, y: 400, width: 200, height: 100, text: "D" },
+    { id: "g", type: "group", x: 800, y: 300, width: 400, height: 300, label: "G" },
+    { id: "e", type: "text", x: 840, y: 340, width: 200, height: 100, text: "E" },
+  ];
+  const layEdges = [{ id: "e1", fromNode: "a", toNode: "b" }, { id: "e2", fromNode: "b", toNode: "c" }, { id: "e3", fromNode: "a", toNode: "e" }, { id: "e4", fromNode: "d", toNode: "b" }];
+  await pcl.evaluate(([n, e]) => window.__mock.outside.write("Layout.canvas", JSON.stringify({ nodes: n, edges: e, vendor: "x" })), [layNodes, layEdges]);
+  await pcl.waitForSelector('#left .tnode[data-path="Layout.canvas"]');
+  await pcl.locator('#left .tnode[data-path="Layout.canvas"]').click();
+  await pcl.waitForSelector('.cv-node[data-id="e"]');
+  const lySaved = () => pcl.evaluate(() => JSON.parse(window.__mock.text("Layout.canvas")));
+  const lyPos = async () => Object.fromEntries((await lySaved()).nodes.map((n) => [n.id, [n.x, n.y]]));
+  const lyPick = async (ids) => {
+    await pcl.locator('.cv-node[data-id="' + ids[0] + '"] .cv-card').click();
+    for (const id of ids.slice(1)) await pcl.locator('.cv-node[data-id="' + id + '"] .cv-card').click({ modifiers: ["Shift"] });
+  };
+  await lyPick(["a", "b", "c"]);
+  await pcl.keyboard.press("Alt+Shift+L");
+  await pcl.waitForFunction(() => JSON.parse(window.__mock.text("Layout.canvas")).nodes.filter((n) => "abc".includes(n.id) && n.id.length === 1).every((n) => n.x === 0));
+  await pcl.keyboard.press("Alt+Shift+T");
+  await pcl.waitForFunction(() => JSON.parse(window.__mock.text("Layout.canvas")).nodes.filter((n) => ["a", "b", "c"].includes(n.id)).every((n) => n.y === 0));
+  await pcl.keyboard.press("Control+z");
+  await pcl.keyboard.press("Control+z");
+  await pcl.waitForFunction(() => JSON.parse(window.__mock.text("Layout.canvas")).nodes.find((n) => n.id === "b").x === 300);
+  await pcl.keyboard.press("Alt+Shift+H");
+  await pcl.waitForFunction(() => JSON.parse(window.__mock.text("Layout.canvas")).nodes.find((n) => n.id === "b").x === 350);
+  check((await lyPos()).a[0] === 0 && (await lyPos()).c[0] === 700, "distribute keeps the outer cards in place and evens the gaps");
+  await pcl.keyboard.press("Control+z");
+  await pcl.keyboard.press("Control+a");
+  await pcl.keyboard.press("Alt+Shift+G");
+  await pcl.waitForFunction(() => JSON.parse(window.__mock.text("Layout.canvas")).nodes.find((n) => n.id === "d").y === 140);
+  const tidied = await lyPos();
+  check(tidied.a[0] === 0 && tidied.a[1] === 0 && tidied.b[1] === 0 && tidied.e[0] - tidied.g[0] === 40, "tidy up: a neat grid from the top left, a group takes its cards along");
+  await pcl.keyboard.press("Control+z");
+  await pcl.waitForFunction(() => JSON.parse(window.__mock.text("Layout.canvas")).nodes.find((n) => n.id === "d").y === 400);
+  check((await lyPos()).b[0] === 300, "one undo restores the tidy");
+
+  step = "canvas layout: the layout menu lists the shortcuts, auto-layout moves cards and keeps them in their group, one undo restores";
+  await pcl.locator('.canvas-host:not([hidden]) [data-act="layout-menu"]').click();
+  check((await pcl.getByRole("menuitem", { name: /Align left/ }).locator(".keys").textContent()) === "Alt+Shift+L", "shortcut shown in the menu");
+  await pcl.getByRole("menuitem", { name: /Auto-layout left to right/ }).click();
+  await pcl.waitForFunction(() => JSON.parse(window.__mock.text("Layout.canvas")).nodes.find((n) => n.id === "b").x !== 300);
+  await pcl.waitForTimeout(500);
+  const auto = await lyPos();
+  check(auto.a[0] < auto.b[0] && auto.b[0] < auto.c[0], "layers run left to right along the edges");
+  check(auto.e[0] - auto.g[0] === 40 && auto.e[1] - auto.g[1] === 40, "a card stays inside its group");
+  await pcl.keyboard.press("Control+z");
+  await pcl.waitForFunction(() => JSON.parse(window.__mock.text("Layout.canvas")).nodes.find((n) => n.id === "b").x === 300);
+  check((await lyPos()).a[0] === 0 && (await lyPos()).c[0] === 700 && (await lyPos()).e[0] === 840, "one undo restores every position");
+  await pcl.keyboard.press("Alt+Shift+U");
+  await pcl.waitForFunction(() => JSON.parse(window.__mock.text("Layout.canvas")).nodes.find((n) => n.id === "b").y !== 60);
+  await pcl.waitForTimeout(400);
+  const autoV = await lyPos();
+  check(autoV.a[1] < autoV.b[1] && autoV.b[1] < autoV.c[1], "top to bottom layers");
+  await pcl.keyboard.press("Control+z");
+
+  step = "canvas layout: smart guides while dragging, and the snap toggle is saved in the quartz field";
+  await pcl.keyboard.press("Escape");
+  const lyZ = await pcl.evaluate(() => new DOMMatrix(getComputedStyle(document.querySelector(".cv-world")).transform).a);
+  const lyD = await pcl.locator('.cv-node[data-id="d"] .cv-card').boundingBox();
+  await pcl.mouse.move(lyD.x + lyD.width / 2, lyD.y + lyD.height / 2);
+  await pcl.mouse.down();
+  await pcl.mouse.move(lyD.x + lyD.width / 2 - 100 * lyZ + 2, lyD.y + lyD.height / 2, { steps: 6 });
+  await pcl.waitForSelector(".cv-guide");
+  check((await pcl.locator(".cv-guide").count()) >= 1, "a guide line is drawn when the card lines up with another");
+  await pcl.mouse.up();
+  check((await pcl.locator(".cv-guide").count()) === 0, "the guides go away on release");
+  await pcl.waitForFunction(() => JSON.parse(window.__mock.text("Layout.canvas")).nodes.find((n) => n.id === "d").x === 0);
+  await pcl.locator('.canvas-host:not([hidden]) [data-act="snap"]').click();
+  await pcl.waitForFunction(() => { const c = JSON.parse(window.__mock.text("Layout.canvas")); return c.quartz && c.quartz.snap === false && c.vendor === "x"; });
+  check((await pcl.locator('.canvas-host:not([hidden]) [data-act="snap"]').getAttribute("aria-pressed")) === "false", "the toggle shows it is off");
+  const lyB = await pcl.locator('.cv-node[data-id="c"] .cv-card').boundingBox();
+  await pcl.mouse.move(lyB.x + lyB.width / 2, lyB.y + lyB.height / 2);
+  await pcl.mouse.down();
+  await pcl.mouse.move(lyB.x + lyB.width / 2 + 13 * lyZ, lyB.y + lyB.height / 2 + 7 * lyZ + 40, { steps: 6 });
+  await pcl.mouse.up();
+  await pcl.waitForFunction(() => JSON.parse(window.__mock.text("Layout.canvas")).nodes.find((n) => n.id === "c").x !== 700);
+  check((await lyPos()).c[1] % 20 !== 0 || (await lyPos()).c[0] % 20 !== 0, "with snapping off the card is not forced onto the grid");
+  await pcl.screenshot({ path: `${shots}/canvas-layout.png` });
+  await pcl.context().close();
 
   // ---- graph view ----
   step = "graph: palette opens the global graph in a tab";
