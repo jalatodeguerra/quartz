@@ -2229,6 +2229,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   /** The part of the canvas in view, in canvas units. */
   const viewWorldRect = () => ({ x: -vp.x / vp.z, y: -vp.y / vp.z, w: view.clientWidth / vp.z, h: view.clientHeight / vp.z });
 
+  let miniViewRect = null;
   function renderMini() {
     if (!miniOn || !shownNow() || mini.hidden) return;
     const vr = viewWorldRect();
@@ -2257,7 +2258,13 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
       path.style.strokeWidth = Math.max(1, d.width * k) + "px";
       kids.push(path);
     }
-    rect("cv-mini-view", vr.x, vr.y, vr.w, vr.h);
+    // The view rectangle is one element kept across renders, so it can be grabbed (and measured) while the rest redraws.
+    if (!miniViewRect) miniViewRect = svgEl("rect", { class: "cv-mini-view" });
+    miniViewRect.setAttribute("x", vr.x * k + ox);
+    miniViewRect.setAttribute("y", vr.y * k + oy);
+    miniViewRect.setAttribute("width", Math.max(1.5, vr.w * k));
+    miniViewRect.setAttribute("height", Math.max(1.5, vr.h * k));
+    kids.push(miniViewRect);
     miniSvg.replaceChildren(...kids);
   }
 
