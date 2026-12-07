@@ -21,11 +21,11 @@ test "the defaults" {
     assert(!s.show_line_numbers)
     assert(s.live_preview)
     assert(s.update_links_on_rename)
-    assert(s.backlinks_in_note)
+    assert(!s.backlinks_below_note)
     assert(s.drag_handles)
     assert_eq(
         json.encode(s).expect("json"),
-        r#"{"theme":"dark","font_size":16,"open_last_vault":true,"readable_line_length":true,"show_line_numbers":false,"live_preview":true,"drag_handles":true,"backlinks_in_note":true,"update_links_on_rename":true,"code_timeout":5,"code_allow_write":true,"use_windows_accent":false,"close_to_tray":false,"capture_hotkey":"Ctrl+Alt+Space","capture_target":"Inbox.md","capture_format":"timestamped"}"#,
+        r#"{"theme":"dark","font_size":16,"open_last_vault":true,"readable_line_length":true,"show_line_numbers":false,"live_preview":true,"drag_handles":true,"backlinks_below_note":false,"update_links_on_rename":true,"code_timeout":5,"code_allow_write":true,"use_windows_accent":false,"close_to_tray":false,"capture_hotkey":"Ctrl+Alt+Space","capture_target":"Inbox.md","capture_format":"timestamped"}"#,
     )
 }
 
@@ -82,10 +82,10 @@ test "valid settings are applied, and the original is untouched" {
     assert(!config.apply(s, "readable_line_length", val("false")).expect("b").readable_line_length)
     assert(config.apply(s, "show_line_numbers", val("true")).expect("b").show_line_numbers)
     assert(!config.apply(s, "live_preview", val("false")).expect("b").live_preview)
-    assert(!config.apply(s, "backlinks_in_note", val("false")).expect("b").backlinks_in_note)
+    assert(config.apply(s, "backlinks_below_note", val("true")).expect("b").backlinks_below_note)
     assert(!config.apply(s, "drag_handles", val("false")).expect("d").drag_handles)
     assert(s.drag_handles)
-    assert(s.backlinks_in_note)
+    assert(!s.backlinks_below_note)
     assert(
         !config.apply(s, "update_links_on_rename", val("false")).expect("b").update_links_on_rename,
     )
@@ -111,7 +111,7 @@ test "invalid settings are refused" {
     assert(config.apply(s, "live_preview", val("\"off\"")).is_err())
     assert(config.apply(s, "update_links_on_rename", val("1")).is_err())
     assert(config.apply(s, "update_links_on_rename", val("null")).is_err())
-    assert(config.apply(s, "backlinks_in_note", val("1")).is_err())
+    assert(config.apply(s, "backlinks_below_note", val("1")).is_err())
     assert(config.apply(s, "drag_handles", val("\"yes\"")).is_err())
     assert(config.apply(s, "code_timeout", val("0")).is_err())
     assert(config.apply(s, "code_timeout", val("61")).is_err())

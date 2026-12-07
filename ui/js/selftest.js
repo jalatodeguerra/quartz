@@ -270,7 +270,7 @@ async function livePreview() {
   };
   const callout = await find(".cm-callout .cm-callout-icon svg", "a callout");
   assert(callout, "no callout");
-  assert($(".cm-task-box"), "no checkbox widget");
+  assert(await find(".cm-task-box", "a checkbox"), "no checkbox widget");
   const table = await find("table.cm-table", "a table");
   assert(table.querySelectorAll("tr").length === 4, "the table widget should have 4 rows");
   const img = await find(".cm-image img", "an image");
@@ -317,9 +317,8 @@ async function links() {
   openFile("Ideas.md");
   await waitFor(() => shownPath() === "Ideas.md", "Ideas.md in the editor");
   await waitFor(() => [...document.querySelectorAll("#backlinks .bl-card")].some((c) => c.dataset.path === "Welcome.md"), "Welcome.md in the linked mentions of Ideas.md");
-  // ... and so does the note itself, below its text (and the text is untouched by it).
-  await waitFor(() => [...document.querySelectorAll(".cm-content .nb .bl-card")].some((c) => c.dataset.path === "Welcome.md"), "Welcome.md in the linked mentions below the text of Ideas.md");
-  assert(!currentText().includes("linked mention"), "the linked mentions below a note must not be part of its text");
+  // Below the text only when the setting asks for it (off by default).
+  assert(!document.querySelector(".cm-content .nb:not([hidden]) .bl-card"), "no linked mentions below the text by default");
 
   // Back and forward.
   openFile("Welcome.md");

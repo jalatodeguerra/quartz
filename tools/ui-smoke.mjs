@@ -2874,6 +2874,12 @@ try {
   const nbp = await newPage("?vault=1");
   await nbp.waitForSelector('#left .tnode[data-path="Welcome.md"]');
   await nbp.locator('#left .tnode[data-path="Welcome.md"]').click();
+  await nbp.waitForSelector("#backlinks .bl-card");
+  check((await nbp.locator(".nb:not([hidden]) .bl-card").count()) === 0, "off by default: the right panel has the mentions");
+  await nbp.keyboard.press("Control+p");
+  await nbp.waitForSelector('.dialog[aria-label="Command palette"]');
+  await nbp.keyboard.type("backlinks below");
+  await nbp.keyboard.press("Enter");
   await nbp.waitForSelector(".nb .bl-card");
   const nbTitle = () => nbp.locator(".nb .nb-head").first().innerText();
   check((await nbTitle()) === "3 linked mentions", "three notes link to Welcome, the header counts them: " + (await nbTitle()));
@@ -2933,6 +2939,11 @@ try {
   check((await nbp.locator(".nb .bl-card").count()) === 0, "folded for the other notes too");
   await nbp.reload();
   await nbp.waitForSelector('#left .tnode[data-path="Welcome.md"]');
+  // The mock's settings start over on a reload: turn the section on again.
+  await nbp.keyboard.press("Control+p");
+  await nbp.waitForSelector('.dialog[aria-label="Command palette"]');
+  await nbp.keyboard.type("backlinks below");
+  await nbp.keyboard.press("Enter");
   await nbp.locator('#left .tnode[data-path="Welcome.md"]').click();
   await nbp.waitForSelector(".nb .nb-head");
   await nbp.waitForTimeout(400);
@@ -2964,19 +2975,19 @@ try {
   step = "backlinks in note: the palette command and the setting turn it off and on";
   await nbp.keyboard.press("Control+p");
   await nbp.waitForSelector('.dialog[aria-label="Command palette"]');
-  await nbp.keyboard.type("backlinks in note");
+  await nbp.keyboard.type("backlinks below");
   await nbp.keyboard.press("Enter");
   await nbp.waitForFunction(() => !document.querySelector(".nb:not([hidden])"));
-  check((await nbp.evaluate(() => window.__mock.settings.backlinks_in_note)) === false, "the setting is saved");
+  check((await nbp.evaluate(() => window.__mock.settings.backlinks_below_note)) === false, "the setting is saved");
   check((await nbp.evaluate(async () => (await import("/js/editor.js")).currentText())).startsWith("# Welcome to Quartz"), "the text is intact");
   await nbp.keyboard.press("Control+,");
   await nbp.getByRole("button", { name: "Files and links" }).click();
-  const nbToggle = nbp.getByRole("switch", { name: "Backlinks in note" });
+  const nbToggle = nbp.getByRole("switch", { name: "Backlinks below the note" });
   check((await nbToggle.count()) === 1, "a switch in the settings");
   await nbToggle.click();
   await nbp.keyboard.press("Escape");
   await nbp.waitForSelector(".nb:not([hidden]) .bl-card");
-  check((await nbp.evaluate(() => window.__mock.settings.backlinks_in_note)) === true, "the switch turns it back on");
+  check((await nbp.evaluate(() => window.__mock.settings.backlinks_below_note)) === true, "the switch turns it back on");
   await nbp.context().close();
 
   // ---- canvas ----

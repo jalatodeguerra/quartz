@@ -48,7 +48,7 @@ const SECTIONS = {
   ],
   "Files and links": () => [
     toggle("open_last_vault", "Open last vault on start", "Skip the welcome screen and reopen the vault you used last."),
-    toggle("backlinks_in_note", "Backlinks in note", "Show the notes that link here, and the notes that mention this one by name, below the text of a note."),
+    toggle("backlinks_below_note", "Backlinks below the note", "Also show linked and unlinked mentions below the text of a note (the right panel always has them)."),
     toggle("update_links_on_rename", "Update links when renaming", "When you rename or move a note, rewrite the links to it in your other notes so they keep working."),
   ],
   "Capture and tray": () => [
