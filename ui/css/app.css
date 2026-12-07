@@ -816,3 +816,75 @@ button.hover-title:hover { background: var(--hover); color: var(--acc); }
 .gv-depth-value { width: 10px; text-align: right; color: var(--soft); }
 .gv-fit-inline { display: flex; padding: 3px; border-radius: 4px; color: var(--muted); }
 .gv-fit-inline:hover { color: var(--text); background: var(--hover); }
+
+/* Canvas, batch 2: edge styles, drawings and shapes, minimap, presentation (canvas-view.js) */
+.cv-edge-line { stroke-width: var(--ew, 2px); }
+.cv-edge:hover .cv-edge-line, .cv-edge.sel .cv-edge-line { stroke-width: calc(var(--ew, 2px) + 1px); }
+.cv-edge-label { stroke: none; paint-order: normal; }
+.cv-edge-pill { fill: var(--bg); stroke: var(--border); stroke-width: 1px; vector-effect: non-scaling-stroke; pointer-events: auto; cursor: pointer; }
+.cv-edge.sel .cv-edge-pill { stroke: var(--acc); }
+.cv-edge.sel .cv-edge-label { cursor: grab; }
+.cv-txt { width: auto; padding: 0 8px; font-size: 12px; }
+.cv-txt.on { background: var(--acc-soft); color: var(--acc); }
+.cv-custom { width: 22px; height: 22px; margin: 0 3px; padding: 0; border: 2px solid transparent; border-radius: 50%; background: none; cursor: pointer; }
+.cv-custom::-webkit-color-swatch-wrapper { padding: 0; }
+.cv-custom::-webkit-color-swatch { border: 0; border-radius: 50%; }
+.cv-custom.on { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--acc); }
+.cv-estyle { position: absolute; z-index: 6; left: 0; top: 0; display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.3); font-size: 12px; }
+.cv-estyle[hidden] { display: none; }
+.cv-erow { display: flex; align-items: center; gap: 10px; }
+.cv-elabel { width: 64px; flex: 0 0 auto; color: var(--muted); }
+.cv-seg { display: flex; align-items: center; gap: 2px; }
+.cv-segbtn { height: 24px; padding: 0 8px; border-radius: 5px; color: var(--soft); border: 1px solid transparent; }
+.cv-segbtn:hover { background: var(--hover); }
+.cv-segbtn[aria-pressed="true"] { background: var(--acc-soft); color: var(--acc); border-color: var(--acc); }
+
+.cv-drawbar { left: 12px; top: 56px; }
+.cv-bar.cv-drawbar:not(.cv-zoombar):not(.cv-seltools) { top: 56px; }
+.cv-drawbar[hidden] { display: none; }
+.cv-btn[aria-pressed="true"] { color: var(--acc); background: var(--acc-soft); }
+.cv-dot { display: block; width: var(--d, 6px); height: var(--d, 6px); border-radius: 50%; background: currentColor; }
+.cv-size { width: 26px; }
+.cv-view.tooling, .cv-view.tooling * { cursor: crosshair; }
+.cv-view.tooling .cv-handle, .cv-view.tooling .cv-rz { display: none; }
+.cv-drawings { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
+.cv-draw-line { fill: none; stroke: var(--text); stroke-linecap: round; stroke-linejoin: round; }
+.cv-draw.hl .cv-draw-line, .cv-live-stroke.hl { stroke-opacity: 0.4; }
+.cv-draw-arrow { stroke: none; }
+.cv-draw-hit { fill: none; stroke: transparent; stroke-linecap: round; stroke-linejoin: round; stroke-width: max(var(--w, 4px), calc(14px / var(--cv-z, 1))); pointer-events: stroke; cursor: pointer; }
+.cv-draw-box { fill: none; stroke: var(--acc); stroke-width: calc(1.5px / var(--cv-z, 1)); stroke-dasharray: 6 4; display: none; pointer-events: none; }
+.cv-draw.sel .cv-draw-box { display: block; }
+.cv-live-stroke { fill: none; stroke: var(--text); stroke-linecap: round; stroke-linejoin: round; display: none; pointer-events: none; }
+.cv-live-stroke.on { display: block; }
+.cv-rubber.cv-ghost-ellipse { border-radius: 50%; }
+.cv-rubber.cv-ghost-diamond { clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%); }
+
+/* shape cards: a text card drawn as a rectangle, an ellipse or a diamond, its text centred */
+.cv-node.cv-shape .cv-card { background: transparent; border: 0; box-shadow: none; overflow: visible; }
+.cv-shape-svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.cv-shape-svg > * { fill: var(--cv-card); stroke: var(--cv-c, var(--border)); stroke-width: 2px; }
+.cv-node.cv-shape.colored .cv-shape-svg > * { fill: color-mix(in srgb, var(--cv-c) 13%, var(--bg)); }
+.cv-node.cv-shape.sel .cv-shape-svg > * { stroke: var(--acc); }
+.cv-node.cv-shape .cv-body { position: relative; display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center; padding: 8px 14px; }
+.cv-node.cv-shape-ellipse .cv-body { padding: 10% 15%; }
+.cv-node.cv-shape-diamond .cv-body { padding: 15% 25%; }
+.cv-node.cv-shape .cv-edit-text { text-align: center; background: transparent; outline-offset: 2px; }
+.cv-node.cv-shape.editing .cv-shape-svg > * { stroke: var(--acc); }
+
+/* minimap */
+.cv-minimap { position: absolute; right: 12px; bottom: 56px; z-index: 5; width: 200px; height: 140px; border: 1px solid var(--border); border-radius: 8px; background: color-mix(in srgb, var(--panel) 92%, transparent); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25); overflow: hidden; touch-action: none; cursor: pointer; }
+.cv-minimap[hidden] { display: none; }
+.cv-mini-svg { display: block; width: 100%; height: 100%; }
+.cv-mini-card { fill: var(--c, var(--faint)); fill-opacity: 0.55; }
+.cv-mini-group { fill: none; stroke: var(--c, var(--faint)); stroke-width: 1px; stroke-dasharray: 3 2; }
+.cv-mini-draw { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+.cv-mini-view { fill: var(--acc-soft); stroke: var(--acc); stroke-width: 1.5px; cursor: grab; }
+
+/* presentation */
+.canvas-host.cv-presenting { position: fixed; inset: 0; z-index: 900; }
+.cv-presenting .cv-bar, .cv-presenting .cv-minimap, .cv-presenting .cv-estyle, .cv-presenting .cv-hint { display: none !important; }
+.cv-present { position: absolute; inset: 0; z-index: 8; cursor: pointer; outline: none; }
+.cv-present-count { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); padding: 3px 12px; border-radius: 12px; background: color-mix(in srgb, var(--panel) 85%, transparent); color: var(--soft); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.cv-present-hint { position: absolute; right: 16px; bottom: 18px; font-size: 11.5px; color: var(--faint); opacity: 0; animation: cv-fade 4s ease 0.6s; }
+@keyframes cv-fade { 0%, 100% { opacity: 0; } 15%, 80% { opacity: 1; } }
+.cv-presenting .cv-card, .cv-presenting .cv-glabel { cursor: pointer; }

@@ -145,7 +145,31 @@ also opens in other apps; fields Quartz does not know are kept when it saves. *N
   A group moves with the cards inside it; auto-layout treats a group and its cards as one box, so cards stay inside their
   group (the arrangement inside a group is not changed). Tidy up and auto-layout glide to the new places, and each
   command is one undo step.
-- Drag from a dot on the side of a card to another card to connect them; double-click an edge to name it.
+- **Edges.** Drag from a dot on the side of a card to another card to connect them; let go on empty space and a new text
+  card appears there, joined to it. Click an edge (Shift+click for several) and press *Edge* in the small toolbar: colour
+  (six presets or a custom one), line (solid, dashed, dotted), start and end (none or arrow: `fromEnd` / `toEnd`), path
+  (curved, straight, elbow) and thickness. The look is kept in the edge's `quartz` field (`style`, `path`, `width`,
+  `labelAt`), the ends and colour in the standard fields. Double-click an edge to name it: the label sits in a pill on the
+  path and, when the edge is selected, slides along it.
+- **Drawing and shapes.** The pen button (`P`) opens the draw bar: select `V`, pen `P`, highlighter `H`, eraser `E`,
+  rectangle `R`, ellipse `O`, diamond `D`, line `L` (Shift: 45 degree steps), arrow `A`; colour and three widths; Esc goes
+  back to select. Strokes are not in JSON Canvas, so they are kept in the file's top-level `quartz.drawings` (`id`, `tool`,
+  `color`, `width`, `x`, `y`, `w`, `h`, `points` relative to x/y); other apps ignore them and keep them. They select, move
+  (with a group), copy, delete and undo like cards, and are part of the minimap and the exports. Rectangles, ellipses and
+  diamonds are ordinary text cards with `quartz.shape`, so other apps still show a card with its text; the text is centred
+  and they take edges like any card. The eraser removes whole strokes.
+- **View.** `M` toggles the minimap (bottom right: cards, groups and drawings; click to jump, drag the rectangle). Shift+1
+  zoom to fit, Shift+2 zoom to the selection, Shift+0 (or `0`) zoom to 100%.
+- **Present.** The *Present* button or the palette command *Present canvas* shows the groups one after the other, filling
+  the window: arrow keys, Space or a click go on, Shift+click or Left go back, Esc leaves. Order: the groups' `quartz.order`
+  (set with *Move earlier / later in the presentation* in a group's menu), else reading order from the top left.
+- **Export.** The export button (or *Export canvas as PNG / SVG* in the palette) saves a PNG (2x, with the theme's
+  background) or an SVG (cards as rectangles with their text, edges, drawings, images embedded), of the whole canvas or the
+  selection. In the app a "save as" dialog (`file.save_as`) asks where; without a dialog (the browser dev page) the file is
+  written next to the canvas.
+- **Convert to note.** In a text card's menu: the text moves into a new note (named from its first line, in the canvas's
+  folder, or `quartz.noteFolder`), the card becomes a note card in the same place and size with its edges; one undo step on
+  the canvas (the note stays).
 - Saved after a short pause (`canvas.read`, `canvas.write` with `base_mtime`, `canvas.create`); a change on disk
   reloads the canvas. `sample-vault/Ideas.canvas` is an example. Limitations: an image used only on a canvas still shows
   as an unused attachment in the health report; the static preview of a note card is plain markdown, not live preview.

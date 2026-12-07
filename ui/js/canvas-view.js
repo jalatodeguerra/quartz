@@ -15,10 +15,16 @@
 //    `quartz: {kind: "graph", depth}` is the local graph of its note, a .canvas is a thumbnail of that canvas.
 //  - Layout: snap to grid (a toggle kept in the file's top level `quartz` field), smart guides while dragging, align,
 //    distribute, tidy up and a layered auto-layout (canvas-layout.js), from the toolbar, the context menu and the keyboard.
+//  - Edges have a style menu (colour, line style, ends, path shape, thickness; kept in the edge's `quartz` field), labels that sit
+//    on the path and slide along it, and dropping one on empty space makes a new text card there.
+//  - Draw tool: pen, highlighter, eraser, lines and arrows are "drawings" (top-level `quartz.drawings`, see canvas-model.js);
+//    rectangles, ellipses and diamonds are text cards with `quartz.shape`. Drawings select, move, copy, delete and undo like cards.
+//  - Minimap (M), zoom to fit / selection / 100% (Shift+1 / 2 / 0), presentation of the groups as slides, export as PNG and SVG
+//    (canvas-export.js; saved through file.save_as) and "Convert to note" for a text card.
 //  - Everything that changes the canvas goes through history (Ctrl+Z / Ctrl+Shift+Z) and a debounced save (canvas.write with
 //    base_mtime). Fields the view does not know are kept: the cards and edges are the very objects read from the file.
 import { request, onEvent, vaultUrl } from "./backend.js";
-import { state, on, fileTitle } from "./state.js";
+import { state, on, fileTitle, setTree, dirName } from "./state.js";
 import { el, toast } from "./dom.js";
 import { icon, fileIcon, fileKind } from "./icons.js";
 import { openFile } from "./tabs.js";
@@ -32,6 +38,7 @@ import { createGraphView } from "./graph-view.js";
 import * as L from "./canvas-layout.js";
 import { renderMarkdown, stripFrontMatter } from "./canvas-md.js";
 import * as M from "./canvas-model.js";
+import * as X from "./canvas-export.js";
 
 const SAVE_DELAY_MS = 800;
 const MIN_ZOOM = 0.1;
@@ -43,6 +50,13 @@ const LIVE_MIN_ZOOM = { note: 0.5, base: 0.3, graph: 0.3 }; // below this zoom a
 const LIVE_MARGIN = 240; // screen px around the view in which cards are already made live
 const GUIDE_PX = 6;
 const ANIM_MS = 260;
+const MINI_W = 200;
+const MINI_H = 140;
+const SLIDE_MS = 560;
+const MINI_KEY = "quartz.canvas.minimap";
+const TOOL_KEYS = { v: "select", p: "pen", h: "highlighter", e: "eraser", r: "rect", o: "ellipse", d: "diamond", l: "line", a: "arrow" };
+const TOOL_NAMES = { select: "Select (V)", pen: "Pen (P)", highlighter: "Highlighter (H)", eraser: "Eraser (E)", rect: "Rectangle (R)", ellipse: "Ellipse (O)", diamond: "Diamond (D)", line: "Line (L)", arrow: "Arrow (A)" };
+const TOOL_ICONS = { select: "cursor", pen: "pen", highlighter: "highlighter", eraser: "eraser", rect: "shape-rect", ellipse: "shape-ellipse", diamond: "shape-diamond", line: "tool-line", arrow: "tool-arrow" };
 
 const bus = new EventTarget(); // "saved" (a canvas was written) and "preview" (a note changed)
 const instances = new Set();
@@ -54,6 +68,15 @@ const thumbs = new Map(); // canvas path -> Promise of its parsed file (null whe
 export function flushCanvases() {
   return Promise.all([...instances].map((c) => c.flush()));
 }
+
+/** The canvas that shows in the focused pane (for the palette), or null. */
+export function activeCanvas() {
+  for (const c of instances) if (c.isActive()) return c;
+  return null;
+}
+
+let miniDefault = false;
+try { miniDefault = localStorage.getItem(MINI_KEY) === "1"; } catch (e) { /* no storage: off */ }
 
 function svgEl(tag, attrs = {}) {
   const n = document.createElementNS(NS, tag);
@@ -121,11 +144,19 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   let editing = null; // { close(commit) } while a card, label or address is being edited
   let spaceDown = false;
   let session = null; // the drag in progress
-  let selEdge = null;
-  const sel = new Set();
+  const selEdges = new Set(); // ids of the selected edges (the cards and drawings are in `sel`)
+  const sel = new Set(); // ids of the selected cards and drawings
+  let tool = "select"; // the draw tool: select, pen, highlighter, eraser, rect, ellipse, diamond, line, arrow
+  const drawCfg = { color: "", size: 1 }; // colour of new strokes and shapes ("" = the text colour), index into PEN_WIDTHS
+  let miniOn = miniDefault && !embed;
+  let miniFrame = 0;
+  let miniMap = null; // { k, ox, oy }: world -> minimap pixels
+  let pres = null; // the presentation in progress
+  let vpAnim = null; // the animated viewport change running: { cancel() }
   const history = M.createHistory();
   const nodeEls = new Map(); // id -> element of a card
-  const edgeEls = new Map(); // id -> { g, hit, line, to, from, label }
+  const edgeEls = new Map(); // id -> { g, hit, line, to, from, pill, label }
+  const drawEls = new Map(); // id -> { g, hit, line, arrow, box } of a drawing
   const touches = new Map();
   const lives = new Map(); // node id -> { kind, host, inst, detach, gone } for the cards that are live (editor, database, graph)
   let liveFrame = 0;
@@ -140,8 +171,11 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   const tempPath = svgEl("path", { class: "cv-temp" });
   edgesSvg.append(tempPath);
   const nodesLayer = el("div.cv-nodes");
+  const drawingsSvg = svgEl("svg", { class: "cv-drawings", width: 1, height: 1 });
+  const liveStroke = svgEl("path", { class: "cv-live-stroke" });
+  drawingsSvg.append(liveStroke);
   const guidesLayer = el("div.cv-guides");
-  const world = el("div.cv-world", {}, groupsLayer, edgesSvg, nodesLayer, guidesLayer);
+  const world = el("div.cv-world", {}, groupsLayer, edgesSvg, nodesLayer, drawingsSvg, guidesLayer);
   const rubber = el("div.cv-rubber", { hidden: true });
   const hint = el("div.cv-hint", {}, "Double-click to add a card. Drag a note from the file tree to add it.");
   const view = el("div.cv-view", { tabindex: "0", role: "application", "aria-label": "Canvas" }, world, rubber, hint);
@@ -149,6 +183,8 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
 
   const btn = (act, label, ic, extra = {}) => el("button.cv-btn", { type: "button", "data-act": act, title: label, "aria-label": label, html: icon(ic, 16), ...extra });
   let snapBtn;
+  let drawBtn;
+  let miniBtn;
   const undoBtn = btn("undo", "Undo (Ctrl+Z)", "undo");
   const redoBtn = btn("redo", "Redo (Ctrl+Shift+Z)", "redo");
   const bar = el("div.cv-bar", { role: "toolbar", "aria-label": "Canvas tools" },
@@ -160,17 +196,49 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     el("span.cv-sep"),
     snapBtn = btn("snap", "Snap to grid (G)", "grid", { "aria-pressed": "true" }),
     btn("layout-menu", "Align, distribute and lay out…", "layout", { "aria-haspopup": "menu" }),
-    el("span.cv-sep"), undoBtn, redoBtn);
+    el("span.cv-sep"),
+    drawBtn = btn("draw", "Draw: pen, highlighter, eraser (P)", "pen", { "aria-pressed": "false" }),
+    btn("shapes", "Shapes and lines…", "shapes", { "aria-haspopup": "menu" }),
+    el("span.cv-sep"), undoBtn, redoBtn,
+    el("span.cv-sep"),
+    btn("export-menu", "Export as PNG or SVG…", "export", { "aria-haspopup": "menu" }),
+    btn("present", "Present the groups as slides", "present"));
   const zoomLabel = el("button.cv-zoom", { type: "button", "data-act": "zoom-reset", title: "Reset zoom to 100%", "aria-label": "Reset zoom" }, "100%");
   const zoomBar = el("div.cv-bar.cv-zoombar", { role: "toolbar", "aria-label": "Zoom" },
+    miniBtn = btn("minimap", "Minimap (M)", "minimap", { "aria-pressed": "false" }),
     btn("zoom-out", "Zoom out (-)", "minus"), zoomLabel, btn("zoom-in", "Zoom in (+)", "plus"), btn("zoom-fit", "Zoom to fit (Shift+1)", "fit"));
   const swatches = ["", "1", "2", "3", "4", "5", "6"].map((c) => el("button.cv-swatch" + (c ? "" : ".none"), {
     type: "button", "data-color": c, title: c ? M.PRESET_NAMES[c] : "No colour", "aria-label": c ? M.PRESET_NAMES[c] : "No colour",
     style: c ? `--sw:${M.PRESETS[c]}` : "",
   }));
+  const customColor = el("input.cv-custom", { type: "color", value: "#888888", title: "Custom colour", "aria-label": "Custom colour", "data-act": "custom-color" });
+  const edgeBtn = el("button.cv-btn.cv-txt", { type: "button", "data-act": "edge-style", title: "Edge style: colour, line, ends, path, thickness", "aria-label": "Edge style", "aria-haspopup": "true", "aria-expanded": "false", hidden: true }, "Edge");
   const seltools = el("div.cv-bar.cv-seltools", { role: "toolbar", "aria-label": "Selection", hidden: true },
-    ...swatches, el("span.cv-sep"), btn("duplicate", "Duplicate (Ctrl+D)", "copy"), btn("delete", "Delete (Del)", "trash"));
-  container.replaceChildren(view, bar, zoomBar, seltools, msg);
+    ...swatches, customColor, el("span.cv-sep"), edgeBtn, btn("duplicate", "Duplicate (Ctrl+D)", "copy"), btn("delete", "Delete (Del)", "trash"));
+
+  // The panel of the edge style, under the selection tools while edges are selected.
+  const seg = (attr, items) => el("div.cv-seg", {}, ...items.map(([v, label, title]) => el("button.cv-segbtn", { type: "button", [attr]: v, title: title || label, "aria-pressed": "false" }, label)));
+  const estyle = el("div.cv-estyle", { role: "group", "aria-label": "Edge style", hidden: true },
+    el("div.cv-erow", {}, el("span.cv-elabel", {}, "Colour"), el("div.cv-seg", {}, ...["", "1", "2", "3", "4", "5", "6"].map((c) => el("button.cv-swatch" + (c ? "" : ".none"), { type: "button", "data-ecolor": c, title: c ? M.PRESET_NAMES[c] : "No colour", "aria-label": c ? M.PRESET_NAMES[c] : "No colour", style: c ? `--sw:${M.PRESETS[c]}` : "" })))),
+    el("div.cv-erow", {}, el("span.cv-elabel", {}, "Line"), seg("data-estyle", [["solid", "Solid"], ["dashed", "Dashed"], ["dotted", "Dotted"]])),
+    el("div.cv-erow", {}, el("span.cv-elabel", {}, "Path"), seg("data-epath", [["curved", "Curved"], ["straight", "Straight"], ["elbow", "Elbow"]])),
+    el("div.cv-erow", {}, el("span.cv-elabel", {}, "Start"), seg("data-efrom", [["none", "None"], ["arrow", "Arrow"]])),
+    el("div.cv-erow", {}, el("span.cv-elabel", {}, "End"), seg("data-eto", [["none", "None"], ["arrow", "Arrow"]])),
+    el("div.cv-erow", {}, el("span.cv-elabel", {}, "Thickness"), seg("data-ewidth", M.EDGE_WIDTHS.map((w) => [String(w), String(w) + " px", "Thickness " + w]))));
+
+  // The draw bar: tools, colour and size, under the main toolbar while a draw tool is active.
+  const toolBtn = (t) => btn("tool", TOOL_NAMES[t], TOOL_ICONS[t], { "data-tool": t, "aria-pressed": "false" });
+  const drawbar = el("div.cv-bar.cv-drawbar", { role: "toolbar", "aria-label": "Draw tools", hidden: true },
+    ...["select", "pen", "highlighter", "eraser"].map(toolBtn), el("span.cv-sep"),
+    ...["rect", "ellipse", "diamond", "line", "arrow"].map(toolBtn), el("span.cv-sep"),
+    ...["", "1", "2", "3", "4", "5", "6"].map((c) => el("button.cv-swatch" + (c ? "" : ".none"), { type: "button", "data-dcolor": c, title: c ? M.PRESET_NAMES[c] : "Text colour", "aria-label": c ? "Draw in " + M.PRESET_NAMES[c] : "Draw in the text colour", style: c ? `--sw:${M.PRESETS[c]}` : "" })),
+    el("span.cv-sep"),
+    ...M.PEN_WIDTHS.map((w, i) => el("button.cv-btn.cv-size", { type: "button", "data-dsize": String(i), title: "Width " + w, "aria-label": "Width " + w, "aria-pressed": "false" }, el("span.cv-dot", { style: `--d:${w + 2}px` }))));
+
+  // The minimap: the cards, groups and drawings small, with the part in view; click or drag to move there.
+  const miniSvg = svgEl("svg", { class: "cv-mini-svg", width: MINI_W, height: MINI_H, viewBox: `0 0 ${MINI_W} ${MINI_H}` });
+  const mini = el("div.cv-minimap", { hidden: true, role: "img", "aria-label": "Minimap" }, miniSvg);
+  container.replaceChildren(view, bar, drawbar, zoomBar, seltools, estyle, mini, msg);
   container.classList.add("canvas-view");
   if (embed) container.classList.add("cv-embed");
 
@@ -179,7 +247,10 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   const nodes = () => doc.nodes;
   const edges = () => doc.edges;
   const byId = (id) => doc.nodes.find((n) => n.id === id);
-  const snapshot = () => JSON.stringify([doc.nodes, doc.edges]);
+  const drawingList = () => M.drawingsOf(doc);
+  const drawById = (id) => drawingList().find((d) => d && d.id === id) || null;
+  const itemOf = (id) => byId(id) || drawById(id); // a card or a drawing
+  const snapshot = () => JSON.stringify([doc.nodes, doc.edges, drawingList()]);
   const byIdSafe = (id) => (doc ? byId(id) : null);
   const shownNow = () => path !== null && doc !== null;
   const quartzOf = () => (doc && doc.quartz && typeof doc.quartz === "object" && !Array.isArray(doc.quartz) ? doc.quartz : {});
@@ -201,7 +272,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     msg.textContent = text;
     msg.hidden = false;
     view.hidden = bar.hidden = zoomBar.hidden = true;
-    seltools.hidden = true;
+    seltools.hidden = estyle.hidden = drawbar.hidden = mini.hidden = true;
   }
 
   function normalize() {
@@ -221,6 +292,12 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
       if (typeof e.id !== "string" || !e.id || eseen.has(e.id)) e.id = M.newId();
       eseen.add(e.id);
     }
+    // Drawings that are not ours to understand stay in the file as they are; the others get an id of their own.
+    for (const d of drawingList()) {
+      if (!d || typeof d !== "object" || !Array.isArray(d.points)) continue;
+      if (typeof d.id !== "string" || !d.id || seen.has(d.id)) d.id = M.newId();
+      seen.add(d.id);
+    }
   }
 
   // ---- loading and saving ------------------------------------------------------------------------------------
@@ -236,6 +313,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
       dirty = false;
       msg.hidden = true;
       view.hidden = bar.hidden = zoomBar.hidden = false;
+      mini.hidden = !miniOn;
       return true;
     } catch (e) {
       if (path !== mine) return false;
@@ -295,6 +373,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     if (path && !embed) viewports.set(path, { ...vp });
     placeSeltools();
     scheduleLive();
+    scheduleMini();
     clearTimeout(zoomTimer);
     zoomTimer = setTimeout(() => { for (const l of lives.values()) if (l.kind === "graph" && l.inst) l.inst.resize(); }, 250); // sharper pixels at the new zoom
   }
@@ -313,16 +392,54 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     zoomAt(z / vp.z);
   }
 
-  function fit(list = nodes()) {
+  /** The boxes of everything on the canvas: the cards and the drawings. */
+  const contentBoxes = () => [...nodes(), ...drawingList().filter(M.validDrawing).map(M.boxOf).map((b) => ({ x: b.x, y: b.y, width: b.w, height: b.h }))];
+
+  /** The cards and drawings that are selected, as boxes (for zoom to selection, export). */
+  const selectedBoxes = () => [...sel].map(itemOf).filter(Boolean).map((o) => ({ x: o.x, y: o.y, width: M.wOf(o), height: M.hOf(o) }));
+
+  /** The viewport that frames the box `b` in a view of r.width x r.height with `pad` around. */
+  function frameOf(b, r, pad = 64, maxZ = 1.2) {
+    const z = clamp(Math.min((r.width - pad * 2) / Math.max(b.w, 1), (r.height - pad * 2) / Math.max(b.h, 1)), MIN_ZOOM, maxZ);
+    return { z, x: (r.width - b.w * z) / 2 - b.x * z, y: (r.height - b.h * z) / 2 - b.y * z };
+  }
+
+  /** Moves the viewport to `to` over `ms` (the zoom changes geometrically, so it feels even); `done` runs at the end. */
+  function animateVp(to, ms = SLIDE_MS, done) {
+    if (vpAnim) vpAnim.cancel();
+    const reduce = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduce || ms <= 0) { vp = { ...to }; applyViewport(); if (done) done(); return; }
+    const from = { ...vp };
+    const t0 = performance.now();
+    let raf = 0;
+    const step = (now) => {
+      const t = Math.min(1, (now - t0) / ms);
+      const k = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      const z = from.z * Math.pow(to.z / from.z, k);
+      vp = { x: from.x + (to.x - from.x) * k, y: from.y + (to.y - from.y) * k, z };
+      applyViewport();
+      if (t < 1) raf = requestAnimationFrame(step);
+      else { vpAnim = null; vp = { ...to }; applyViewport(); if (done) done(); }
+    };
+    vpAnim = { cancel: () => { cancelAnimationFrame(raf); vpAnim = null; } };
+    raf = requestAnimationFrame(step);
+  }
+
+  function fit(list = contentBoxes()) {
     const r = view.getBoundingClientRect();
     if (r.width < 10 || r.height < 10) { needFit = true; return; }
     needFit = false;
     const b = M.bounds(list);
     if (!b) { vp = { x: r.width / 2, y: r.height / 2, z: 1 }; return applyViewport(); }
-    const pad = 64;
-    const z = clamp(Math.min((r.width - pad * 2) / Math.max(b.w, 1), (r.height - pad * 2) / Math.max(b.h, 1)), MIN_ZOOM, 1.2);
-    vp = { z, x: (r.width - b.w * z) / 2 - b.x * z, y: (r.height - b.h * z) / 2 - b.y * z };
+    vp = frameOf(b, r);
     applyViewport();
+  }
+
+  /** Zoom to the selection (Shift+2), or to everything when nothing is selected. */
+  function fitSelection() {
+    const list = selectedBoxes();
+    if (!list.length) { toast("Select something to zoom to."); return; }
+    fit(list);
   }
 
   const ro = new ResizeObserver(() => { if (needFit && shownNow()) { if (embed) fitGroup(group); else fit(); } placeSeltools(); });
@@ -354,52 +471,82 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
 
   function clearSelection() {
     sel.clear();
-    selEdge = null;
+    selEdges.clear();
   }
 
   function pruneSelection() {
-    for (const id of [...sel]) if (!byId(id)) sel.delete(id);
-    if (selEdge && !edges().some((e) => e.id === selEdge)) selEdge = null;
+    for (const id of [...sel]) if (!itemOf(id)) sel.delete(id);
+    for (const id of [...selEdges]) if (!edges().some((e) => e.id === id)) selEdges.delete(id);
   }
 
   function selectNodes(ids, { add = false } = {}) {
     if (!add) sel.clear();
     for (const id of ids) sel.add(id);
-    selEdge = null;
+    selEdges.clear();
     markSelection();
   }
 
   function selectEdge(id) {
     sel.clear();
-    selEdge = id;
+    selEdges.clear();
+    selEdges.add(id);
     markSelection();
   }
 
+  /** Shift+click on an edge: it joins the selection or leaves it. */
+  function toggleEdge(id) {
+    if (selEdges.has(id)) selEdges.delete(id); else selEdges.add(id);
+    markSelection();
+  }
+
+  function selectAll() {
+    sel.clear();
+    for (const o of [...nodes(), ...drawingList().filter(M.validDrawing)]) sel.add(o.id);
+    selEdges.clear();
+    for (const e of edges()) if (edgeEls.has(e.id)) selEdges.add(e.id);
+    markSelection();
+  }
+
+  const selectedEdges = () => edges().filter((e) => selEdges.has(e.id));
+
   function markSelection() {
     for (const [id, e] of nodeEls) e.classList.toggle("sel", sel.has(id));
-    for (const [id, p] of edgeEls) p.g.classList.toggle("sel", id === selEdge);
-    world.classList.toggle("single", sel.size === 1 && !selEdge);
+    for (const [id, d] of drawEls) d.g.classList.toggle("sel", sel.has(id));
+    for (const [id, p] of edgeEls) p.g.classList.toggle("sel", selEdges.has(id));
+    const only = sel.size === 1 && !selEdges.size ? byId([...sel][0]) : null;
+    world.classList.toggle("single", !!only);
     snapBtn.setAttribute("aria-pressed", String(snapOn()));
     snapBtn.classList.toggle("on", snapOn());
     undoBtn.disabled = !history.canUndo();
     redoBtn.disabled = !history.canRedo();
-    const any = sel.size > 0 || selEdge !== null;
-    seltools.hidden = !any;
-    const cur = new Set((selEdge ? edges().filter((e) => e.id === selEdge) : nodes().filter((n) => sel.has(n.id))).map((o) => String(o.color ?? "")));
+    const any = sel.size > 0 || selEdges.size > 0;
+    seltools.hidden = !any || !editable;
+    edgeBtn.hidden = !selEdges.size;
+    if (!selEdges.size) closeEdgeStyle();
+    const targets = [...selectedEdges(), ...[...sel].map(itemOf).filter(Boolean)];
+    const cur = new Set(targets.map((o) => String(o.color ?? "")));
     for (const s of swatches) s.classList.toggle("on", any && cur.size === 1 && cur.has(s.dataset.color));
+    const one = cur.size === 1 ? [...cur][0] : "";
+    if (/^#/.test(one) && /^#[0-9a-f]{6}$/i.test(one)) customColor.value = one;
+    customColor.classList.toggle("on", any && cur.size === 1 && /^#/.test(one));
+    refreshEdgeStyle();
     placeSeltools();
   }
 
-  function placeSeltools() {
-    if (seltools.hidden || !doc) return;
-    let box = null;
-    if (selEdge) {
-      const g = edgeGeometryOf(edges().find((e) => e.id === selEdge));
-      if (g) box = { x: g.mid.x, y: g.mid.y, w: 0, h: 0 };
-    } else {
-      box = M.bounds(nodes().filter((n) => sel.has(n.id)));
+  /** The box of what is selected: cards, drawings and the middle of edges. */
+  function selectionBox() {
+    const boxes = [...sel].map(itemOf).filter(Boolean).map(M.boxOf);
+    for (const e of selectedEdges()) {
+      const g = edgeGeometryOf(e);
+      if (g) boxes.push({ x: g.mid.x, y: g.mid.y, w: 0, h: 0 });
     }
-    if (!box) { seltools.hidden = true; return; }
+    return boxes.length ? M.bounds(boxes) : null;
+  }
+
+  function placeSeltools() {
+    if (seltools.hidden || !doc) { estyle.hidden = true; return; }
+    const box = selectionBox();
+    if (!box) { seltools.hidden = true; estyle.hidden = true; return; }
     const vr = view.getBoundingClientRect();
     const cr = container.getBoundingClientRect();
     const w = seltools.offsetWidth || 260;
@@ -411,6 +558,62 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     y = clamp(y, 8, Math.max(8, cr.height - h - 8));
     seltools.style.left = x + "px";
     seltools.style.top = y + "px";
+    if (!estyle.hidden) {
+      const ew = estyle.offsetWidth || 260;
+      const eh = estyle.offsetHeight || 200;
+      estyle.style.left = clamp(x, 8, Math.max(8, cr.width - ew - 8)) + "px";
+      estyle.style.top = clamp(y + h + 6 + eh > cr.height - 8 ? y - eh - 6 : y + h + 6, 8, Math.max(8, cr.height - eh - 8)) + "px";
+    }
+  }
+
+  // ---- the edge style panel --------------------------------------------------------------------------------------------------
+
+  function closeEdgeStyle() {
+    estyle.hidden = true;
+    edgeBtn.setAttribute("aria-expanded", "false");
+    edgeBtn.classList.remove("on");
+  }
+
+  function toggleEdgeStyle() {
+    if (!selEdges.size) return;
+    const open = estyle.hidden;
+    estyle.hidden = !open;
+    edgeBtn.setAttribute("aria-expanded", String(open));
+    edgeBtn.classList.toggle("on", open);
+    refreshEdgeStyle();
+    placeSeltools();
+  }
+
+  /** Marks the buttons of the panel that match the selected edges (none when they differ). */
+  function refreshEdgeStyle() {
+    if (estyle.hidden) return;
+    const list = selectedEdges();
+    const same = (get) => (list.length && list.every((e) => get(e) === get(list[0])) ? get(list[0]) : null);
+    const looks = {
+      "data-estyle": same((e) => M.edgeLook(e).style),
+      "data-epath": same((e) => M.edgeLook(e).path),
+      "data-efrom": same((e) => (M.endsOf(e).from ? "arrow" : "none")),
+      "data-eto": same((e) => (M.endsOf(e).to ? "arrow" : "none")),
+      "data-ewidth": same((e) => String(M.edgeLook(e).width)),
+    };
+    for (const [attr, val] of Object.entries(looks)) for (const b of estyle.querySelectorAll(`[${attr}]`)) b.setAttribute("aria-pressed", String(b.getAttribute(attr) === val));
+    const col = same((e) => String(e.color ?? ""));
+    for (const b of estyle.querySelectorAll("[data-ecolor]")) b.classList.toggle("on", col !== null && b.dataset.ecolor === col);
+  }
+
+  /** Changes the look of every selected edge as one undoable step. */
+  function styleEdges(fn) {
+    const list = selectedEdges();
+    if (!list.length) return;
+    change(() => { for (const e of list) fn(e); });
+  }
+
+  function setEdgeProp(attr, val) {
+    if (attr === "data-estyle") styleEdges((e) => M.withQuartz(e, "style", val === "solid" ? undefined : val));
+    else if (attr === "data-epath") styleEdges((e) => M.withQuartz(e, "path", val === "curved" ? undefined : val));
+    else if (attr === "data-efrom") styleEdges((e) => { e.fromEnd = val; });
+    else if (attr === "data-eto") styleEdges((e) => { e.toEnd = val; });
+    else if (attr === "data-ewidth") styleEdges((e) => M.withQuartz(e, "width", Number(val) === M.DEFAULT_EDGE_WIDTH ? undefined : Number(val)));
   }
 
   // ---- rendering the cards -------------------------------------------------------------------------------------
@@ -440,10 +643,18 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     e.style.top = n.y + "px";
     e.style.width = n.width + "px";
     e.style.height = n.height + "px";
+    scheduleMini();
   }
 
   function applyNode(n) {
     let e = nodeEls.get(n.id);
+    if (e && e.dataset.type !== n.type) {
+      // A card that became another kind (a text card converted to a note): built again.
+      unmountLive(n.id, { refill: false });
+      e.remove();
+      nodeEls.delete(n.id);
+      e = null;
+    }
     if (!e) {
       e = buildNode(n);
       nodeEls.set(n.id, e);
@@ -453,6 +664,20 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     const css = M.colorOf(n.color);
     e.classList.toggle("colored", !!css);
     if (css) e.style.setProperty("--cv-c", css); else e.style.removeProperty("--cv-c");
+    const shape = M.shapeOf(n);
+    if (e._shape !== shape) {
+      e._shape = shape;
+      for (const c of [...e.classList]) if (c.startsWith("cv-shape")) e.classList.remove(c);
+      if (e._parts.shapeSvg) { e._parts.shapeSvg.remove(); e._parts.shapeSvg = null; }
+      if (shape && e._parts.card) {
+        const sv = svgEl("svg", { class: "cv-shape-svg", viewBox: "0 0 100 100", preserveAspectRatio: "none" });
+        sv.append(shape === "ellipse" ? svgEl("ellipse", { cx: 50, cy: 50, rx: 50, ry: 50 }) : shape === "diamond" ? svgEl("polygon", { points: "50,0 100,50 50,100 0,50" }) : svgEl("rect", { x: 0, y: 0, width: 100, height: 100, rx: 3 }));
+        for (const c of sv.children) c.setAttribute("vector-effect", "non-scaling-stroke");
+        e._parts.card.prepend(sv);
+        e._parts.shapeSvg = sv;
+        e.classList.add("cv-shape", "cv-shape-" + shape);
+      }
+    }
     fillNode(n);
     return e;
   }
@@ -705,29 +930,101 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
         line: svgEl("path", { class: "cv-edge-line" }),
         from: svgEl("path", { class: "cv-edge-arrow" }),
         to: svgEl("path", { class: "cv-edge-arrow" }),
-        label: svgEl("text", { class: "cv-edge-label", "text-anchor": "middle", "dominant-baseline": "middle" }),
+        pill: svgEl("rect", { class: "cv-edge-pill", rx: 11, ry: 11 }),
+        label: svgEl("text", { class: "cv-edge-label", "text-anchor": "middle", "dominant-baseline": "central" }),
       };
-      p.g.append(p.hit, p.line, p.from, p.to, p.label);
+      p.g.append(p.hit, p.line, p.from, p.to, p.pill, p.label);
       edgesSvg.insertBefore(p.g, tempPath);
       edgeEls.set(edge.id, p);
     }
+    const look = g.look;
     p.hit.setAttribute("d", g.d);
     p.line.setAttribute("d", g.d);
+    const dash = M.dashOf(look.style, look.width);
+    if (dash) p.line.setAttribute("stroke-dasharray", dash); else p.line.removeAttribute("stroke-dasharray");
+    p.line.setAttribute("stroke-linecap", look.style === "dotted" ? "round" : "butt");
+    p.g.style.setProperty("--ew", look.width + "px");
     const ends = M.endsOf(edge);
-    p.to.setAttribute("d", ends.to ? M.arrowPath(g.p1, g.p1.x - g.c1.x || 0.001, g.p1.y - g.c1.y || 0.001) : "");
-    p.from.setAttribute("d", ends.from ? M.arrowPath(g.p0, g.p0.x - g.c0.x || 0.001, g.p0.y - g.c0.y || 0.001) : "");
+    const size = Math.max(10, 7 + look.width * 2);
+    p.to.setAttribute("d", ends.to ? M.arrowPath(g.to.tip, g.to.dx, g.to.dy, size) : "");
+    p.from.setAttribute("d", ends.from ? M.arrowPath(g.from.tip, g.from.dx, g.from.dy, size) : "");
     const css = M.colorOf(edge.color);
     p.g.style.setProperty("--cv-c", css || "");
     p.g.classList.toggle("colored", !!css);
-    p.label.textContent = typeof edge.label === "string" ? edge.label : "";
-    p.label.setAttribute("x", String(g.mid.x));
-    p.label.setAttribute("y", String(g.mid.y));
+    const text = typeof edge.label === "string" ? edge.label : "";
+    const at = g.pointAt(look.labelAt);
+    p.label.textContent = text;
+    p.label.setAttribute("x", String(at.x));
+    p.label.setAttribute("y", String(at.y));
+    p.pill.style.display = p.label.style.display = text ? "" : "none";
+    if (text) {
+      let w = text.length * 7 + 18;
+      try { const bb = p.label.getBBox(); if (bb.width > 1) w = bb.width + 18; } catch (err) { /* not laid out yet: the estimate does */ }
+      p.pill.setAttribute("x", String(at.x - w / 2));
+      p.pill.setAttribute("y", String(at.y - 11));
+      p.pill.setAttribute("width", String(w));
+      p.pill.setAttribute("height", "22");
+    }
+    scheduleMini();
   }
 
   function syncEdges() {
     const live = new Set(edges().map((e) => e.id));
     for (const [id, p] of edgeEls) if (!live.has(id)) { p.g.remove(); edgeEls.delete(id); }
     for (const e of edges()) applyEdge(e);
+  }
+
+  // ---- rendering the drawings ------------------------------------------------------------------------------------------------
+
+  const colorOfDrawing = (d) => M.colorOf(d.color) || "var(--text)";
+
+  function applyDrawingPos(d, p) {
+    p.g.setAttribute("transform", `translate(${d.x} ${d.y})`);
+    scheduleMini();
+  }
+
+  function applyDrawing(d) {
+    let p = drawEls.get(d.id);
+    if (!p) {
+      p = {
+        g: svgEl("g", { class: "cv-draw", "data-id": d.id }),
+        box: svgEl("rect", { class: "cv-draw-box" }),
+        hit: svgEl("path", { class: "cv-draw-hit" }),
+        line: svgEl("path", { class: "cv-draw-line" }),
+        arrow: svgEl("path", { class: "cv-draw-arrow" }),
+      };
+      p.g.append(p.box, p.line, p.arrow, p.hit);
+      drawingsSvg.insertBefore(p.g, liveStroke);
+      drawEls.set(d.id, p);
+    }
+    applyDrawingPos(d, p);
+    const path = M.strokeD(d.points);
+    const c = colorOfDrawing(d);
+    p.hit.setAttribute("d", path);
+    p.hit.style.setProperty("--w", d.width + "px");
+    p.line.setAttribute("d", path);
+    p.line.style.stroke = c;
+    p.line.style.strokeWidth = d.width + "px";
+    p.g.classList.toggle("hl", d.tool === "highlighter");
+    p.arrow.setAttribute("d", d.tool === "arrow" ? M.drawingArrow(d) : "");
+    p.arrow.style.fill = c;
+    p.box.setAttribute("width", String(d.w));
+    p.box.setAttribute("height", String(d.h));
+  }
+
+  function syncDrawings() {
+    const list = drawingList().filter(M.validDrawing);
+    const live = new Set(list.map((d) => d.id));
+    for (const [id, p] of drawEls) if (!live.has(id)) { p.g.remove(); drawEls.delete(id); }
+    for (const d of list) applyDrawing(d);
+  }
+
+  /** Puts a card or a drawing at its place (during a drag). */
+  function placeItem(m) {
+    const ne = nodeEls.get(m.id);
+    if (ne) { applyGeometry(m, ne); return; }
+    const de = drawEls.get(m.id);
+    if (de) applyDrawingPos(m, de);
   }
 
   function edgesOf(ids) {
@@ -738,9 +1035,11 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     if (!shownNow()) return;
     syncNodes();
     syncEdges();
-    hint.hidden = nodes().length > 0;
+    syncDrawings();
+    hint.hidden = nodes().length > 0 || drawingList().length > 0;
     markSelection();
     scheduleLive();
+    scheduleMini();
   }
 
   // ---- changing the canvas ---------------------------------------------------------------------------------------
@@ -755,9 +1054,10 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   }
 
   function restore(snap) {
-    const [ns, es] = JSON.parse(snap);
+    const [ns, es, ds = []] = JSON.parse(snap);
     doc.nodes = ns;
     doc.edges = es;
+    M.setDrawings(doc, ds);
     pruneSelection();
     renderAll();
     scheduleSave();
@@ -836,8 +1136,25 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
       { label: "Canvas…", run: () => pickAndAdd("canvas", at) },
       { label: "Link card", run: () => addLink("", at) },
       { sep: true },
+      { label: "Rectangle", run: () => addShape("rect", at) },
+      { label: "Ellipse", run: () => addShape("ellipse", at) },
+      { label: "Diamond", run: () => addShape("diamond", at) },
+      { sep: true },
       { label: "Group", run: addGroup },
     ];
+  }
+
+  /** A shape card (a text card drawn as a rectangle, ellipse or diamond; its text is centred). */
+  function addShape(shape, at, box) {
+    const c = at || viewCenter();
+    const w = box ? box.w : 180;
+    const h = box ? box.h : 110;
+    const n = { id: M.newId(), type: "text", text: "", x: box ? box.x : sn(c.x - w / 2), y: box ? box.y : sn(c.y - h / 2), width: w, height: h, quartz: { shape } };
+    if (drawCfg.color) n.color = drawCfg.color;
+    change(() => { doc.nodes.push(n); });
+    selectNodes([n.id]);
+    editNode(n);
+    return n;
   }
 
   function addLink(url, at) {
@@ -863,30 +1180,29 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   }
 
   function setColor(c) {
-    if (!sel.size && !selEdge) return;
+    if (!sel.size && !selEdges.size) return;
     change(() => {
-      const targets = selEdge ? edges().filter((e) => e.id === selEdge) : nodes().filter((n) => sel.has(n.id));
+      const targets = [...selectedEdges(), ...[...sel].map(itemOf).filter(Boolean)];
       for (const o of targets) { if (c) o.color = c; else delete o.color; }
     });
   }
 
   function deleteSelection() {
-    if (selEdge) {
-      change(() => { doc.edges = edges().filter((e) => e.id !== selEdge); });
-      selEdge = null;
-    } else if (sel.size) {
-      change(() => {
-        doc.nodes = nodes().filter((n) => !sel.has(n.id));
-        doc.edges = edges().filter((e) => !sel.has(e.fromNode) && !sel.has(e.toNode));
-      });
-      sel.clear();
-    }
+    if (!sel.size && !selEdges.size) return;
+    change(() => {
+      doc.nodes = nodes().filter((n) => !sel.has(n.id));
+      doc.edges = edges().filter((e) => !selEdges.has(e.id) && !sel.has(e.fromNode) && !sel.has(e.toNode));
+      if (drawingList().some((d) => sel.has(d && d.id))) M.setDrawings(doc, drawingList().filter((d) => !(d && sel.has(d.id))));
+    });
+    sel.clear();
+    selEdges.clear();
     markSelection();
   }
 
   function duplicateSelection() {
     const picked = nodes().filter((n) => sel.has(n.id));
-    if (!picked.length) return;
+    const drawn = drawingList().filter((d) => d && sel.has(d.id));
+    if (!picked.length && !drawn.length) return;
     const ids = new Map();
     const copies = picked.map((n) => {
       const c = JSON.parse(JSON.stringify(n));
@@ -895,9 +1211,14 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
       c.y += 40;
       return c;
     });
+    const drawCopies = drawn.map((d) => ({ ...JSON.parse(JSON.stringify(d)), id: M.newId(), x: d.x + 40, y: d.y + 40 }));
     const links = edges().filter((e) => ids.has(e.fromNode) && ids.has(e.toNode)).map((e) => ({ ...JSON.parse(JSON.stringify(e)), id: M.newId(), fromNode: ids.get(e.fromNode), toNode: ids.get(e.toNode) }));
-    change(() => { doc.nodes.push(...copies); doc.edges.push(...links); });
-    selectNodes(copies.map((c) => c.id));
+    change(() => {
+      doc.nodes.push(...copies);
+      doc.edges.push(...links);
+      if (drawCopies.length) M.setDrawings(doc, [...drawingList(), ...drawCopies]);
+    });
+    selectNodes([...copies, ...drawCopies].map((c) => c.id));
   }
 
   function addEdge(from, fromSide, to, toSide) {
@@ -910,15 +1231,20 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   }
 
   function nudge(dx, dy) {
-    const moving = movingSet([...sel].map(byId).filter(Boolean));
+    const moving = movingSet([...sel].map(itemOf).filter(Boolean));
     if (!moving.length) return;
     change(() => { for (const n of moving) { n.x += dx; n.y += dy; } });
   }
 
-  /** The cards that move when `picked` is dragged: these, and what lies inside any group among them. */
+  /** The cards and drawings that move when `picked` is dragged: these, and what lies inside any group among them. */
   function movingSet(picked) {
     const out = new Set(picked);
-    for (const g of picked) if (g.type === "group") for (const m of M.groupMembers(nodes(), g)) out.add(m);
+    for (const g of picked) {
+      if (g.type !== "group") continue;
+      for (const m of M.groupMembers(nodes(), g)) out.add(m);
+      const box = M.boxOf(g);
+      for (const d of drawingList()) if (M.validDrawing(d) && M.contains(box, M.boxOf(d))) out.add(d);
+    }
     return [...out];
   }
 
@@ -1084,12 +1410,12 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     if (gx !== null) {
       const hit = others.filter((o) => [o.x, o.x + o.width / 2, o.x + o.width].some((v) => Math.abs(v - gx) < 0.5));
       const all = [...hit, ...moving];
-      line("v", Math.min(...all.map((o) => o.y)), Math.max(...all.map((o) => o.y + o.height)), gx);
+      line("v", Math.min(...all.map((o) => o.y)), Math.max(...all.map((o) => o.y + M.hOf(o))), gx);
     }
     if (gy !== null) {
       const hit = others.filter((o) => [o.y, o.y + o.height / 2, o.y + o.height].some((v) => Math.abs(v - gy) < 0.5));
       const all = [...hit, ...moving];
-      line("h", Math.min(...all.map((o) => o.x)), Math.max(...all.map((o) => o.x + o.width)), gy);
+      line("h", Math.min(...all.map((o) => o.x)), Math.max(...all.map((o) => o.x + M.wOf(o))), gy);
     }
   }
 
@@ -1181,8 +1507,9 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
         change(() => { if (v) edge.label = v; else delete edge.label; });
       },
     });
-    input.style.left = g.mid.x + "px";
-    input.style.top = g.mid.y + "px";
+    const at = g.pointAt(g.look.labelAt);
+    input.style.left = at.x + "px";
+    input.style.top = at.y + "px";
   }
 
   // ---- opening what a card points at ---------------------------------------------------------------------------------
@@ -1254,9 +1581,14 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
         const b = toWorld(Math.max(e.clientX, ev.clientX), Math.max(e.clientY, ev.clientY));
         const box = { x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y };
         const hit = nodes().filter((n) => (n.type === "group" ? M.contains(box, M.boxOf(n)) : M.intersects(box, M.boxOf(n)))).map((n) => n.id);
+        for (const d of drawingList()) if (M.validDrawing(d) && M.intersects(box, M.boxOf(d))) hit.push(d.id);
         sel.clear();
         for (const id of [...base, ...hit]) sel.add(id);
-        selEdge = null;
+        selEdges.clear();
+        for (const ed of edges()) {
+          const g = edgeGeometryOf(ed);
+          if (g && g.mid.x >= box.x && g.mid.x <= box.x + box.w && g.mid.y >= box.y && g.mid.y <= box.y + box.h) selEdges.add(ed.id);
+        }
         markSelection();
       },
       up: (ev, moved) => {
@@ -1270,17 +1602,16 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     const wasSel = sel.has(n.id);
     if (e.shiftKey) {
       if (wasSel) sel.delete(n.id); else sel.add(n.id);
-      selEdge = null;
       markSelection();
       if (!sel.has(n.id)) return;
     } else if (!wasSel) {
       selectNodes([n.id]);
     }
-    const moving = movingSet([...sel].map(byId).filter(Boolean));
+    const moving = movingSet([...sel].map(itemOf).filter(Boolean));
     const starts = new Map(moving.map((m) => [m, { x: m.x, y: m.y }]));
     const ids = new Set(moving.map((m) => m.id));
     const others = nodes().filter((o) => !ids.has(o.id));
-    const box0 = M.bounds(moving);
+    const box0 = M.bounds(moving.map((m) => ({ x: m.x, y: m.y, width: M.wOf(m), height: M.hOf(m) })));
     const before = snapshot();
     let pushed = false;
     track(e, {
@@ -1299,7 +1630,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
           if (g.gx) { mx += g.gx.d; gx = g.gx.at; }
           if (g.gy) { my += g.gy.d; gy = g.gy.at; }
         }
-        for (const [m, s] of starts) { m.x = s.x + mx; m.y = s.y + my; const me = nodeEls.get(m.id); if (me) applyGeometry(m, me); }
+        for (const [m, s] of starts) { m.x = s.x + mx; m.y = s.y + my; placeItem(m); }
         if (gx !== null || gy !== null) showGuides(gx, gy, moving); else clearGuides();
         for (const ed of edgesOf(ids)) applyEdge(ed);
         placeSeltools();
@@ -1360,13 +1691,17 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
         if (cand && cand !== n) {
           target = cand;
           nodeEls.get(cand.id).classList.add("cv-target");
-          tside = M.sideToward(cand, w.x, w.y);
+          // Let go in the middle of a card: the side that faces the one the edge comes from.
+          const cx = cand.x + cand.width / 2;
+          const cy = cand.y + cand.height / 2;
+          const mid = Math.abs(w.x - cx) < cand.width * 0.2 && Math.abs(w.y - cy) < cand.height * 0.2;
+          tside = mid ? M.sideToward(cand, p0.x, p0.y) : M.sideToward(cand, w.x, w.y);
         }
         const g = target ? M.curve(p0, side, M.anchor(target, tside), tside) : M.curve(p0, side, w, null);
         tempPath.setAttribute("d", g.d);
         tempPath.classList.add("on");
       },
-      up: () => {
+      up: (ev, moved) => {
         view.classList.remove("connecting");
         tempPath.classList.remove("on");
         tempPath.setAttribute("d", "");
@@ -1374,8 +1709,185 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
         const ts = tside;
         clearTarget();
         if (t) addEdge(n.id, side, t.id, ts);
+        else if (moved && Number.isFinite(ev.clientX)) dropEdgeOnEmpty(n, side, toWorld(ev.clientX, ev.clientY));
       },
     });
+  }
+
+  /** An edge let go on empty space (as in Obsidian): a new text card there, joined to the card the edge came from. */
+  function dropEdgeOnEmpty(from, side, at) {
+    const opp = { top: "bottom", bottom: "top", left: "right", right: "left" }[side];
+    const w = 250;
+    const h = 60;
+    const px = sn(at.x);
+    const py = sn(at.y);
+    const x = opp === "left" ? px : opp === "right" ? px - w : px - w / 2;
+    const y = opp === "top" ? py : opp === "bottom" ? py - h : py - h / 2;
+    const card = { id: M.newId(), type: "text", text: "", x: sn(x), y: sn(y), width: w, height: h };
+    const edge = { id: M.newId(), fromNode: from.id, fromSide: side, toNode: card.id, toSide: opp };
+    change(() => { doc.nodes.push(card); doc.edges.push(edge); });
+    selectNodes([card.id]);
+    editNode(card);
+  }
+
+  /** Dragging the label of the selected edge slides it along the path (kept in the edge's quartz.labelAt). */
+  function startLabelDrag(e, edge) {
+    const before = snapshot();
+    let pushed = false;
+    track(e, {
+      move: (ev) => {
+        const g = edgeGeometryOf(edge);
+        if (!g) return;
+        if (!pushed) { history.push(before); pushed = true; }
+        const w = toWorld(ev.clientX, ev.clientY);
+        const t = g.nearestT(w.x, w.y);
+        M.withQuartz(edge, "labelAt", Math.abs(t - 0.5) < 0.02 ? undefined : Math.round(t * 1000) / 1000);
+        applyEdge(edge);
+        placeSeltools();
+      },
+      up: (ev, moved) => { if (moved) { if (snapshot() === before) history.drop(); else scheduleSave(); } },
+    });
+  }
+
+  // ---- the draw tools --------------------------------------------------------------------------------------------------------
+
+  function setTool(t) {
+    if (!editable && t !== "select") return;
+    tool = t;
+    if (t !== "select") { endEditing(true); clearSelection(); markSelection(); }
+    view.classList.toggle("tooling", t !== "select");
+    view.classList.toggle("tool-eraser", t === "eraser");
+    drawbar.hidden = t === "select" || !editable;
+    drawBtn.setAttribute("aria-pressed", String(t !== "select"));
+    drawBtn.classList.toggle("on", t !== "select");
+    for (const b of drawbar.querySelectorAll("[data-tool]")) b.setAttribute("aria-pressed", String(b.dataset.tool === t));
+    refreshDrawBar();
+  }
+
+  function refreshDrawBar() {
+    for (const b of drawbar.querySelectorAll("[data-dcolor]")) b.classList.toggle("on", b.dataset.dcolor === drawCfg.color);
+    for (const b of drawbar.querySelectorAll("[data-dsize]")) b.setAttribute("aria-pressed", String(Number(b.dataset.dsize) === drawCfg.size));
+  }
+
+  /** The colour a new stroke gets: the chosen one (a highlighter is yellow unless one was chosen). */
+  const strokeColor = (t) => drawCfg.color || (t === "highlighter" ? "3" : "");
+  const strokeWidth = (t) => M.PEN_WIDTHS[drawCfg.size] * (t === "highlighter" ? M.HIGHLIGHTER_FACTOR : 1);
+
+  function addDrawing(d) {
+    change(() => { M.setDrawings(doc, [...drawingList(), d]); });
+  }
+
+  function startTool(e) {
+    if (tool === "eraser") return startErase(e);
+    if (tool === "pen" || tool === "highlighter") return startStroke(e);
+    if (tool === "line" || tool === "arrow") return startLine(e);
+    return startShape(e);
+  }
+
+  function showLive(t, abs) {
+    liveStroke.setAttribute("d", M.strokeD(abs));
+    liveStroke.style.stroke = M.colorOf(strokeColor(t)) || "var(--text)";
+    liveStroke.style.strokeWidth = strokeWidth(t) + "px";
+    liveStroke.classList.toggle("hl", t === "highlighter");
+    liveStroke.classList.add("on");
+  }
+
+  function hideLive() {
+    liveStroke.classList.remove("on");
+    liveStroke.setAttribute("d", "");
+  }
+
+  function startStroke(e) {
+    const t = tool;
+    const first = toWorld(e.clientX, e.clientY);
+    const pts = [[first.x, first.y]];
+    showLive(t, [[first.x, first.y], [first.x + 0.01, first.y]]);
+    track(e, {
+      move: (ev) => {
+        const w = toWorld(ev.clientX, ev.clientY);
+        pts.push([w.x, w.y]);
+        showLive(t, pts);
+      },
+      up: (ev, moved) => {
+        hideLive();
+        if (!moved) pts.push([first.x + 0.01, first.y]);
+        else if (Number.isFinite(ev.clientX)) { const w = toWorld(ev.clientX, ev.clientY); pts.push([w.x, w.y]); }
+        addDrawing(M.makeDrawing(t, strokeColor(t), strokeWidth(t), pts, clamp(1.2 / vp.z, 0.4, 4)));
+      },
+    });
+  }
+
+  function startLine(e) {
+    const t = tool;
+    const a = toWorld(e.clientX, e.clientY);
+    let b = a;
+    track(e, {
+      move: (ev) => {
+        const w = toWorld(ev.clientX, ev.clientY);
+        b = ev.shiftKey ? snapAngle(a, w) : w;
+        showLive(t, [[a.x, a.y], [b.x, b.y]]);
+      },
+      up: (ev, moved) => {
+        hideLive();
+        if (moved && Math.hypot(b.x - a.x, b.y - a.y) > 4) addDrawing(M.makeDrawing(t, strokeColor(t), strokeWidth(t), [[a.x, a.y], [b.x, b.y]]));
+      },
+    });
+  }
+
+  /** `to` moved to the nearest multiple of 45 degrees around `from` (Shift while drawing a line). */
+  function snapAngle(from, to) {
+    const len = Math.hypot(to.x - from.x, to.y - from.y);
+    const ang = Math.round(Math.atan2(to.y - from.y, to.x - from.x) / (Math.PI / 4)) * (Math.PI / 4);
+    return { x: from.x + Math.cos(ang) * len, y: from.y + Math.sin(ang) * len };
+  }
+
+  function startShape(e) {
+    const shape = tool;
+    const a = toWorld(e.clientX, e.clientY);
+    const vr = view.getBoundingClientRect();
+    const boxOf = (ev) => {
+      const b = toWorld(ev.clientX, ev.clientY);
+      const x0 = sn(Math.min(a.x, b.x), ev.altKey);
+      const y0 = sn(Math.min(a.y, b.y), ev.altKey);
+      return { x: x0, y: y0, w: Math.max(M.MIN_W, sn(Math.max(a.x, b.x), ev.altKey) - x0), h: Math.max(M.MIN_H, sn(Math.max(a.y, b.y), ev.altKey) - y0) };
+    };
+    track(e, {
+      move: (ev) => {
+        const x0 = Math.min(e.clientX, ev.clientX) - vr.left;
+        const y0 = Math.min(e.clientY, ev.clientY) - vr.top;
+        rubber.hidden = false;
+        rubber.classList.add("cv-ghost-" + shape);
+        Object.assign(rubber.style, { left: x0 + "px", top: y0 + "px", width: Math.abs(ev.clientX - e.clientX) + "px", height: Math.abs(ev.clientY - e.clientY) + "px" });
+      },
+      up: (ev, moved) => {
+        rubber.hidden = true;
+        rubber.className = "cv-rubber";
+        const b = moved && Number.isFinite(ev.clientX) ? boxOf(ev) : null;
+        setTool("select");
+        addShape(shape, a, b && b.w >= 40 && b.h >= 30 ? b : null);
+      },
+    });
+  }
+
+  function startErase(e) {
+    const before = snapshot();
+    let pushed = false;
+    const at = (ev) => {
+      if (!Number.isFinite(ev.clientX)) return;
+      const w = toWorld(ev.clientX, ev.clientY);
+      const tol = 6 / vp.z;
+      const list = drawingList();
+      const hit = list.filter((d) => M.validDrawing(d) && M.strokeDistance(d, w.x, w.y) <= d.width / 2 + tol);
+      if (!hit.length) return;
+      if (!pushed) { history.push(before); pushed = true; }
+      const gone = new Set(hit.map((d) => d.id));
+      M.setDrawings(doc, list.filter((d) => !gone.has(d && d.id)));
+      pruneSelection();
+      syncDrawings();
+      scheduleSave();
+    };
+    at(e);
+    track(e, { move: at, up: (ev) => { at(ev); markSelection(); } });
   }
 
   // Two fingers: pan and zoom together.
@@ -1421,6 +1933,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     if (e.button === 1 || (e.button === 0 && spaceDown)) { e.preventDefault(); startPan(e); return; }
     if (e.button !== 0) return;
     view.focus({ preventScroll: true });
+    if (editable && tool !== "select") { e.preventDefault(); startTool(e); return; }
     if (!editable) {
       // Read-only: drag pans, Ctrl+click on a note card opens the note.
       const ne = t.closest(".cv-node");
@@ -1446,8 +1959,20 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
       }
       return;
     }
+    const de = t.closest(".cv-draw");
+    if (de) {
+      const d = drawById(de.dataset.id);
+      if (d) { e.preventDefault(); startNodeDrag(e, d); return; }
+    }
     const eg = t.closest(".cv-edge");
-    if (eg) { e.preventDefault(); selectEdge(eg.dataset.id); return; }
+    if (eg) {
+      e.preventDefault();
+      const edge = edges().find((x) => x.id === eg.dataset.id);
+      if (e.shiftKey) toggleEdge(eg.dataset.id);
+      else if (edge && edge.label && t.closest(".cv-edge-label, .cv-edge-pill") && selEdges.size === 1 && selEdges.has(edge.id)) startLabelDrag(e, edge);
+      else selectEdge(eg.dataset.id);
+      return;
+    }
     e.preventDefault();
     if (e.shiftKey) startRubber(e); else startPan(e, { clear: true });
   });
@@ -1468,6 +1993,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
       if (n && n.type === "file" && e.target.closest(".cv-card")) { e.preventDefault(); openNode(n, e); }
       return;
     }
+    if (tool !== "select") return;
     const t = e.target;
     const eg = t.closest(".cv-edge");
     if (eg) { e.preventDefault(); editEdgeLabel(edges().find((x) => x.id === eg.dataset.id)); return; }
@@ -1490,13 +2016,20 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     const n = ne ? byId(ne.dataset.id) : null;
     const at = toWorld(e.clientX, e.clientY);
     const items = [];
-    if (n) {
+    const de = e.target.closest(".cv-draw");
+    const drawn = de ? drawById(de.dataset.id) : null;
+    if (drawn) {
+      if (!sel.has(drawn.id)) selectNodes([drawn.id]);
+      items.push({ label: "Duplicate", run: duplicateSelection }, { label: "Delete", run: deleteSelection });
+    } else if (n) {
       if (!sel.has(n.id)) selectNodes([n.id]);
       if (n.type === "file") items.push({ label: "Open", run: () => openNode(n) });
       if (n.type === "file" && liveKind(n) && nodeEls.get(n.id).classList.contains("has-live")) items.push({ label: liveKind(n) === "note" ? "Edit here" : "Use here", run: () => activateLive(n) });
       if (n.type === "file" && isGraph(n)) for (const d of [1, 2, 3]) items.push({ label: "Graph depth " + d, run: () => { change(() => { n.quartz = { ...n.quartz, depth: d }; }); const cur = byId(n.id); if (cur) fillNode(cur, true); } });
       if (n.type === "file" && state.split) items.push({ label: "Open in other pane", run: () => openNode(n, { ctrlKey: true }) });
       if (n.type !== "file") items.push({ label: n.type === "group" ? "Rename group" : n.type === "link" ? "Edit address" : "Edit", run: () => editNode(n) });
+      if (n.type === "text") items.push({ label: "Convert to note", run: () => convertToNote(n) });
+      if (n.type === "group") items.push({ label: "Move earlier in the presentation", run: () => moveSlide(n, -1) }, { label: "Move later in the presentation", run: () => moveSlide(n, 1) });
       items.push({ label: "Duplicate", run: duplicateSelection }, { label: "Delete", run: deleteSelection });
       if (topSelection().length >= 2) items.push({ sep: true }, ...layoutItems());
     } else {
@@ -1507,10 +2040,15 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
         { label: "Add local graph…", run: () => pickAndAdd("graph", at) },
         { label: "Add canvas…", run: () => pickAndAdd("canvas", at) },
         { label: "New group", run: addGroup },
+        { label: "Rectangle", run: () => addShape("rect", at) },
+        { label: "Ellipse", run: () => addShape("ellipse", at) },
+        { label: "Diamond", run: () => addShape("diamond", at) },
         { sep: true },
         ...layoutItems().filter((it) => it.sep || /Auto-layout|snap/.test(it.label)),
         { sep: true },
-        { label: "Zoom to fit", run: () => fit() });
+        { label: "Zoom to fit", keys: "Shift+1", run: () => fit() },
+        { label: miniOn ? "Hide the minimap" : "Show the minimap", keys: "M", run: () => setMini(!miniOn) },
+        { label: "Present", run: startPresent });
     }
     menuAt(e, items, { label: "Canvas menu" });
   });
@@ -1561,8 +2099,9 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
       if (mod) return;
       if (key === "+" || key === "=") zoomAt(1.25);
       else if (key === "-" || key === "_") zoomAt(0.8);
-      else if (key === "0" && !e.shiftKey) zoomTo(1);
-      else if (key === "!" || (key === "1" && e.shiftKey)) fit();
+      else if (key === "0" || e.code === "Digit0") zoomTo(1);
+      else if (e.shiftKey && e.code === "Digit1") fit();
+      else if (e.shiftKey && e.code === "Digit2") fitSelection();
       else return;
       e.preventDefault();
       return;
@@ -1573,21 +2112,23 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     if (mod && key.toLowerCase() === "z") (e.shiftKey ? redo : undo)();
     else if (mod && key.toLowerCase() === "y") redo();
     else if (mod && key.toLowerCase() === "d") duplicateSelection();
-    else if (mod && key.toLowerCase() === "a") selectNodes(nodes().map((n) => n.id));
+    else if (mod && key.toLowerCase() === "a") selectAll();
     else if (mod) handled = false;
     else if (key === "Delete" || key === "Backspace") deleteSelection();
-    else if (key === "Escape") { clearSelection(); markSelection(); }
+    else if (key === "Escape") { if (tool !== "select") setTool("select"); else { clearSelection(); markSelection(); } }
     else if (key === "Enter" || key === "F2") {
-      const n = sel.size === 1 ? byId([...sel][0]) : null;
-      if (n && n.type !== "file") editNode(n); else if (n) { if (!e.ctrlKey && !e.metaKey && activateLive(n)) { /* typing goes into the card */ } else openNode(n, e); } else if (selEdge) editEdgeLabel(edges().find((x) => x.id === selEdge)); else handled = false;
+      const n = sel.size === 1 && !selEdges.size ? byId([...sel][0]) : null;
+      if (n && n.type !== "file") editNode(n); else if (n) { if (!e.ctrlKey && !e.metaKey && activateLive(n)) { /* typing goes into the card */ } else openNode(n, e); } else if (selEdges.size === 1 && !sel.size) editEdgeLabel(selectedEdges()[0]); else handled = false;
     }
     else if (key === "+" || key === "=") zoomAt(1.25);
     else if (key === "-" || key === "_") zoomAt(0.8);
-    else if (key === "0" && !e.shiftKey) zoomTo(1);
+    else if (key === "0" || e.code === "Digit0") zoomTo(1);
+    else if (e.shiftKey && e.code === "Digit1") fit();
+    else if (e.shiftKey && e.code === "Digit2") fitSelection();
     else if ((key === "g" || key === "G") && !e.altKey && !e.shiftKey) setSnap(!snapOn());
-    else if (key === "!" || (key === "1" && e.shiftKey)) fit();
-    else if (key === "2" && e.shiftKey) fit(nodes().filter((n) => sel.has(n.id)));
-    else if (key.startsWith("Arrow") && (sel.size || selEdge)) {
+    else if ((key === "m" || key === "M") && !e.altKey && !e.shiftKey) setMini(!miniOn);
+    else if (TOOL_KEYS[key.toLowerCase()] && !e.altKey && !e.shiftKey) setTool(TOOL_KEYS[key.toLowerCase()]);
+    else if (key.startsWith("Arrow") && (sel.size || selEdges.size)) {
       const step = (e.shiftKey ? 10 : 1) * (e.altKey ? 1 : M.GRID / 2);
       nudge(key === "ArrowLeft" ? -step : key === "ArrowRight" ? step : 0, key === "ArrowUp" ? -step : key === "ArrowDown" ? step : 0);
     } else handled = false;
@@ -1603,6 +2144,19 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     "add-note": addNote,
     "add-link": () => addLink(""),
     "add-group": addGroup,
+    draw: () => setTool(tool === "select" ? "pen" : "select"),
+    shapes: () => menuUnder(bar.querySelector('[data-act="shapes"]'), [
+      { label: "Rectangle", keys: "R", run: () => setTool("rect") },
+      { label: "Ellipse", keys: "O", run: () => setTool("ellipse") },
+      { label: "Diamond", keys: "D", run: () => setTool("diamond") },
+      { sep: true },
+      { label: "Line", keys: "L", run: () => setTool("line") },
+      { label: "Arrow", keys: "A", run: () => setTool("arrow") },
+    ], "Shapes and lines"),
+    "export-menu": () => menuUnder(bar.querySelector('[data-act="export-menu"]'), exportItems(), "Export"),
+    present: () => startPresent(),
+    minimap: () => setMini(!miniOn),
+    "edge-style": toggleEdgeStyle,
     "add-menu": () => menuUnder(bar.querySelector('[data-act="add-menu"]'), addMenuItems(), "Add to the canvas"),
     "layout-menu": () => menuUnder(bar.querySelector('[data-act="layout-menu"]'), layoutItems(), "Layout"),
     snap: () => setSnap(!snapOn()),
@@ -1611,19 +2165,27 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     "zoom-out": () => zoomAt(0.8),
     "zoom-reset": () => zoomTo(1),
     "zoom-fit": () => fit(),
+    "zoom-sel": fitSelection,
     duplicate: duplicateSelection,
     delete: deleteSelection,
   };
-  for (const root of [bar, zoomBar, seltools]) {
+  for (const root of [bar, zoomBar, seltools, drawbar, estyle]) {
     root.addEventListener("pointerdown", (e) => { if (e.target.closest("button")) e.preventDefault(); });
     root.addEventListener("click", (e) => {
       const b = e.target.closest("button");
       if (!b || b.disabled) return;
+      if (b.dataset.tool) { setTool(b.dataset.tool); return; }
+      if (b.dataset.dcolor !== undefined) { drawCfg.color = b.dataset.dcolor; refreshDrawBar(); return; }
+      if (b.dataset.dsize !== undefined) { drawCfg.size = Number(b.dataset.dsize); refreshDrawBar(); return; }
+      if (b.dataset.ecolor !== undefined) { styleEdges((ed) => { if (b.dataset.ecolor) ed.color = b.dataset.ecolor; else delete ed.color; }); return; }
+      for (const attr of ["data-estyle", "data-epath", "data-efrom", "data-eto", "data-ewidth"]) if (b.hasAttribute(attr)) { setEdgeProp(attr, b.getAttribute(attr)); return; }
       if (b.dataset.color !== undefined) { setColor(b.dataset.color); return; }
       const fn = acts[b.dataset.act];
-      if (fn) { fn(); if (!["add-note", "add-menu", "layout-menu"].includes(b.dataset.act) && !editing) view.focus({ preventScroll: true }); }
+      if (fn) { fn(); if (!["add-note", "add-menu", "layout-menu", "shapes", "export-menu"].includes(b.dataset.act) && !editing) view.focus({ preventScroll: true }); }
     });
   }
+
+  customColor.addEventListener("change", () => setColor(customColor.value));
 
   // ---- the events that change what a card shows -----------------------------------------------------------------------------
 
@@ -1645,6 +2207,267 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     on("tree", () => { if (shownNow() && !container.hidden) for (const n of nodes()) if (n.type === "file") fillNode(n, true); }),
   ];
 
+  // ---- the minimap -----------------------------------------------------------------------------------------------------------
+
+  function setMini(on, keep = true) {
+    miniOn = !!on && !embed;
+    if (keep) {
+      miniDefault = miniOn;
+      try { localStorage.setItem(MINI_KEY, miniOn ? "1" : "0"); } catch (e) { /* not kept */ }
+    }
+    mini.hidden = !miniOn || !shownNow();
+    miniBtn.setAttribute("aria-pressed", String(miniOn));
+    miniBtn.classList.toggle("on", miniOn);
+    scheduleMini();
+  }
+
+  function scheduleMini() {
+    if (miniFrame || !miniOn || !doc) return;
+    miniFrame = requestAnimationFrame(() => { miniFrame = 0; renderMini(); });
+  }
+
+  /** The part of the canvas in view, in canvas units. */
+  const viewWorldRect = () => ({ x: -vp.x / vp.z, y: -vp.y / vp.z, w: view.clientWidth / vp.z, h: view.clientHeight / vp.z });
+
+  function renderMini() {
+    if (!miniOn || !shownNow() || mini.hidden) return;
+    const vr = viewWorldRect();
+    const content = contentBoxes();
+    const all = M.bounds([...content, { x: vr.x, y: vr.y, width: vr.w, height: vr.h }]);
+    const pad = Math.max(all.w, all.h) * 0.06 + 10;
+    const u = { x: all.x - pad, y: all.y - pad, w: all.w + pad * 2, h: all.h + pad * 2 };
+    const k = Math.min(MINI_W / u.w, MINI_H / u.h);
+    const ox = (MINI_W - u.w * k) / 2 - u.x * k;
+    const oy = (MINI_H - u.h * k) / 2 - u.y * k;
+    miniMap = { k, ox, oy };
+    const kids = [];
+    const rect = (cls, x, y, w, h, style) => {
+      const r = svgEl("rect", { class: cls, x: x * k + ox, y: y * k + oy, width: Math.max(1.5, w * k), height: Math.max(1.5, h * k) });
+      if (style) r.setAttribute("style", style);
+      kids.push(r);
+    };
+    for (const n of nodes()) {
+      const c = M.colorOf(n.color);
+      rect(n.type === "group" ? "cv-mini-group" : "cv-mini-card", n.x, n.y, n.width, n.height, c ? `--c:${c}` : "");
+    }
+    for (const d of drawingList()) {
+      if (!M.validDrawing(d)) continue;
+      const path = svgEl("path", { class: "cv-mini-draw", d: M.strokeD(d.points), transform: `translate(${d.x * k + ox} ${d.y * k + oy}) scale(${k})` });
+      path.style.stroke = colorOfDrawing(d);
+      path.style.strokeWidth = Math.max(1, d.width * k) + "px";
+      kids.push(path);
+    }
+    rect("cv-mini-view", vr.x, vr.y, vr.w, vr.h);
+    miniSvg.replaceChildren(...kids);
+  }
+
+  function centerOn(wx, wy) {
+    vp = { ...vp, x: view.clientWidth / 2 - wx * vp.z, y: view.clientHeight / 2 - wy * vp.z };
+    applyViewport();
+  }
+
+  mini.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || !miniMap) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const r = miniSvg.getBoundingClientRect();
+    const at = (ev) => ({ x: (ev.clientX - r.left - miniMap.ox) / miniMap.k, y: (ev.clientY - r.top - miniMap.oy) / miniMap.k });
+    const w0 = at(e);
+    const vr = viewWorldRect();
+    const inside = w0.x >= vr.x && w0.x <= vr.x + vr.w && w0.y >= vr.y && w0.y <= vr.y + vr.h;
+    // Grabbing the rectangle keeps the grip; anywhere else the view jumps there (and can be dragged on from there).
+    const off = inside ? { x: w0.x - (vr.x + vr.w / 2), y: w0.y - (vr.y + vr.h / 2) } : { x: 0, y: 0 };
+    const keep = { ...miniMap };
+    const go = (ev) => { const w = at(ev); centerOn(w.x - off.x, w.y - off.y); miniMap = keep; };
+    go(e);
+    const move = (ev) => go(ev);
+    const end = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
+  });
+
+  // ---- presentation ----------------------------------------------------------------------------------------------------------
+
+  function slides() {
+    return M.slideOrder(nodes());
+  }
+
+  /** Gives every group its place in the presentation (`quartz.order`), after moving `g` one step. */
+  function moveSlide(g, step) {
+    const list = slides();
+    const i = list.indexOf(g);
+    const j = i + step;
+    if (i < 0 || j < 0 || j >= list.length) { toast(step < 0 ? "Already the first slide." : "Already the last slide."); return; }
+    [list[i], list[j]] = [list[j], list[i]];
+    change(() => { list.forEach((n, k) => M.withQuartz(n, "order", k + 1)); });
+  }
+
+  function startPresent() {
+    if (embed || !shownNow() || pres) return;
+    const list = slides();
+    if (!list.length) { toast("Add groups to the canvas: each group is a slide."); return; }
+    endEditing(true);
+    setTool("select");
+    clearSelection();
+    markSelection();
+    const counter = el("div.cv-present-count");
+    const shield = el("div.cv-present", { tabindex: "-1", role: "dialog", "aria-label": "Presentation" }, counter,
+      el("div.cv-present-hint", {}, "Arrow keys, Space or a click: next. Esc: leave."));
+    pres = { list, i: 0, saved: { ...vp }, shield, counter };
+    container.classList.add("cv-presenting");
+    container.append(shield);
+    const go = (i, animate = true) => {
+      pres.i = clamp(i, 0, list.length - 1);
+      const g = list[pres.i];
+      counter.textContent = `${pres.i + 1} / ${list.length}`;
+      const r = view.getBoundingClientRect();
+      animateVp(frameOf({ x: g.x, y: g.y, w: g.width, h: g.height }, r, 56, 3), animate ? SLIDE_MS : 0);
+    };
+    pres.go = go;
+    pres.onKey = (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const k = e.key;
+      if (k === "Escape") endPresent();
+      else if ([" ", "ArrowRight", "ArrowDown", "PageDown", "Enter"].includes(k)) go(pres.i + 1);
+      else if (["ArrowLeft", "ArrowUp", "PageUp", "Backspace"].includes(k)) go(pres.i - 1);
+      else if (k === "Home") go(0);
+      else if (k === "End") go(list.length - 1);
+      else if (k === "F5" || k === "F11") return;
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    window.addEventListener("keydown", pres.onKey, true);
+    shield.addEventListener("click", (e) => go(pres.i + (e.shiftKey ? -1 : 1)));
+    shield.addEventListener("contextmenu", (e) => { e.preventDefault(); go(pres.i - 1); });
+    shield.addEventListener("wheel", (e) => { e.preventDefault(); }, { passive: false });
+    requestAnimationFrame(() => { if (pres) go(0, false); });
+    shield.focus({ preventScroll: true });
+  }
+
+  function endPresent() {
+    if (!pres) return;
+    const p = pres;
+    pres = null;
+    window.removeEventListener("keydown", p.onKey, true);
+    if (vpAnim) vpAnim.cancel();
+    p.shield.remove();
+    container.classList.remove("cv-presenting");
+    requestAnimationFrame(() => { vp = { ...p.saved }; applyViewport(); });
+    view.focus({ preventScroll: true });
+  }
+
+  // ---- export ----------------------------------------------------------------------------------------------------------------
+
+  function exportItems() {
+    const some = sel.size > 0 || selEdges.size > 0;
+    return [
+      { label: "PNG image (2x)", run: () => exportAs("png", false) },
+      { label: "SVG vector", run: () => exportAs("svg", false) },
+      { sep: true },
+      { label: "PNG of the selection", disabled: !some, run: () => exportAs("png", true) },
+      { label: "SVG of the selection", disabled: !some, run: () => exportAs("svg", true) },
+    ];
+  }
+
+  function themeColors() {
+    const cs = getComputedStyle(container);
+    const v = (name, fb) => cs.getPropertyValue(name).trim() || fb;
+    return {
+      bg: v("--bg", "#1E1F22"), card: v("--cv-card", v("--panel", "#191A1D")), text: v("--text", "#DCDDDE"), soft: v("--soft", "#C3C7CC"),
+      border: v("--border", "#2E3035"), faint: v("--faint", "#6B7079"), edge: v("--cv-edge", v("--faint", "#6B7079")),
+      font: getComputedStyle(view).fontFamily || "sans-serif",
+    };
+  }
+
+  /** What an export shows for a card that is not plain text. */
+  async function cardInfo(n) {
+    if (n.type === "link") {
+      let host = String(n.url || "");
+      try { host = new URL(host).hostname.replace(/^www\./, "") || host; } catch (err) { /* as written */ }
+      return { kind: "link", title: host || "Link", text: String(n.url || "") };
+    }
+    const file = typeof n.file === "string" ? n.file : "";
+    const node = state.files.get(file);
+    const title = fileTitle(file || "?") + (n.subpath ? " " + n.subpath : "");
+    if (!node) return { kind: "missing", title, text: "File not found: " + file };
+    const kind = fileKind(node.ext);
+    if (kind === "image") return { kind: "image", title, image: await X.fileDataUrl(vaultUrl(file)) };
+    if (kind === "md" && isGraph(n)) return { kind: "graph", title: "Graph · " + fileTitle(file), text: "Local graph of " + fileTitle(file) };
+    if (kind === "md") {
+      const text = openText(file) ?? (await loadPreview(file));
+      return { kind: "md", title, text: stripFrontMatter(text || "").replace(/^\s+/, "") };
+    }
+    if (kind === "base") return { kind: "base", title: "Database · " + fileTitle(file), text: "Database " + fileTitle(file) };
+    if (kind === "canvas") return { kind: "canvas", title: "Canvas · " + fileTitle(file), text: "Canvas " + fileTitle(file) };
+    return { kind: "file", title, text: file };
+  }
+
+  /** Exports the canvas (or the selection) as "png" or "svg" and saves it through file.save_as. */
+  async function exportAs(kind, selectionOnly = false) {
+    if (!shownNow()) return;
+    let ns;
+    let es;
+    let ds;
+    if (selectionOnly) {
+      const picked = movingSet([...sel].map(itemOf).filter(Boolean));
+      const ids = new Set(picked.filter((o) => byId(o.id)).map((o) => o.id));
+      ns = nodes().filter((n) => ids.has(n.id));
+      ds = picked.filter((o) => !byId(o.id));
+      es = edges().filter((e) => selEdges.has(e.id) || (ids.has(e.fromNode) && ids.has(e.toNode)));
+      for (const e of es) for (const id of [e.fromNode, e.toNode]) { const n = byId(id); if (n && !ns.includes(n)) ns.push(n); }
+    } else {
+      ns = nodes().slice();
+      es = edges().slice();
+      ds = drawingList().filter(M.validDrawing);
+    }
+    const b = M.bounds([...ns, ...ds.map((d) => ({ x: d.x, y: d.y, width: d.w, height: d.h }))]);
+    if (!b) { toast("There is nothing to export."); return; }
+    const box = { x: b.x - X.EXPORT_PAD, y: b.y - X.EXPORT_PAD, w: b.w + X.EXPORT_PAD * 2, h: b.h + X.EXPORT_PAD * 2 };
+    try {
+      const out = await X.buildSvg({ nodes: ns, edges: es, drawings: ds, box, theme: themeColors(), info: cardInfo });
+      const data = kind === "png" ? await X.svgToPngBase64(out.svg, out.width, out.height, 2) : X.textToBase64(out.svg);
+      const name = fileTitle(path) + (selectionOnly ? " (selection)" : "") + "." + kind;
+      const dir = dirName(path);
+      const res = await request("file.save_as", { suggested_name: name, data_base64: data, vault_path: (dir ? dir + "/" : "") + name });
+      if (res && res.saved) toast("Saved " + (res.path || name), "info");
+    } catch (e) {
+      toast("Could not export the canvas: " + e.message);
+    }
+  }
+
+  // ---- cards <-> notes -------------------------------------------------------------------------------------------------------
+
+  /** A text card becomes a note: its text moves into a new note, and the card turns into a note card with the same id, place and size
+   *  (so its edges stay). One undo step on the canvas; the note stays. */
+  async function convertToNote(n) {
+    if (n.type !== "text") return;
+    const text = typeof n.text === "string" ? n.text : "";
+    const q = quartzOf();
+    const folder = typeof q.noteFolder === "string" ? q.noteFolder : dirName(path);
+    let res;
+    try {
+      res = await request("note.create", { folder, name: M.noteNameFrom(text), text });
+    } catch (e) {
+      toast("Could not create the note: " + e.message);
+      return;
+    }
+    setTree(res.tree);
+    const cur = byIdSafe(n.id);
+    if (!cur || cur.type !== "text") { toast("The card is gone; the note " + res.path + " was made.", "info"); return; }
+    change(() => {
+      cur.type = "file";
+      cur.file = res.path;
+      delete cur.text;
+      if (cur.quartz) M.withQuartz(cur, "shape", undefined);
+    });
+    toast("Moved the text into " + res.path, "info");
+  }
+
   // ---- the part editor.js uses ----------------------------------------------------------------------------------------------
 
   function clearScene() {
@@ -1654,8 +2477,10 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     nodeEls.clear();
     for (const p of edgeEls.values()) p.g.remove();
     edgeEls.clear();
+    for (const p of drawEls.values()) p.g.remove();
+    drawEls.clear();
     sel.clear();
-    selEdge = null;
+    selEdges.clear();
     history.clear();
   }
 
@@ -1679,6 +2504,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     if (!(await load()) || path !== rel || mine !== token) return;
     clearScene();
     renderAll();
+    setMini(miniDefault, false);
     const saved = embed ? null : viewports.get(rel);
     if (saved) { vp = { ...saved }; needFit = false; applyViewport(); } else if (embed) fitGroup(group); else fit();
     for (const n of nodes()) if (n.type === "file") fillNode(n, true);
@@ -1686,6 +2512,8 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   }
 
   function hideCanvas() {
+    if (pres) endPresent();
+    if (vpAnim) vpAnim.cancel();
     if (anim) anim.finish();
     endEditing(true);
     if (dirty) save();
@@ -1695,12 +2523,15 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     token++;
     clearScene();
     seltools.hidden = true;
+    estyle.hidden = mini.hidden = true;
+    setTool("select");
   }
 
   function destroy() {
     hideCanvas();
     ro.disconnect();
     cancelAnimationFrame(liveFrame);
+    cancelAnimationFrame(miniFrame);
     clearTimeout(zoomTimer);
     bus.removeEventListener("saved", onSaved);
     bus.removeEventListener("preview", onPreview);
@@ -1712,11 +2543,14 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   function setEditable(on) {
     editable = !!on;
     container.classList.toggle("cv-editing", editable);
-    if (!editable) { endEditing(true); clearSelection(); markSelection(); if (dirty) save(); }
+    if (!editable) { setTool("select"); endEditing(true); clearSelection(); markSelection(); if (dirty) save(); }
     placeSeltools();
   }
 
-  Object.assign(self, { show: showCanvas, hide: hideCanvas, destroy, setEditable, fit: () => fit(), fitGroup: () => fitGroup(group), isEditable: () => editable, flush: () => { if (dirty || saveTimer) return save(); return chain; } });
+  Object.assign(self, { show: showCanvas, hide: hideCanvas, destroy, setEditable, fit: () => fit(), fitGroup: () => fitGroup(group), isEditable: () => editable, flush: () => { if (dirty || saveTimer) return save(); return chain; },
+    isActive: () => !embed && shownNow() && !container.hidden && container.offsetParent !== null && paneIndex() === state.focus,
+    present: startPresent, exportAs, setMinimap: setMini, fitSelection,
+    status: () => ({ tool, minimap: miniOn, presenting: !!pres, slide: pres ? pres.i : -1 }) });
   instances.add(self);
   return self;
 }

@@ -295,7 +295,7 @@ export function createMockBackend(deliver) {
   });
   scripts.seed();
   let captured = 0;
-  const mockHooks = {};
+  const mockHooks = { exports: [] };
   const native = createMockNative({ params, settings, deliver, mock: mockHooks });
   const handlers = {
     ...Object.fromEntries(Object.entries(scripts.handlers).map(([k, fn]) => [k, k.startsWith("scripts.") ? (p) => { needVault(); return fn(p); } : fn])),
@@ -330,6 +330,12 @@ export function createMockBackend(deliver) {
       f.text = text;
       f.mtime = nextMtime();
       return { mtime: f.mtime };
+    },
+    // Exports (a PNG or SVG of a canvas): the call is in the log, the bytes are kept in `__mock.exports`, nothing is written.
+    "file.save_as"({ suggested_name, data_base64, vault_path }) {
+      if (typeof suggested_name !== "string" || typeof data_base64 !== "string") throw new Error("missing parameter");
+      mockHooks.exports.push({ name: suggested_name, base64: data_base64, vault_path });
+      return { saved: true, path: vault_path || suggested_name, via: "vault" };
     },
     "canvas.create"({ folder = "", name }) {
       needVault();

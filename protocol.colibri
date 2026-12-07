@@ -11,7 +11,7 @@
 //
 // Methods: app.ready, app.pick_folder, vault.open, vault.close, vault.tree, note.read, note.write,
 // note.create, folder.create, entry.rename, entry.move, entry.trash, entry.reveal, app.open_url, settings.set,
-// workspace.save, recent.remove, canvas.read, canvas.write, canvas.create, base.read, base.write, base.query, base.create, base.new_row, note.set_field, note.remove_field, code.run, code.cancel, repl.eval, repl.reset, links.complete, links.headings, links.resolve, links.backlinks,
+// workspace.save, recent.remove, canvas.read, canvas.write, canvas.create, file.save_as, base.read, base.write, base.query, base.create, base.new_row, note.set_field, note.remove_field, code.run, code.cancel, repl.eval, repl.reset, links.complete, links.headings, links.resolve, links.backlinks,
 // links.opened, links.blocks, links.ensure_block, links.unlinked, links.link_mention, graph.get, vault.health, search.query, tags.list, tags.complete, scripts.list, scripts.start, scripts.run, scripts.toggle, scripts.new,
 // scripts.reveal, scripts.log.clear, code.complete, code.diagnose, app.system_look, app.theme, app.hide, capture.open,
 // selftest.done and (self-test only) selftest.touch, selftest.capture, selftest.capture_status. An unknown
@@ -241,6 +241,10 @@
 //   canvas.write {path, canvas, base_mtime} -> {mtime}, or {conflict: true, mtime} when the file changed meanwhile;
 //                                            written atomically as pretty JSON
 //   canvas.create {folder?, name?}          -> {path, mtime, tree}   a new `Untitled.canvas`
+//   file.save_as {suggested_name, data_base64, vault_path?} -> {saved, path?, via}   writes bytes (an exported PNG or SVG): in the
+//                                            app with the system's "save as" dialog (via "dialog", `saved` false when cancelled),
+//                                            where there is none (the browser dev page, tests) into the vault at `vault_path`
+//                                            (via "vault"; a vault path that is not hidden; the folders are made)
 //
 // Images and other files of the open vault reach the page through the window's own `quartz` protocol:
 // `/vault/<vault-relative path>` (see Window.set_vault_root in shell/), not through these messages.
@@ -260,6 +264,7 @@
 //   app.notify {script, text}            a script asks for a message; app.status {script, text} for the status bar
 //                                        (empty text clears it); app.open {script, path} to open a note
 import base
+import base64
 import capture
 import changes
 import config
@@ -820,6 +825,53 @@ fn canvas_write(app: App, params: json.Value) -> Result[json.Value] {
     }
     changes.remember(app.writes, rel, out.mtime)
     return ok(object([("mtime", json.Value.float(out.mtime))]))
+}
+
+/// Writes decoded bytes to `file` (a native path), making the folder.
+fn write_decoded(file: str, data_base64: str) -> Result[()] {
+    let data = base64.decode(data_base64).context("data_base64 is not base64")?
+    if let some(dir) = path.parent(file) {
+        if dir != "" {
+            fs.create_dir(dir)?
+        }
+    }
+    fs.write_bytes(file, data)?
+    return ok(())
+}
+
+/// file.save_as {suggested_name, data_base64, vault_path?}
+fn file_save_as(app: App, params: json.Value) -> Result[json.Value] {
+    let name = str_param(params, "suggested_name")?
+    let data = str_param(params, "data_base64")?
+    if app.native {
+        let picked = shell.pick_save_file("Export", name)
+        let target = picked or return ok(
+            object([("saved", json.Value.bool(false)), ("via", json.Value.str("dialog"))]),
+        )
+        write_decoded(target, data)?
+        return ok(
+            object(
+                [
+                    ("saved", json.Value.bool(true)),
+                    ("path", json.Value.str(target)),
+                    ("via", json.Value.str("dialog")),
+                ],
+            ),
+        )
+    }
+    let v = need_vault(app)?
+    let rel = str_param(params, "vault_path")?
+    fileops.check_visible(rel)?
+    write_decoded(path.join(path.from_native(v.path), rel), data)?
+    return ok(
+        object(
+            [
+                ("saved", json.Value.bool(true)),
+                ("path", json.Value.str(rel)),
+                ("via", json.Value.str("vault")),
+            ],
+        ),
+    )
 }
 
 /// canvas.create {folder?, name?}
@@ -2286,6 +2338,8 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         return canvas_read(app, params)
     } else if method == "canvas.write" {
         return canvas_write(app, params)
+    } else if method == "file.save_as" {
+        return file_save_as(app, params)
     } else if method == "canvas.create" {
         return canvas_create(app, params)
     } else if method == "base.read" {

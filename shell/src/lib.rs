@@ -979,6 +979,23 @@ pub fn pick_folder(cx: &mut colibri::Ctx, title: &str) -> Option<String> {
     })
 }
 
+/// Shows the system's "save as" dialog (with `name` suggested) and gives the chosen native path, or `none`
+/// when the user cancelled. Runs on a worker thread like `pick_folder`.
+#[colibri::export]
+pub fn pick_save_file(cx: &mut colibri::Ctx, title: &str, name: &str) -> Option<String> {
+    let title = title.to_string();
+    let name = name.to_string();
+    cx.run_async_background(move || {
+        let mut dialog = rfd::FileDialog::new().set_title(title).set_file_name(name.clone());
+        if let Some((_, ext)) = name.rsplit_once('.') {
+            if !ext.is_empty() && ext.len() <= 8 {
+                dialog = dialog.add_filter(ext.to_uppercase(), &[ext]);
+            }
+        }
+        dialog.save_file().map(|p| p.to_string_lossy().into_owned())
+    })
+}
+
 /// How long the folder must stay quiet before a burst of changes is reported.
 const QUIET: Duration = Duration::from_millis(150);
 /// A burst that never goes quiet is reported at the latest after this long.
@@ -1152,6 +1169,7 @@ fn shell(m: &mut colibri::Module<'_>) -> Result<(), colibri::Error> {
     m.add_class::<Completer>()?;
     m.add_class::<Instance>()?;
     m.add_fn(pick_folder::export)?;
+    m.add_fn(pick_save_file::export)?;
     m.add_fn(system_look::export)?;
     m.add_fn(forward_to_running::export)?;
     m.add_fn(launch_info::export)?;

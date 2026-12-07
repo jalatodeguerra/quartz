@@ -15,6 +15,7 @@ import { goBack, goForward, canBack, canForward } from "./history.js";
 import { openSettings, setSetting } from "./settings.js";
 import { openHealth } from "./health.js";
 import { openGraphTab } from "./graph-view.js";
+import { activeCanvas } from "./canvas-view.js";
 import { openSwitcher } from "./switcher.js";
 import { openPalette } from "./palette.js";
 import { focusSearch, showTags } from "./search.js";
@@ -77,6 +78,11 @@ export function registerBuiltinCommands({ pickVault, leaveVault }) {
   def({ id: "hide-window", name: "Hide window to tray", group: "App", desc: "Hide Quartz in the notification area; the tray icon or the capture hotkey brings it back.", global: true, when: () => !!(state.native && state.native.tray), run: () => request("app.hide", {}).catch((e) => toast(e.message)) });
   def({ id: "settings", name: "Open settings", group: "App", keys: "Ctrl+,", desc: "Appearance, editor and files.", global: true, inModal: true, run: () => openSettings() });
   def({ id: "vault-health", name: "Vault health", group: "App", desc: "Broken links, orphan notes, unused attachments, empty notes and duplicate names.", run: () => openHealth() });
+  // The canvas in the focused pane
+  def({ id: "present-canvas", name: "Present canvas", group: "View", desc: "Show the groups of the canvas one after the other, full window (arrow keys, Space or a click go on, Esc leaves). The order is the groups' position, or set with Move earlier / later in the presentation in a group's menu.", when: () => !!activeCanvas(), run: () => activeCanvas()?.present() });
+  def({ id: "export-canvas-png", name: "Export canvas as PNG", group: "Note", desc: "Save the canvas as a PNG picture (2x) with the current theme's background.", when: () => !!activeCanvas(), run: () => activeCanvas()?.exportAs("png", false) });
+  def({ id: "export-canvas-svg", name: "Export canvas as SVG", group: "Note", desc: "Save the canvas as a vector SVG picture: cards as rectangles with their text, edges and drawings.", when: () => !!activeCanvas(), run: () => activeCanvas()?.exportAs("svg", false) });
+  def({ id: "toggle-canvas-minimap", name: "Toggle canvas minimap", group: "View", desc: "Show or hide the minimap in the corner of the canvas (M).", when: () => !!activeCanvas(), run: () => { const c = activeCanvas(); if (c) c.setMinimap(!c.status().minimap); } });
   def({ id: "open-graph", name: "Open graph view", group: "Go", desc: "Show the notes of the vault and the links between them as a graph, in a tab.", run: () => openGraphTab() });
   def({ id: "open-local-graph", name: "Open local graph", group: "Go", desc: "Show the notes around the current note (1 to 3 links away) in the right panel.", run: () => setRightTab("graph") });
   def({ id: "open-vault", name: "Open vault…", group: "App", desc: "Open another folder as a vault.", run: () => pickVault() });
