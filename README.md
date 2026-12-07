@@ -67,6 +67,12 @@ its notes use as columns.
 - Click a header to sort (a second click flips it, a third drops it), **Shift+click** adds a secondary sort; right click
   a header to move or hide the column, drag its edge to resize. **Columns** lists every front matter key seen in the
   matching notes and the built-ins. **Filter** adds a condition, the source folder or a tag; a click on a chip edits it.
+- **Views**: tabs above the table (Table, Board, **+** adds one; right click to rename or delete). A **board** has one
+  column per value of a field (`group_by`); drag a card to another column to change that field in the note, drag a
+  column header to reorder (`columns_order`), **New** under a column adds a note with that value. A list field (tags)
+  puts a card in each of its columns; a drag replaces just that value. A file with several views holds
+  `"views": [{"name": "Board", "type": "board", "group_by": "status", "card_fields": ["priority"], "columns_order": [...]}]`
+  and `"active_view"`; folder, tag and filters are shared. Old single-view files still open unchanged.
 - Click a cell to edit that value in the note: **Enter** or leaving saves, **Esc** cancels, **Tab** goes on; true/false
   is a checkbox, a list is comma separated text, empty removes the field. Only that field's lines change (other keys,
   comments, line endings and the body stay as they were); a note with no front matter gets a block. The write is an

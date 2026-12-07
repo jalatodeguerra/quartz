@@ -14,6 +14,17 @@ import { createMockScripts } from "./mock-scripts.js";
 import { createMockNative, captureLine } from "./mock-native.js";
 import * as B from "./mock-base.js";
 
+const PROJECTS_BASE = {
+  name: "Projects",
+  folder: "Projects",
+  filters: [],
+  views: [
+    { name: "Table", type: "table", columns: ["file.name", "status", "priority", "due", "reviewed"], sort: [{ key: "priority", dir: "asc" }, { key: "due", dir: "asc" }], widths: { "file.name": 200 } },
+    { name: "Board", type: "board", group_by: "status", card_fields: ["priority", "due", "reviewed"], columns_order: ["idea", "active", "in progress", "review", "done"], sort: [{ key: "priority", dir: "asc" }] },
+  ],
+  active_view: "Table",
+};
+
 const SAMPLE = {
   "Welcome.md": "# Welcome to Quartz\n\nQuartz is a small, fast notes app. Your notes are plain **markdown** files in a folder.\n\n- Press `Ctrl+O` to jump to any note\n- Browse the file tree on the left\n- See [[Getting started]] for the basics\n\n> Notes are editable: changes save by themselves.\n",
   "Getting started.md": "# Getting started\n\n1. Open a folder as a vault\n2. Pick a note from the tree\n3. Open several notes in tabs\n\n```js\nconsole.log(\"hello\");\n```\n\nBack to [[Welcome]]. Plans live in [[Projects/Quartz/Roadmap#Milestones|the roadmap]].\n",
@@ -28,7 +39,7 @@ const SAMPLE = {
   "Projects/Quartz/Design.md": "---\nstatus: review\npriority: 2\ndue: 2026-12-10\nreviewed: false\n---\n# Design notes\n\nThe UI is a web page; the backend is written in Colibri.\n",
   "Projects/Garden notes.md": "---\nstatus: idea\npriority: 3\nreviewed: false\n---\n# Garden notes\n\nA place for small observations about the garden.\n",
   "Projects/Website refresh.md": "---\nstatus: done\npriority: 2\ndue: 2026-11-15\nreviewed: true\n---\n# Website refresh\n\nNew colours and a shorter front page. Shipped in November.\n",
-  "Projects/Projects.base": JSON.stringify({ name: "Projects", folder: "Projects", filters: [], columns: ["file.name", "status", "priority", "due", "reviewed"], sort: [{ key: "priority", dir: "asc" }, { key: "due", dir: "asc" }], widths: { "file.name": 200 } }, null, 2) + "\n",
+  "Projects/Projects.base": JSON.stringify(PROJECTS_BASE, null, 2) + "\n",
   "Projects/Quartz/Ideas.md": "# Ideas\n\n- Graph view\n- Canvas\n- Daily notes\n\nSome `inline code` and a [link](https://example.com).\n",
 };
 
@@ -314,13 +325,13 @@ export function createMockBackend(deliver) {
       emitTreeSoon();
       return { path, mtime: f.mtime, tree: buildTree() };
     },
-    "base.new_row"({ view, name }) {
+    "base.new_row"({ view, name, fields }) {
       needVault();
       const v = B.viewOf(viewParam(view));
       checkFolder(v.folder);
       const file = name ? (checkName(name), freeName(v.folder, name.replace(/\.md$/i, ""), ".md")) : freeName(v.folder, "Untitled", ".md");
       const path = joinPath(v.folder, file);
-      const f = { text: B.newRowText(v), mtime: nextMtime() };
+      const f = { text: B.newRowText(v, fields), mtime: nextMtime() };
       files.set(path, f);
       emitTreeSoon();
       searchSoon();
@@ -655,6 +666,7 @@ export function createMockBackend(deliver) {
       let reply;
       try {
         const fn = handlers[req.method];
+        if (mock.failNext === req.method) { mock.failNext = null; throw new Error("injected failure (tests)"); }
         if (!fn) throw new Error("Unknown method: " + req.method);
         reply = { id: req.id, ok: fn(req.params || {}) };
         if (MUTATING.has(req.method)) searchSoon();

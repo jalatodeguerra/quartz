@@ -2,24 +2,54 @@
   "name": "Projects",
   "folder": "Projects",
   "filters": [],
-  "columns": [
-    "file.name",
-    "status",
-    "priority",
-    "due",
-    "reviewed"
-  ],
-  "sort": [
+  "views": [
     {
-      "key": "priority",
-      "dir": "asc"
+      "name": "Table",
+      "type": "table",
+      "columns": [
+        "file.name",
+        "status",
+        "priority",
+        "due",
+        "reviewed"
+      ],
+      "sort": [
+        {
+          "key": "priority",
+          "dir": "asc"
+        },
+        {
+          "key": "due",
+          "dir": "asc"
+        }
+      ],
+      "widths": {
+        "file.name": 200
+      }
     },
     {
-      "key": "due",
-      "dir": "asc"
+      "name": "Board",
+      "type": "board",
+      "group_by": "status",
+      "card_fields": [
+        "priority",
+        "due",
+        "reviewed"
+      ],
+      "columns_order": [
+        "idea",
+        "active",
+        "in progress",
+        "review",
+        "done"
+      ],
+      "sort": [
+        {
+          "key": "priority",
+          "dir": "asc"
+        }
+      ]
     }
   ],
-  "widths": {
-    "file.name": 200
-  }
+  "active_view": "Table"
 }

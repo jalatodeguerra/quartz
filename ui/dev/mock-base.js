@@ -239,7 +239,7 @@ function sortOf(item) {
 /** Reads the text of a .base file (the same rules as base.parse_view). */
 export function parseView(text, name, folder) {
   let doc;
-  if (!text.trim()) return { name, folder, tag: "", filters: [], columns: ["file.name"], sort: [], widths: {} };
+  if (!text.trim()) return { name, folder, tag: "", filters: [], columns: ["file.name"], sort: [], widths: {}, views: [], active_view: "" };
   try { doc = JSON.parse(text); } catch (e) { throw new Error("not a database file: " + e.message); }
   if (!doc || typeof doc !== "object" || Array.isArray(doc)) throw new Error("a database file holds a JSON object");
   return viewOf(doc, name);
@@ -250,10 +250,45 @@ export function viewOf(doc, name = "") {
   v.filters = strList(doc.filters);
   const cols = strList(doc.columns);
   v.columns = cols.length ? cols : ["file.name"];
-  v.sort = (Array.isArray(doc.sort) ? doc.sort : []).map(sortOf).filter(Boolean);
-  v.widths = {};
-  for (const [k, n] of Object.entries(doc.widths || {})) if (Number.isInteger(n) && n >= 30 && n <= 2000) v.widths[k] = n;
+  v.sort = sortsOf(doc);
+  v.widths = widthsOf(doc);
+  v.views = [];
+  for (const item of Array.isArray(doc.views) ? doc.views : []) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const kind = String(item.type || "").toLowerCase() === "board" ? "board" : "table";
+    const c = strList(item.columns);
+    v.views.push({
+      name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : kind === "board" ? "Board" : "Table",
+      type: kind, columns: c.length ? c : ["file.name"], sort: sortsOf(item), widths: widthsOf(item),
+      group_by: String(item.group_by || "").trim(), card_fields: strList(item.card_fields), columns_order: strList(item.columns_order),
+    });
+  }
+  v.active_view = String(doc.active_view || "").trim();
+  if (v.views.length && !v.views.some((t) => t.name === v.active_view)) v.active_view = v.views[0].name;
   return v;
+}
+
+const sortsOf = (doc) => (Array.isArray(doc.sort) ? doc.sort : []).map(sortOf).filter(Boolean);
+function widthsOf(doc) {
+  const out = {};
+  for (const [k, n] of Object.entries(doc.widths || {})) if (Number.isInteger(n) && n >= 30 && n <= 2000) out[k] = n;
+  return out;
+}
+const sortValue = (sort) => sort.map((s) => ({ key: s.key, dir: s.desc ? "desc" : "asc" }));
+
+function tabValue(t) {
+  const m = { name: t.name, type: t.type };
+  if (t.type === "board") {
+    m.group_by = t.group_by;
+    m.card_fields = t.card_fields;
+    if (t.columns_order.length) m.columns_order = t.columns_order;
+    if (t.sort.length) m.sort = sortValue(t.sort);
+  } else {
+    m.columns = t.columns;
+    m.sort = sortValue(t.sort);
+    if (Object.keys(t.widths).length) m.widths = t.widths;
+  }
+  return m;
 }
 
 /** The view as the page sees it (and the file holds it). */
@@ -263,9 +298,14 @@ export function viewValue(v) {
   m.folder = v.folder;
   if (v.tag) m.tag = v.tag;
   m.filters = v.filters;
-  m.columns = v.columns;
-  m.sort = v.sort.map((s) => ({ key: s.key, dir: s.desc ? "desc" : "asc" }));
-  if (Object.keys(v.widths).length) m.widths = v.widths;
+  if (!v.views || !v.views.length) {
+    m.columns = v.columns;
+    m.sort = sortValue(v.sort);
+    if (Object.keys(v.widths).length) m.widths = v.widths;
+  } else {
+    m.views = v.views.map(tabValue);
+    m.active_view = v.active_view;
+  }
   return m;
 }
 
@@ -409,9 +449,14 @@ export function defaultColumns(files, folder) {
   return ["file.name", ...keys.slice(0, 5)];
 }
 
-export function newRowText(view) {
+export function newRowText(view, fields = {}) {
   let text = "";
   const seen = [];
+  for (const [k, value] of Object.entries(fields || {})) {
+    if (k.startsWith("file.") || !k.trim()) continue;
+    seen.push(k.toLowerCase());
+    text = setField(text, k, value);
+  }
   for (const t of view.filters) {
     const f = parseFilter(t);
     if (!f || f.op !== "=" || f.key.startsWith("file.") || seen.includes(f.key.toLowerCase())) continue;

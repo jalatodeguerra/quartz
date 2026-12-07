@@ -235,6 +235,23 @@ test "a new row is a note in the folder that matches the conditions" {
     assert_eq(names(q), "Untitled")
 }
 
+test "base.new_row presets the fields of a board column" {
+    let (app, dir, root) = open_vault()
+    defer fs.remove_tree(dir).expect("cleanup")
+    let view = r#"{"folder":"Projects","filters":["status = wip"]}"#
+    let r = answer(
+        call(
+            app,
+            "base.new_row",
+            "{{\"view\":{view},\"fields\":{{\"status\":\"in review\",\"n\":2}}}}",
+        ),
+    )
+    let text = fs.read(path.join(root, field(r, "path").as_str() or "")).expect("n")
+    assert(text.contains("status: in review"))
+    assert(text.contains("n: 2"))
+    assert(!text.contains("wip"))
+}
+
 test "a database file is not an unused attachment" {
     let (app, dir, root) = open_vault()
     defer fs.remove_tree(dir).expect("cleanup")

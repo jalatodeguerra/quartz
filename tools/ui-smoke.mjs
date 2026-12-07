@@ -2645,7 +2645,7 @@ try {
   await pd.waitForSelector(".bv-sort-n");
   await pd.waitForTimeout(500);
   const saved = JSON.parse(await pd.evaluate(() => window.__mock.text("Projects/Projects.base")));
-  check(JSON.stringify(saved.sort) === JSON.stringify([{ key: "due", dir: "desc" }, { key: "status", dir: "asc" }]), "the sort was saved to the file: " + JSON.stringify(saved.sort));
+  check(JSON.stringify(saved.views[0].sort) === JSON.stringify([{ key: "due", dir: "desc" }, { key: "status", dir: "asc" }]), "the sort was saved to the file: " + JSON.stringify(saved.views));
 
   step = "database: filter bar adds and removes conditions";
   await pd.locator(".bv-addfilter").click();
@@ -2732,6 +2732,7 @@ try {
   await pd.keyboard.press("Control+\\");
   await pd.waitForSelector("#panes.split-right");
   await pd.waitForFunction(() => document.querySelectorAll(".bv-table").length === 2);
+  await pd.waitForFunction(() => document.querySelectorAll("#panes .pane")[1].querySelectorAll(".bv-table tbody tr").length >= 6, null, { timeout: 5000 }).catch(() => {});
   check((await pd.locator("#panes .pane").nth(1).locator(".bv-table tbody tr").count()) >= 6, "the second pane shows the table too");
   await pd.locator("#panes .pane").nth(0).locator('a.bv-link', { hasText: "Roadmap" }).click({ modifiers: ["Control"] });
   await pd.waitForFunction(() => document.querySelectorAll("#panes .pane")[1].querySelector(".tab.active[data-path='Projects/Quartz/Roadmap.md']"));
@@ -2751,6 +2752,121 @@ try {
   await pd.getByRole("menuitem", { name: "New database" }).click();
   await pd.waitForFunction(() => window.__mock.files.has("Daily/Untitled.base"));
   check(JSON.parse(await pd.evaluate(() => window.__mock.text("Daily/Untitled.base"))).folder === "Daily", "the new database is over its folder");
+
+  step = "board: the Board tab groups the notes by status";
+  const pbd = await newPage("?vault=1");
+  await pbd.setViewportSize({ width: 2400, height: 900 }); // all the columns in view: dragging scrolls nothing
+  await pbd.waitForSelector("#left .tnode");
+  await pbd.locator('#left .tnode.folder[data-path="Projects"]').click();
+  await pbd.locator('#left .tnode[data-path="Projects/Projects.base"]').click();
+  await pbd.waitForSelector(".bv-tab");
+  check((await pbd.locator(".bv-tab").allTextContents()).join() === "Table,Board", "the view tabs: " + (await pbd.locator(".bv-tab").allTextContents()).join());
+  await pbd.locator('.bv-tab[data-view="Board"]').click();
+  await pbd.waitForSelector(".bv-board .bv-card");
+  const colTitles = () => pbd.locator(".bv-col-title").evaluateAll((l) => l.map((x) => x.textContent));
+  const cardsOf = (v) => pbd.locator(`.bv-column[data-value="${v}"] .bv-card`).count();
+  check((await colTitles()).join() === "idea,active,in progress,review,done,No value", "board columns: " + (await colTitles()).join());
+  check((await cardsOf("done")) === 1 && (await cardsOf("idea")) === 1 && (await cardsOf("active")) === 1, "card counts per column");
+  check((await pbd.locator('.bv-column[data-none="1"] .bv-card').count()) === 1, "the note without a status is in No value");
+  check((await pbd.locator('.bv-card[data-path="Projects/Quartz/Roadmap.md"] .bv-fchip').allTextContents()).join("|") === "priority:1|due:2026-12-20|reviewed", "card chips: " + (await pbd.locator('.bv-card[data-path="Projects/Quartz/Roadmap.md"] .bv-fchip').allTextContents()).join("|"));
+  await pbd.waitForTimeout(500);
+  check(JSON.parse(await pbd.evaluate(() => window.__mock.text("Projects/Projects.base"))).active_view === "Board", "the active view was saved");
+
+  step = "board: dragging a card changes the field in the note";
+  const mockText = (p) => pbd.evaluate((x) => window.__mock.text(x), p);
+  await pbd.locator('.bv-card[data-path="Projects/Quartz/Roadmap.md"]').dragTo(pbd.locator('.bv-column[data-value="review"] .bv-cards'));
+  await pbd.waitForFunction(() => window.__mock.text("Projects/Quartz/Roadmap.md").includes("status: review"));
+  check((await mockText("Projects/Quartz/Roadmap.md")).startsWith("---\nstatus: review\npriority: 1\n"), "only the status changed");
+  await pbd.waitForFunction(() => document.querySelectorAll('.bv-column[data-value="review"] .bv-card').length === 2);
+  check((await cardsOf("in progress")) === 0, "the card left its column");
+  await pbd.locator('.bv-card[data-path="Projects/Quartz/Ideas.md"]').dragTo(pbd.locator('.bv-column[data-value="active"] .bv-cards'));
+  await pbd.waitForFunction(() => window.__mock.text("Projects/Quartz/Ideas.md").startsWith("---\nstatus: active\n---\n# Ideas"));
+  await pbd.locator('.bv-card[data-path="Projects/Quartz/Ideas.md"]').dragTo(pbd.locator('.bv-column[data-none="1"] .bv-cards'));
+  await pbd.waitForFunction(() => window.__mock.text("Projects/Quartz/Ideas.md").startsWith("# Ideas"));
+  check((await pbd.locator('.bv-column[data-none="1"] .bv-card').count()) === 1, "back in No value, the field is removed");
+
+  step = "board: a failed move is rolled back";
+  await pbd.evaluate(() => { window.__mock.failNext = "note.set_field"; });
+  await pbd.locator('.bv-card[data-path="Projects/Website refresh.md"]').dragTo(pbd.locator('.bv-column[data-value="idea"] .bv-cards'));
+  await pbd.waitForSelector(".toast");
+  check((await cardsOf("done")) === 1, "the card is back in its column");
+  check((await mockText("Projects/Website refresh.md")).includes("status: done"), "the note is unchanged");
+
+  step = "board: + at the bottom of a column adds a card with that value";
+  await pbd.locator('.bv-column[data-value="idea"] .bv-card-add').click();
+  await pbd.waitForSelector(".bv-card input.bv-edit");
+  await pbd.locator(".bv-card input.bv-edit").fill("Compost");
+  await pbd.keyboard.press("Enter");
+  await pbd.waitForFunction(() => window.__mock.text("Projects/Compost.md") !== undefined);
+  check((await mockText("Projects/Compost.md")) === "---\nstatus: idea\n---\n", "the new card's front matter");
+  await pbd.waitForSelector('.bv-column[data-value="idea"] .bv-card[data-path="Projects/Compost.md"]');
+
+  step = "board: dragging a column header reorders the columns and saves it";
+  await pbd.locator('.bv-column[data-value="done"] .bv-col-head').dragTo(pbd.locator('.bv-column[data-value="idea"]'), { targetPosition: { x: 10, y: 120 } });
+  await pbd.waitForFunction(() => document.querySelector(".bv-col-title").textContent === "done");
+  await pbd.waitForTimeout(500);
+  const boardSaved = JSON.parse(await mockText("Projects/Projects.base"));
+  check(boardSaved.views[1].columns_order.join() === "done,idea,active,in progress,review", "columns_order saved: " + boardSaved.views[1].columns_order.join());
+
+  step = "board: the settings panel picks card fields";
+  await pbd.getByRole("button", { name: "Board" }).last().click();
+  await pbd.locator('.bv-pop select[aria-label="Group by"]').waitFor();
+  await pbd.locator('.bv-pop input[data-key="due"]').uncheck();
+  await pbd.waitForFunction(() => ![...document.querySelectorAll(".bv-fchip")].some((c) => c.textContent.startsWith("due:")));
+  await pbd.keyboard.press("Escape");
+  await pbd.waitForTimeout(400);
+  check(JSON.parse(await mockText("Projects/Projects.base")).views[1].card_fields.join() === "priority,reviewed", "card_fields saved");
+
+  step = "board: tags group puts a note in each of its columns, a drag replaces one value";
+  await pbd.evaluate(() => window.__mock.outside.write("Projects/Tagged.base", JSON.stringify({ folder: "Projects/Quartz", views: [{ name: "Board", type: "board", group_by: "kind", card_fields: [], columns_order: ["a", "b"] }], active_view: "Board" })));
+  await pbd.evaluate(() => window.__mock.outside.write("Projects/Quartz/Ideas.md", "---\nkind: [a, b]\n---\nx\n"));
+  await pbd.locator('#left .tnode[data-path="Projects/Tagged.base"]').click();
+  await pbd.waitForSelector('.bv-column[data-value="b"] .bv-card[data-path="Projects/Quartz/Ideas.md"]');
+  check((await cardsOf("a")) === 1 && (await cardsOf("b")) === 1, "the card is in both columns");
+  await pbd.locator('.bv-column[data-value="b"] .bv-card').dragTo(pbd.locator('.bv-column[data-none="1"] .bv-cards'));
+  await pbd.waitForFunction(() => window.__mock.text("Projects/Quartz/Ideas.md").includes("kind: [a]"));
+  await pbd.locator('.bv-column[data-value="a"] .bv-card').dragTo(pbd.locator('.bv-column[data-value="b"] .bv-cards'));
+  await pbd.waitForFunction(() => window.__mock.text("Projects/Quartz/Ideas.md").includes("kind: [b]"));
+
+  step = "board: views can be added, renamed and deleted";
+  await pbd.locator('#left .tnode[data-path="Projects/Projects.base"]').click();
+  await pbd.waitForSelector(".bv-tab");
+  await pbd.locator(".bv-tab-add").click();
+  await pbd.getByRole("menuitem", { name: "Table" }).click();
+  await pbd.waitForSelector('.bv-tab[data-view="Table 2"]');
+  await pbd.locator('.bv-tab[data-view="Table 2"]').click({ button: "right" });
+  await pbd.getByRole("menuitem", { name: "Rename" }).click();
+  await pbd.locator("input.bv-tab-edit").fill("All");
+  await pbd.keyboard.press("Enter");
+  await pbd.waitForSelector('.bv-tab[data-view="All"]');
+  await pbd.waitForTimeout(500);
+  check(JSON.parse(await mockText("Projects/Projects.base")).views.map((v) => v.name).join() === "Table,Board,All", "three views saved");
+  await pbd.locator('.bv-tab[data-view="All"]').click({ button: "right" });
+  await pbd.getByRole("menuitem", { name: "Delete view" }).click();
+  await pbd.waitForFunction(() => !document.querySelector('.bv-tab[data-view="All"]'));
+  await pbd.locator('.bv-tab[data-view="Table"]').click();
+  await pbd.waitForSelector(".bv-table tbody tr");
+  await pbd.waitForTimeout(500);
+  const tabSaved = JSON.parse(await mockText("Projects/Projects.base"));
+  check(tabSaved.views.length === 2 && tabSaved.active_view === "Table", "back on Table");
+
+  step = "board: an old single-view file still opens and becomes the new form only when a view is added";
+  const legacy = { name: "Old", folder: "Projects", filters: [], columns: ["file.name", "status"], sort: [{ key: "status", dir: "asc" }] };
+  await pbd.evaluate((t) => window.__mock.outside.write("Projects/Old.base", t), JSON.stringify(legacy));
+  await pbd.locator('#left .tnode[data-path="Projects/Old.base"]').click();
+  await pbd.waitForSelector(".bv-table");
+  check((await pbd.locator(".bv-tab").allTextContents()).join() === "Table", "one table tab");
+  await pbd.locator('th[data-col="status"] .bv-th').click();
+  await pbd.waitForTimeout(500);
+  const oldSaved = JSON.parse(await mockText("Projects/Old.base"));
+  check(!oldSaved.views && oldSaved.sort[0].dir === "desc", "the old form is written back: " + JSON.stringify(oldSaved));
+  await pbd.locator(".bv-tab-add").click();
+  await pbd.getByRole("menuitem", { name: "Board" }).click();
+  await pbd.waitForSelector(".bv-board");
+  await pbd.waitForTimeout(500);
+  const newSaved = JSON.parse(await mockText("Projects/Old.base"));
+  check(!newSaved.columns && !newSaved.sort && newSaved.views.length === 2 && newSaved.views[0].columns.join() === "file.name,status" && newSaved.views[1].type === "board" && newSaved.views[1].group_by === "status", "the new form: " + JSON.stringify(newSaved));
+  await pbd.context().close();
   await pd.context().close();
 
   step = "selftest flow";

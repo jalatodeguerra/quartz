@@ -12,6 +12,8 @@ const PATHS = {
   pdf: FILE + '<path d="M9 13h1.5a1.5 1.5 0 0 1 0 3H9v-3zM14 16v-3h2M14 14.5h1.5"/>',
   table: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M9 10v10"/>',
   columns: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M15 4v16"/>',
+  board: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 8v5M12 8v8M16 8v3"/>',
+  check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
   filter: '<path d="M3 5h18l-7 8v6l-4-2v-4z"/>',
   "arrow-up": '<path d="M12 19V5M6 11l6-6 6 6"/>',
   image: '<rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>',

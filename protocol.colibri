@@ -200,6 +200,9 @@
 // columns and how sorted (its format is described at the top of base.colibri). A View is
 //   {name?, folder, tag?, filters: ["status = done", "due < 2026-12-31", "owner exists"], columns: ["file.name", "due"],
 //    sort: [{key, dir: "asc"|"desc"}], widths?: {column: pixels}}
+//   or, with several views, {name?, folder, tag?, filters, views: [{name, type: "table", columns, sort, widths} |
+//    {name, type: "board", group_by, card_fields, columns_order, sort}], active_view} (see base.colibri); base.query and
+//    base.new_row only use folder, tag, filters, columns and sort, so the page sends the active view merged into them.
 //   base.read {path}                       -> {path, view, mtime}   (an empty file is a new view over its folder)
 //   base.write {path, view, base_mtime}    -> {mtime}, or {conflict: true, mtime} when the file changed meanwhile
 //   base.query {view}                      -> {columns, rows: [{path, name, folder, mtime, values: {column: value}}], keys,
@@ -209,8 +212,9 @@
 //                                            `file.mtime`, `file.tags`); at most 5000 rows; `problems` lists conditions that
 //                                            could not be read (they are ignored)
 //   base.create {folder?, name?}           -> {path, mtime, tree}   a new `Untitled.base` over the folder, with the keys its notes use as columns
-//   base.new_row {view, name?}             -> {path, mtime, tree}   a new note in the view's folder whose front matter makes it match
-//                                            the view's `key = value` conditions (and its tag)
+//   base.new_row {view, name?, fields?}    -> {path, mtime, tree}   a new note in the view's folder whose front matter makes it match
+//                                            the view's `key = value` conditions (and its tag); `fields` (key to value) is
+//                                            written first (a board column's value)
 //   note.set_field {path, key, value, base_mtime} -> {mtime}, or {conflict: true, disk_text, mtime}   changes one front matter
 //                                            field of a `.md` note (made when missing, the block too); nothing else in the note
 //                                            changes. `value` is text, a number, a boolean, null or a list of those. Written like
@@ -820,7 +824,20 @@ fn base_create(app: App, params: json.Value) -> Result[json.Value] {
 fn base_new_row(app: App, params: json.Value) -> Result[json.Value] {
     let v = need_vault(app)?
     let view = view_param(params)?
-    let text = base.new_row_text(view)
+    let preset = Map[str, json.Value]()
+    if let some(f) = params.get("fields") {
+        if f.kind() != "map" {
+            return err(error("parameter `fields` must be an object"))
+        }
+        for k in f.keys() {
+            let x = f.get(k) or continue
+            if x.kind() == "map" {
+                return err(error("a field holds text, a number, true or false, or a list of those"))
+            }
+            preset[k] = x
+        }
+    }
+    let text = base.new_row_text_with(view, preset)
     let made = fileops.create_note(v, view.folder, opt_str_param(params, "name")?, text)?
     changes.remember(app.writes, made.path, made.mtime)
     index_put(app, made.path, text)

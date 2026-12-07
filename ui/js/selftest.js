@@ -136,6 +136,13 @@ async function database() {
   const back = await request("note.set_field", { path: "Projects/Quartz/Design.md", key: "status", value: "review", base_mtime: done.mtime });
   assert(!back.conflict, "the status should be put back");
   await waitFor(() => [...document.querySelectorAll('tr[data-path="Projects/Quartz/Design.md"] td')].some((t) => t.textContent === "review"), "the table to show the old status again");
+  // The Board view of the file (the backend reads and writes the `views` form): one column per status.
+  document.querySelector('.bv-tab[data-view="Board"]').click();
+  await waitFor(() => document.querySelector('.bv-column[data-value="review"] .bv-card[data-path="Projects/Quartz/Design.md"]'), "the board to show the review card");
+  const cols = [...document.querySelectorAll(".bv-col-title")].map((t) => t.textContent);
+  assert(cols.slice(0, 5).join() === "idea,active,in progress,review,done", "the board columns follow columns_order, got " + JSON.stringify(cols));
+  document.querySelector('.bv-tab[data-view="Table"]').click();
+  await waitFor(() => document.querySelector(".bv-table tbody tr"), "the table again");
   closeTab("Projects/Projects.base");
 }
 
