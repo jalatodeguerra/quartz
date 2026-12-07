@@ -1,0 +1,200 @@
+// The graph of the vault: `graph.get`. Notes are nodes, a link from one note to another is an edge.
+// It is built from the link index (links.colibri) and the tag store (search.colibri); only the files
+// that are not notes (attachments) are looked up on disk, and only when they are asked for.
+//
+// Node kinds: "note" (a note of the vault), "unresolved" (the target of a link that finds no note,
+// `exists` false), "attachment" (a file a note links or embeds) and "tag" (`#name`, with an edge
+// from every note that has it). Edges are listed once per pair, a note's links to itself are left out.
+import health
+import json
+import links
+import search
+
+pub class Options {
+    unresolved: bool
+    attachments: bool
+    tags: bool
+}
+
+class Node {
+    path: str
+    name: str
+    kind: str
+    exists: bool
+    sources: Set[str]
+    targets: Set[str]
+    tags: List[str]
+}
+
+fn obj(entries: List[(str, json.Value)]) -> json.Value {
+    let m = Map[str, json.Value]()
+    for (k, v) in entries {
+        m[k] = v
+    }
+    return json.Value.map(m)
+}
+
+fn new_node(p: str, name: str, kind: str, exists: bool) -> Node {
+    return Node {
+        path: p,
+        name: name,
+        kind: kind,
+        exists: exists,
+        sources: Set[str](),
+        targets: Set[str](),
+        tags: [],
+    }
+}
+
+/// Every trailing part of a lower case path from a folder boundary, to find `[[photo.png]]`.
+fn suffixes(lpath: str) -> List[str] {
+    let parts = lpath.split("/")
+    let out: List[str] = []
+    for k in 1..parts.len() + 1 {
+        out.push(parts[parts.len() - k..parts.len()].join("/"))
+    }
+    return out
+}
+
+fn connect(nodes: Map[str, Node], from: str, to: str) {
+    if from == to {
+        return
+    }
+    nodes[from].targets.add(to)
+    nodes[to].sources.add(from)
+}
+
+/// The files of the vault that are not notes, by every trailing part of the lower case path.
+fn file_lookup(root: str) -> (Map[str, str], Map[str, List[str]]) {
+    let exact = Map[str, str]()
+    let tail = Map[str, List[str]]()
+    for (rel, _) in health.list_files(root) {
+        let lower = rel.to_lower()
+        exact[lower] = rel
+        for s in suffixes(lower) {
+            let list = tail.get(s) or []
+            list.push(rel)
+            tail[s] = list
+        }
+    }
+    return (exact, tail)
+}
+
+fn pick_file(list: List[str]) -> str {
+    let mut best = list[0]
+    for p in list {
+        if p.len() < best.len() || (p.len() == best.len() && p < best) {
+            best = p
+        }
+    }
+    return best
+}
+
+pub fn graph_value(idx: links.Index, st: search.Store, root: str, opts: Options) -> json.Value {
+    let nodes = Map[str, Node]()
+    let order: List[str] = []
+    let paths: List[str] = []
+    for (p, _) in idx.notes {
+        paths.push(p)
+    }
+    paths.sort_by_key(fn(p) => p.to_lower())
+    for p in paths {
+        let n = new_node(p, idx.notes[p].name, "note", true)
+        if let some(d) = st.docs.get(p) {
+            n.tags = d.tags
+        }
+        nodes[p] = n
+        order.push(p)
+    }
+    let lookup = if opts.attachments { some(file_lookup(root)) } else { none }
+    for p in paths {
+        let note = idx.notes[p]
+        for l in note.links {
+            if l.resolved != "" {
+                connect(nodes, p, l.resolved)
+            } else if opts.unresolved {
+                let key = "?" + l.kind + ":" + l.target.to_lower()
+                if !nodes.contains_key(key) {
+                    nodes[key] = new_node(l.target, l.target, "unresolved", false)
+                    order.push(key)
+                }
+                nodes[key].sources.add(p)
+                nodes[p].targets.add(key)
+            }
+        }
+        if let some((exact, tail)) = lookup {
+            for f in note.files {
+                let mut found = ""
+                if f.kind == "md" {
+                    let rel = if f.target.starts_with("/") {
+                        links.normalize_rel(f.target)
+                    } else {
+                        links.normalize_rel(links.join_rel(links.dir_of(p), f.target))
+                    }
+                    if let some(r) = rel {
+                        found = exact.get(r.to_lower()) or ""
+                    }
+                } else {
+                    let mut t = f.target.to_lower()
+                    if t.starts_with("/") {
+                        t = t[1..t.len()]
+                    }
+                    if let some(list) = tail.get(t) {
+                        found = pick_file(list)
+                    }
+                }
+                if found == "" {
+                    continue
+                }
+                let key = "@" + found
+                if !nodes.contains_key(key) {
+                    nodes[key] = new_node(found, links.file_of(found), "attachment", true)
+                    order.push(key)
+                }
+                nodes[key].sources.add(p)
+                nodes[p].targets.add(key)
+            }
+        }
+        if opts.tags {
+            for t in nodes[p].tags {
+                let key = "#" + t.to_lower()
+                if !nodes.contains_key(key) {
+                    nodes[key] = new_node("#" + t, "#" + t, "tag", true)
+                    order.push(key)
+                }
+                nodes[key].sources.add(p)
+                nodes[p].targets.add(key)
+            }
+        }
+    }
+
+    let out_nodes: List[json.Value] = []
+    let out_edges: List[json.Value] = []
+    for key in order {
+        let n = nodes[key]
+        out_nodes.push(
+            obj(
+                [
+                    ("path", json.Value.str(n.path)),
+                    ("name", json.Value.str(n.name)),
+                    ("kind", json.Value.str(n.kind)),
+                    ("exists", json.Value.bool(n.exists)),
+                    ("links_in", json.Value.int(n.sources.len())),
+                    ("links_out", json.Value.int(n.targets.len())),
+                    ("tags", json.Value.list(n.tags.map(fn(t) => json.Value.str(t)))),
+                ],
+            ),
+        )
+        let list: List[str] = []
+        for t in n.targets {
+            list.push(t)
+        }
+        list.sort()
+        for t in list {
+            out_edges.push(
+                obj([("from", json.Value.str(n.path)), ("to", json.Value.str(nodes[t].path))]),
+            )
+        }
+    }
+    return obj([("nodes", json.Value.list(out_nodes)), ("edges", json.Value.list(out_edges))])
+}

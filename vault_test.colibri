@@ -136,9 +136,15 @@ test "the workspace round trips, and bad ones are refused" {
         split_focus: 1,
         tabs2: ["a.md"],
         active2: some("a.md"),
+        graph: some(
+            json.parse(r#"{"orphans":false,"repulsion":0.7,"groups":["folder:Projects"]}"#)
+                .expect("json"),
+        ),
     }
     vault.save_workspace(v, ws).expect("save")
     assert_eq(vault.load_workspace(v), some(ws))
+    let back = vault.load_workspace(v).expect("workspace").graph.expect("graph")
+    assert_eq((back.get("orphans") or json.Value.null()).as_bool(), some(false))
     assert(
         !fs.exists(path.join(root, ".colibri/workspace.json.quartz-tmp")),
         "no temp file is left",

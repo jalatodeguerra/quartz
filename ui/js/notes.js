@@ -16,7 +16,7 @@ function index() {
   byName = new Map();
   notesByName = new Map();
   for (const [path, node] of state.files) {
-    if (node.kind === "folder") continue;
+    if (node.kind === "folder" || node.virtual) continue;
     const name = baseName(path);
     const bare = name.replace(/\.md$/i, "");
     if (!byName.has(bare)) byName.set(bare, path);

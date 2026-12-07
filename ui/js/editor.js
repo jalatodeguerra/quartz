@@ -14,13 +14,14 @@ import {
   EditorState, EditorView, Compartment, Transaction, keymap, history, historyKeymap, defaultKeymap, search, searchKeymap,
   lineNumbers, syntaxHighlighting, ensureSyntaxTree, StateField, StateEffect, Decoration, foldable, foldedRanges, foldEffect, unfoldEffect,
 } from "../vendor/codemirror.js";
-import { state, on, emit, fileTitle, dirName, baseName, setTree, scriptStatusText, openPaths } from "./state.js";
+import { state, on, emit, fileTitle, dirName, baseName, setTree, scriptStatusText, openPaths, isVirtual } from "./state.js";
 import { request, onEvent } from "./backend.js";
 import { el, toast } from "./dom.js";
 import { icon, fileIcon, fileKind, isPreviewable } from "./icons.js";
 import { createImageView } from "./imageview.js";
 import { createBaseView } from "./base-view.js";
 import { createCanvasView, flushCanvases } from "./canvas-view.js";
+import { createGraphView } from "./graph-view.js";
 import { isModalOpen } from "./modal.js";
 import { menuAt } from "./menu.js";
 import { markdownSupport } from "./md-lang.js";
@@ -468,6 +469,8 @@ function buildEd(pane) {
     base: null,
     canvasHost: el("div.canvas-host", { hidden: true }),
     canvas: null,
+    graphHost: el("div.graph-host", { hidden: true }),
+    graph: null,
     msg: el("div.note-msg", { hidden: true }),
     empty: el("div.note-msg", { hidden: true }),
     view: null,
@@ -476,10 +479,11 @@ function buildEd(pane) {
     mode: "empty",
     token: 0,
   };
-  pane.dom.body.replaceChildren(ed.crumbs, ed.host, ed.imageHost, ed.baseHost, ed.canvasHost, ed.msg, ed.empty);
+  pane.dom.body.replaceChildren(ed.crumbs, ed.host, ed.imageHost, ed.baseHost, ed.canvasHost, ed.graphHost, ed.msg, ed.empty);
   ed.images = createImageView(ed.imageHost);
   ed.base = createBaseView(ed.baseHost, { paneIndex: () => state.panes.indexOf(pane) });
   ed.canvas = createCanvasView(ed.canvasHost, { paneIndex: () => state.panes.indexOf(pane) });
+  ed.graph = createGraphView(ed.graphHost, { mode: "global", paneIndex: () => state.panes.indexOf(pane) });
   ed.view = new EditorView({ parent: ed.host, dispatchTransactions: (trs, v) => { v.update(trs); mirror(ed, trs); } });
   ed.empty.replaceChildren(
     el("span", {}, "No note open"),
@@ -494,6 +498,7 @@ function destroyEd(ed) {
   ed.images.destroy();
   ed.base.destroy();
   ed.canvas.destroy();
+  ed.graph.destroy();
   detachBacklinks(ed);
   ed.view.destroy();
   ed.pane.ed = null;
@@ -509,7 +514,7 @@ function syncEds() {
   state.panes.forEach((pane, i) => {
     const ed = pane.ed;
     if (!ed) return;
-    for (const [part, id] of [["crumbs", "crumbs"], ["host", "editor-host"], ["imageHost", "image-view"], ["baseHost", "base-view"], ["canvasHost", "canvas-host"], ["msg", "note-msg"], ["empty", "empty"]]) {
+    for (const [part, id] of [["crumbs", "crumbs"], ["host", "editor-host"], ["imageHost", "image-view"], ["baseHost", "base-view"], ["canvasHost", "canvas-host"], ["graphHost", "graph-host"], ["msg", "note-msg"], ["empty", "empty"]]) {
       if (i === 0) ed[part].id = id;
       else ed[part].removeAttribute("id");
     }
@@ -597,6 +602,8 @@ function setMode(ed, mode) {
   if (mode !== "base") ed.base.hide();
   ed.canvasHost.hidden = mode !== "canvas";
   if (mode !== "canvas") ed.canvas.hide();
+  ed.graphHost.hidden = mode !== "graph";
+  if (mode !== "graph") ed.graph.hide();
   ed.msg.hidden = mode !== "msg";
   ed.empty.hidden = mode !== "empty";
   ed.crumbs.hidden = mode === "empty";
@@ -659,6 +666,11 @@ async function showPane(ed) {
   if (node && fileKind(node.ext) === "canvas") {
     setMode(ed, "canvas");
     ed.canvas.show(path);
+    return;
+  }
+  if (isVirtual(path)) {
+    setMode(ed, "graph");
+    ed.graph.show();
     return;
   }
   if (node && !isPreviewable(node.ext)) {

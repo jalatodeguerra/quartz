@@ -1,0 +1,120 @@
+// The graph of the vault: nodes, edges and the optional kinds of node.
+import fs
+import graph
+import json
+import links
+import path
+import search
+
+fn field(v: json.Value, key: str) -> json.Value => v.get(key) or json.Value.null()
+
+fn put_file(root: str, rel: str, text: str) {
+    let file = path.join(root, rel)
+    fs.create_dir(path.parent(file) or ".").expect("folder")
+    fs.write(file, text).expect("write")
+}
+
+/// A small vault on disk, read the way the app builds its indexes.
+fn world(dir: str) -> (links.Index, search.Store, str) {
+    let root = path.join(dir, "G")
+    put_file(
+        root,
+        "Welcome.md",
+        "# Welcome\nSee [[Ideas]] and [[Missing]] and ![pic](pics/a.png).\n#home #work/x\n",
+    )
+    put_file(
+        root,
+        "Ideas.md",
+        "back to [[Welcome]] and [[Ideas]] and [[Welcome|again]] ![[b.pdf]]\n",
+    )
+    put_file(root, "Projects/Plan.md", "[w](../Welcome.md) #work\n")
+    put_file(root, "Lonely.md", "nothing here")
+    put_file(root, "pics/a.png", "x")
+    put_file(root, "b.pdf", "x")
+    put_file(root, "unused.png", "x")
+    let idx = links.new_index()
+    let st = search.new_store()
+    links.begin_build(idx, root)
+    let _ = links.build_step_with(
+        idx,
+        root,
+        1000000000,
+        fn(p: str, text: str) { search.put(st, p, text) },
+    )
+    return (idx, st, root)
+}
+
+fn opts(unresolved: bool, attachments: bool, tags: bool) -> graph.Options {
+    return graph.Options { unresolved: unresolved, attachments: attachments, tags: tags }
+}
+
+fn list_of(v: json.Value, key: str) -> List[json.Value] => field(v, key).as_list().expect("list")
+
+fn str_of(v: json.Value, key: str) -> str => field(v, key).as_str().expect(key)
+
+fn names(v: json.Value) -> str {
+    return list_of(v, "nodes").map(fn(n) => str_of(n, "path") + ":" + str_of(n, "kind")).join(",")
+}
+
+fn edge_text(v: json.Value) -> str {
+    return list_of(v, "edges").map(fn(e) => str_of(e, "from") + ">" + str_of(e, "to")).join(" ")
+}
+
+fn node(v: json.Value, p: str) -> json.Value {
+    for n in list_of(v, "nodes") {
+        if str_of(n, "path") == p {
+            return n
+        }
+    }
+    panic("no node {p}")
+}
+
+test "notes are nodes and links are edges, once per pair and never to itself" {
+    let dir = fs.make_temp_dir("graph").expect("temp")
+    defer fs.remove_tree(dir).expect("cleanup")
+    let (idx, st, root) = world(dir)
+    let g = graph.graph_value(idx, st, root, opts(false, false, false))
+    assert_eq(names(g), "Ideas.md:note,Lonely.md:note,Projects/Plan.md:note,Welcome.md:note")
+    assert_eq(edge_text(g), "Ideas.md>Welcome.md Projects/Plan.md>Welcome.md Welcome.md>Ideas.md")
+    let w = node(g, "Welcome.md")
+    assert_eq(field(w, "links_in").as_int(), some(2))
+    assert_eq(field(w, "links_out").as_int(), some(1))
+    assert_eq(field(w, "exists").as_bool(), some(true))
+    assert_eq(field(w, "name").as_str(), some("Welcome"))
+    assert_eq(field(w, "tags").to_json().expect("json"), r#"["home","work/x"]"#)
+    assert_eq(field(node(g, "Lonely.md"), "links_in").as_int(), some(0))
+}
+
+test "unresolved targets are nodes that do not exist" {
+    let dir = fs.make_temp_dir("graph").expect("temp")
+    defer fs.remove_tree(dir).expect("cleanup")
+    let (idx, st, root) = world(dir)
+    let g = graph.graph_value(idx, st, root, opts(true, false, false))
+    assert_eq(
+        names(g),
+        "Ideas.md:note,Lonely.md:note,Projects/Plan.md:note,Welcome.md:note,Missing:unresolved",
+    )
+    let m = node(g, "Missing")
+    assert_eq(field(m, "exists").as_bool(), some(false))
+    assert_eq(field(m, "links_in").as_int(), some(1))
+    assert_eq(field(node(g, "Welcome.md"), "links_out").as_int(), some(2))
+    assert(edge_text(g).contains("Welcome.md>Missing"))
+}
+
+test "attachments and tags are nodes when asked for" {
+    let dir = fs.make_temp_dir("graph").expect("temp")
+    defer fs.remove_tree(dir).expect("cleanup")
+    let (idx, st, root) = world(dir)
+    let g = graph.graph_value(idx, st, root, opts(false, true, false))
+    assert(names(g).contains("pics/a.png:attachment"))
+    assert(names(g).contains("b.pdf:attachment"))
+    assert(!names(g).contains("unused.png"))
+    assert(edge_text(g).contains("Welcome.md>pics/a.png"))
+    assert(edge_text(g).contains("Ideas.md>b.pdf"))
+    let t = graph.graph_value(idx, st, root, opts(false, false, true))
+    assert(names(t).contains("#home:tag"))
+    assert(names(t).contains("#work:tag"))
+    assert(edge_text(t).contains("Projects/Plan.md>#work"))
+    assert_eq(field(node(t, "#work"), "links_in").as_int(), some(1))
+    assert(!names(g).contains(":tag"))
+}

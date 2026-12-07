@@ -12,7 +12,7 @@
 // Methods: app.ready, app.pick_folder, vault.open, vault.close, vault.tree, note.read, note.write,
 // note.create, folder.create, entry.rename, entry.move, entry.trash, entry.reveal, app.open_url, settings.set,
 // workspace.save, recent.remove, canvas.read, canvas.write, canvas.create, base.read, base.write, base.query, base.create, base.new_row, note.set_field, note.remove_field, code.run, code.cancel, repl.eval, repl.reset, links.complete, links.headings, links.resolve, links.backlinks,
-// links.opened, links.blocks, links.ensure_block, links.unlinked, links.link_mention, vault.health, search.query, tags.list, tags.complete, scripts.list, scripts.start, scripts.run, scripts.toggle, scripts.new,
+// links.opened, links.blocks, links.ensure_block, links.unlinked, links.link_mention, graph.get, vault.health, search.query, tags.list, tags.complete, scripts.list, scripts.start, scripts.run, scripts.toggle, scripts.new,
 // scripts.reveal, scripts.log.clear, code.complete, code.diagnose, app.system_look, app.theme, app.hide, capture.open,
 // selftest.done and (self-test only) selftest.touch, selftest.capture, selftest.capture_status. An unknown
 // method, a missing or wrong parameter, or a failing handler all end in an `error` answer; nothing
@@ -162,6 +162,17 @@
 //                                           when that differs. `mtime` is the one `links.unlinked` gave: when the file
 //                                           changed since, or the mention is gone, nothing is written (`conflict`).
 //                                           An own write, like ensure_block.
+//   graph.get {include_unresolved?, include_attachments?, include_tags?}
+//                                         -> {nodes: [{path, name, kind, exists, links_in, links_out, tags}],
+//                                            edges: [{from, to}]}   the graph of the vault: every note is a node, a
+//                                           link or embed from one note to another an edge (once per pair, a note's
+//                                           links to itself are left out; `links_in`/`links_out` count the
+//                                           neighbours). `kind` is "note", "unresolved" (a link target that finds no
+//                                           note, `exists` false; on unless `include_unresolved` is false),
+//                                           "attachment" (a file a note links, off unless `include_attachments`) or
+//                                           "tag" (`#name`, an edge from each note with it, off unless
+//                                           `include_tags`). `tags` are the tags of a note as written. The page
+//                                           refreshes it on `links.changed`.
 //   vault.health {}                       -> {broken, orphans, attachments, empty, duplicates, counts, notes, files, took_ms}
 //                                           broken [{path, name, line, target, raw, kind: note|block, create}]; orphans
 //                                           [{path, name, daily}] (no link in or out); attachments [{path, size}] (files
@@ -256,6 +267,7 @@ import fileops
 import fs
 import frontmatter
 import fsutil
+import graph
 import health
 import jumplist
 import json
@@ -1133,6 +1145,23 @@ fn vault_health(app: App) -> Result[json.Value] {
     let v = need_vault(app)?
     let idx = need_index(app)?
     return ok(health.health_value(idx, app.store, path.from_native(v.path)))
+}
+
+/// graph.get {include_unresolved?, include_attachments?, include_tags?}
+fn graph_get(app: App, params: json.Value) -> Result[json.Value] {
+    let v = need_vault(app)?
+    let idx = need_index(app)?
+    let unresolved = if let some(x) = params.get("include_unresolved") {
+        x.as_bool() or true
+    } else {
+        true
+    }
+    let opts = graph.Options {
+        unresolved: unresolved,
+        attachments: opt_bool_param(params, "include_attachments")?,
+        tags: opt_bool_param(params, "include_tags")?,
+    }
+    return ok(graph.graph_value(idx, app.store, path.from_native(v.path), opts))
 }
 
 /// links.opened
@@ -2247,6 +2276,8 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         return links_unlinked(app, params)
     } else if method == "links.link_mention" {
         return links_link_mention(app, params)
+    } else if method == "graph.get" {
+        return graph_get(app, params)
     } else if method == "vault.health" {
         return vault_health(app)
     } else if method == "search.query" {

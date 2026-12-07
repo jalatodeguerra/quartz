@@ -1,5 +1,5 @@
 // Shared UI state plus a minimal topic based change notification.
-// Topics: "scripts", "scriptstatus", "settings", "recent", "vault", "tree", "tabs", "active", "panes", "focus", "layout", "expanded", "dirty", "history", "rtab", "console".
+// Topics: "graph", "scripts", "scriptstatus", "settings", "recent", "vault", "tree", "tabs", "active", "panes", "focus", "layout", "expanded", "dirty", "history", "rtab", "console".
 
 export const state = {
   version: "",
@@ -19,13 +19,33 @@ export const state = {
   rightW: 280,
   leftOpen: true,
   rightOpen: true,
-  rightTab: "outline", // right panel: "outline" | "console"
+  rightTab: "outline", // right panel: "outline" | "graph" | "console"
   pane: "files", // left panel: "files" | "search" | "scripts"
   scripts: [], // the vault's scripts (scripts.js): { id, file, name, palette, hotkey, hooks, every, enabled, ... }
   scriptLog: [], // what the runs of scripts printed, oldest first
   scriptStatus: new Map(), // script id -> the text it put in the status bar (app.status)
   scriptConflicts: new Map(), // script id -> why its hotkey is not bound
+  graph: defaultGraphSettings(), // the graph view's settings (graph-view.js), kept in the workspace
 };
+
+/** The path of the graph tab: not a file of the vault (names starting with a dot are hidden there), but it opens in a tab like one. */
+export const GRAPH_PATH = ".graph";
+
+export const isVirtual = (path) => path === GRAPH_PATH;
+
+/** The graph view's settings: what is shown, how it is laid out, and the colour rules (one per line: `folder:Projects -> #f59e0b`). */
+export function defaultGraphSettings() {
+  return { search: "", orphans: true, unresolved: true, attachments: false, tags: false, nodeSize: 1, linkDistance: 70, repulsion: 120, depth: 1, groups: "", panelOpen: true };
+}
+
+/** Takes the saved graph settings (anything unknown or of the wrong type is ignored). */
+export function loadGraphSettings(saved) {
+  const next = defaultGraphSettings();
+  if (saved && typeof saved === "object") {
+    for (const key of Object.keys(next)) if (typeof saved[key] === typeof next[key]) next[key] = saved[key];
+  }
+  state.graph = next;
+}
 
 Object.defineProperties(state, {
   tabs: { enumerable: true, get: () => state.panes[state.focus].tabs, set: (v) => { state.panes[state.focus].tabs = v; } },
@@ -67,6 +87,7 @@ export function setTree(tree) {
     }
   })(tree);
   addScriptFiles();
+  addVirtualFiles();
   emit("tree");
 }
 
@@ -75,12 +96,18 @@ export function addScriptFiles() {
   for (const s of state.scripts) state.files.set(s.file, { name: s.id + ".colibri", path: s.file, kind: "file", ext: "colibri", script: true });
 }
 
+/** The graph tab is known by path too, so tabs, history and the workspace treat it like a file. */
+function addVirtualFiles() {
+  state.files.set(GRAPH_PATH, { name: "Graph", path: GRAPH_PATH, kind: "file", ext: "graph", virtual: true });
+}
+
 /** What scripts put in the status bar (`app.status`), joined. */
 export function scriptStatusText() {
   return [...state.scriptStatus.values()].filter((t) => t).join("  ·  ");
 }
 
 export function fileTitle(path) {
+  if (path === GRAPH_PATH) return "Graph";
   const name = path.split("/").pop();
   return name.replace(/\.(md|base|canvas)$/i, "");
 }

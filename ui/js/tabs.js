@@ -1,5 +1,5 @@
 // Tab bar and the open/close/activate operations (no duplicate tabs).
-import { state, on, emit, fileTitle, openPaths } from "./state.js";
+import { state, on, emit, fileTitle, openPaths, isVirtual } from "./state.js";
 import { splitPane, closePane, moveTabToOther, focusPane, openInPane } from "./panes.js";
 import { el, toast, copyText, revealEntry } from "./dom.js";
 import { icon, fileIcon } from "./icons.js";
@@ -86,8 +86,8 @@ function openTabMenu(e, path, pi) {
     { label: "Move to other pane", disabled: !state.split && pane.tabs.length < 2, run: () => moveTabToOther(path, pi) },
     { label: "Close pane", disabled: !state.split, run: () => closePane(pi) },
     { sep: true },
-    { label: "Copy path", run: async () => { if (await copyText(path)) toast("Copied " + path, "info"); } },
-    { label: "Reveal in File Explorer", run: () => revealEntry(path) },
+    { label: "Copy path", disabled: isVirtual(path), run: async () => { if (await copyText(path)) toast("Copied " + path, "info"); } },
+    { label: "Reveal in File Explorer", disabled: isVirtual(path), run: () => revealEntry(path) },
   ], { label: "Tab menu" });
 }
 

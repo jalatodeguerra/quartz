@@ -50,7 +50,7 @@ export function highlight(text, positions) {
 }
 
 function search(query) {
-  const files = [...state.files.values()].filter((n) => n.kind === "file");
+  const files = [...state.files.values()].filter((n) => n.kind === "file" && !n.virtual);
   const q = query.trim();
   if (!q) {
     return files.sort((a, b) => a.path.toLowerCase().localeCompare(b.path.toLowerCase())).slice(0, 60).map((node) => ({ node, titlePos: [], pathPos: [] }));

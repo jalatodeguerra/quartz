@@ -5,6 +5,7 @@ import { icon } from "./icons.js";
 import { initOutline } from "./outline.js";
 import { initBacklinks } from "./backlinks.js";
 import { initConsole } from "./console.js";
+import { createGraphView } from "./graph-view.js";
 
 export const LIMITS = { left: [180, 520], right: [200, 520] };
 const clamp = (v, [lo, hi]) => Math.max(lo, Math.min(hi, Math.round(v)));
@@ -95,23 +96,36 @@ export function initPanels() {
     el("div.right-section", {}, el("span.section-title", {}, "Outgoing links ", outgoingCount)),
     outgoing,
   );
+  const graphBody = el("div.panel-body.graph-body", { id: "right-graph", "aria-label": "Local graph" });
+  const localGraph = createGraphView(graphBody, { mode: "local" });
   const tabOutline = el("button.rtab", { id: "rtab-outline", role: "tab", type: "button", onclick: () => setRightTab("outline") }, "Outline");
   const tabConsole = el("button.rtab", { id: "rtab-console", role: "tab", type: "button", onclick: () => setRightTab("console") }, "Console");
+  const tabGraph = el("button.rtab", { id: "rtab-graph", role: "tab", type: "button", onclick: () => setRightTab("graph") }, "Graph");
   right.replaceChildren(
     el("div.panel-head", {},
-      el("span.rtabs", { role: "tablist", "aria-label": "Right panel" }, tabOutline, tabConsole),
+      el("span.rtabs", { role: "tablist", "aria-label": "Right panel" }, tabOutline, tabGraph, tabConsole),
       el("button.ic.ic-28", { "aria-label": "Collapse right panel", title: "Collapse right panel", onclick: () => toggleRight(false), html: icon("panel-right-close") }),
     ),
     outlineBody,
+    graphBody,
     consoleBody,
   );
   function showTab() {
-    const consoleOn = state.rightTab === "console";
-    tabOutline.setAttribute("aria-selected", String(!consoleOn));
-    tabConsole.setAttribute("aria-selected", String(consoleOn));
-    outlineBody.hidden = consoleOn;
-    consoleBody.hidden = !consoleOn;
+    const tab = state.rightTab;
+    tabOutline.setAttribute("aria-selected", String(tab === "outline"));
+    tabGraph.setAttribute("aria-selected", String(tab === "graph"));
+    tabConsole.setAttribute("aria-selected", String(tab === "console"));
+    outlineBody.hidden = tab !== "outline";
+    graphBody.hidden = tab !== "graph";
+    consoleBody.hidden = tab !== "console";
+    syncLocal();
   }
+  /** The local graph only works while it can be seen. */
+  function syncLocal() {
+    if (state.rightTab === "graph" && state.rightOpen && state.vault) localGraph.show(); else localGraph.hide();
+  }
+  on("layout", syncLocal);
+  on("vault", syncLocal);
   on("rtab", showTab);
   showTab();
 

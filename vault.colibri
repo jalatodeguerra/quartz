@@ -55,6 +55,8 @@ pub struct Workspace {
     active2: str? = none
     /// The notes opened last, the newest first (the link suggestions use it).
     recent: List[str] = []
+    /// The graph view's settings (filters, sliders, colour rules): the page's own JSON object, kept as it is.
+    graph: json.Value? = none
 }
 
 /// Checks a path that comes from the page and gives it back unchanged. It must be relative to the

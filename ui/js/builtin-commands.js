@@ -1,9 +1,9 @@
 // Every command of the app (see commands.js). main.js calls registerBuiltinCommands once, with the two
 // things only it knows how to do: leaving the vault and opening another one.
-import { state } from "./state.js";
+import { state, isVirtual } from "./state.js";
 import { toast, copyText, revealEntry } from "./dom.js";
 import { defineCommand } from "./commands.js";
-import { toggleLeft, toggleRight } from "./panels.js";
+import { toggleLeft, toggleRight, setRightTab } from "./panels.js";
 import { closeTab, closeOthers } from "./tabs.js";
 import { splitPane, closePane, moveTabToOther, focusOtherPane } from "./panes.js";
 import { createNote, createBase, createCanvas, createFolder, renameEntry, moveEntry, trashEntry, defaultFolder } from "./fileops.js";
@@ -13,6 +13,7 @@ import { showConsole, clearConsole } from "./console.js";
 import { goBack, goForward, canBack, canForward } from "./history.js";
 import { openSettings, setSetting } from "./settings.js";
 import { openHealth } from "./health.js";
+import { openGraphTab } from "./graph-view.js";
 import { openSwitcher } from "./switcher.js";
 import { openPalette } from "./palette.js";
 import { focusSearch, showTags } from "./search.js";
@@ -30,7 +31,7 @@ export function today() {
 const TABLE = "| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n|  |  |  |\n|  |  |  |";
 const CALLOUT = "> [!note] Title\n> ";
 
-const hasNote = () => !!state.active;
+const hasNote = () => !!state.active && !isVirtual(state.active);
 const inEditor = () => !!shownPath();
 
 export function registerBuiltinCommands({ pickVault, leaveVault }) {
@@ -74,6 +75,8 @@ export function registerBuiltinCommands({ pickVault, leaveVault }) {
   def({ id: "hide-window", name: "Hide window to tray", group: "App", desc: "Hide Quartz in the notification area; the tray icon or the capture hotkey brings it back.", global: true, when: () => !!(state.native && state.native.tray), run: () => request("app.hide", {}).catch((e) => toast(e.message)) });
   def({ id: "settings", name: "Open settings", group: "App", keys: "Ctrl+,", desc: "Appearance, editor and files.", global: true, inModal: true, run: () => openSettings() });
   def({ id: "vault-health", name: "Vault health", group: "App", desc: "Broken links, orphan notes, unused attachments, empty notes and duplicate names.", run: () => openHealth() });
+  def({ id: "open-graph", name: "Open graph view", group: "Go", desc: "Show the notes of the vault and the links between them as a graph, in a tab.", run: () => openGraphTab() });
+  def({ id: "open-local-graph", name: "Open local graph", group: "Go", desc: "Show the notes around the current note (1 to 3 links away) in the right panel.", run: () => setRightTab("graph") });
   def({ id: "open-vault", name: "Open vault…", group: "App", desc: "Open another folder as a vault.", run: () => pickVault() });
   def({ id: "close-vault", name: "Close vault", group: "App", desc: "Close this vault and go back to the start screen.", run: () => leaveVault() });
 
