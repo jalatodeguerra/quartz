@@ -4,6 +4,7 @@ import { state, emit, setTree, resetPanes } from "./state.js";
 import { el, toast } from "./dom.js";
 import { initPanels } from "./panels.js";
 import { initShell } from "./shell.js";
+import { initControls } from "./controls.js";
 import { initTabs, setNewTabHandler } from "./tabs.js";
 import { initPanes } from "./panes.js";
 import { initTree, setLeaveVaultHandler } from "./tree.js";
@@ -154,6 +155,7 @@ async function boot() {
   registerBuiltinCommands({ pickVault, leaveVault });
   initHistory(); // before the editor: it reads the cursor of the note being left
   initPanels();
+  initControls();
   initShell();
   initPanes(); // the pane boxes, before the tab strips and the editors that go into them
   initTabs();
