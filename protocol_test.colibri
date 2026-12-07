@@ -256,6 +256,21 @@ test "live_preview is a setting that defaults to on" {
     )
 }
 
+test "drag_handles is a setting that defaults to on" {
+    let (app, dir) = fresh(false)
+    defer fs.remove_tree(dir).expect("cleanup")
+    let r = call(app, request(1, "app.ready", "{{}}"))
+    assert_eq(field(field(field(r, "ok"), "settings"), "drag_handles").as_bool(), some(true))
+    let off = call(app, request(2, "settings.set", r#"{"key":"drag_handles","value":false}"#))
+    assert_eq(field(field(off, "ok"), "drag_handles").as_bool(), some(false))
+    assert(!protocol.new_app(false).settings.drag_handles)
+    assert(
+        call(app, request(3, "settings.set", r#"{"key":"drag_handles","value":1}"#))
+            .get("error")
+            .is_some(),
+    )
+}
+
 test "update_links_on_rename is a setting that defaults to on" {
     let (app, dir) = fresh(false)
     defer fs.remove_tree(dir).expect("cleanup")

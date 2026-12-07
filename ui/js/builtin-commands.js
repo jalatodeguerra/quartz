@@ -8,6 +8,7 @@ import { closeTab, closeOthers } from "./tabs.js";
 import { splitPane, closePane, moveTabToOther, focusOtherPane } from "./panes.js";
 import { createNote, createBase, createCanvas, createFolder, renameEntry, moveEntry, trashEntry, defaultFolder } from "./fileops.js";
 import { saveActive, shownPath, shownView, foldAll, unfoldAll, insertBlock, insertAtCursor } from "./editor.js";
+import { moveBlock } from "./drag-handles.js";
 import { runCursorBlock, runSelection, cursorInBlock, selectedSource } from "./code-blocks.js";
 import { showConsole, clearConsole } from "./console.js";
 import { goBack, goForward, canBack, canForward } from "./history.js";
@@ -69,6 +70,7 @@ export function registerBuiltinCommands({ pickVault, leaveVault }) {
   def({ id: "left", name: "Toggle left panel", group: "View", keys: "Ctrl+Shift+L", desc: "Show or hide the file tree and search.", run: () => toggleLeft() });
   def({ id: "right", name: "Toggle right panel", group: "View", keys: "Ctrl+Shift+R", desc: "Show or hide outline and backlinks.", run: () => toggleRight() });
   def({ id: "toggle-preview", name: "Toggle live preview", group: "View", keys: "Ctrl+E", desc: "Switch between live preview and source mode.", run: () => setSetting("live_preview", state.settings.live_preview === false) });
+  def({ id: "toggle-drag-handles", name: "Toggle drag handles", group: "View", desc: "Show or hide the grips in the margin that move blocks (paragraphs, headings, list items, ...) by dragging.", run: () => setSetting("drag_handles", state.settings.drag_handles === false) });
   def({ id: "toggle-backlinks-in-note", name: "Toggle backlinks in note", group: "View", desc: "Show or hide the linked mentions below the text of a note.", run: () => setSetting("backlinks_in_note", state.settings.backlinks_in_note === false) });
   def({ id: "toggle-theme", name: "Toggle theme", group: "View", desc: "Switch between the dark and the light theme.", run: () => setSetting("theme", resolvedTheme() === "light" ? "dark" : "light") });
   def({ id: "quick-capture", name: "Quick capture", group: "App", desc: "Open the small capture window: type a thought, Enter adds it to the capture note (the same window the global hotkey opens).", global: true, run: () => request("capture.open", {}).catch((e) => toast(e.message)) });
@@ -83,6 +85,8 @@ export function registerBuiltinCommands({ pickVault, leaveVault }) {
   // In the note
   def({ id: "fold-all", name: "Fold all headings", group: "Editor", desc: "Fold every heading of the note.", when: inEditor, run: () => foldAll() });
   def({ id: "unfold-all", name: "Unfold all", group: "Editor", desc: "Unfold everything in the note.", when: inEditor, run: () => unfoldAll() });
+  def({ id: "move-block-up", name: "Move block up", group: "Editor", keys: "Alt+Shift+Up", passive: true, desc: "Move the paragraph, heading, list item or other block at the cursor above the one before it.", when: inEditor, run: () => moveBlock(shownView(), -1) });
+  def({ id: "move-block-down", name: "Move block down", group: "Editor", keys: "Alt+Shift+Down", passive: true, desc: "Move the paragraph, heading, list item or other block at the cursor below the one after it.", when: inEditor, run: () => moveBlock(shownView(), 1) });
   def({ id: "insert-date", name: "Insert today's date", group: "Editor", desc: "Write today's date (YYYY-MM-DD) at the cursor.", when: inEditor, run: () => insertAtCursor(today()) });
   def({ id: "insert-table", name: "Insert table", group: "Editor", desc: "Insert a table with 3 columns.", when: inEditor, run: () => insertBlock(TABLE, 2, 10) });
   def({ id: "insert-callout", name: "Insert callout", group: "Editor", desc: "Insert a highlighted callout box.", when: inEditor, run: () => insertBlock(CALLOUT, 10, 15) });

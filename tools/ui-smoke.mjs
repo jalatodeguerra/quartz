@@ -3248,6 +3248,119 @@ try {
   await pg.screenshot({ path: `${shots}/graph-local.png` });
   await pg.context().close();
 
+  // ---- drag handles ------------------------------------------------------------------------------------------------
+  step = "drag handles: hover shows a grip, dragging a paragraph moves it as one undo step";
+  const pdh = await newPage("?vault=1");
+  await pdh.waitForSelector('#left .tnode[data-path="Formatting.md"]');
+  await pdh.locator('#left .tnode[data-path="Formatting.md"]').click();
+  await pdh.waitForSelector(".cm-content");
+  const DH_TEXT = "# Drag demo\n\nFirst paragraph.\n\nSecond paragraph.\n\n- apple\n  - green\n- banana\n- cherry\n\n1. one\n2. two\n3. three\n\nLast paragraph.\n";
+  const dhDoc = () => pdh.evaluate(async () => (await import("/js/editor.js")).shownView().state.doc.toString());
+  await pdh.evaluate(async (t) => {
+    const v = (await import("/js/editor.js")).shownView();
+    v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: t }, selection: { anchor: 0 } });
+    v.dispatch({ selection: { anchor: 0 } });
+  }, DH_TEXT);
+  await pdh.waitForTimeout(300);
+  const dhLine = (text) => pdh.locator(".cm-line", { hasText: text }).first();
+  const hoverLine = async (text) => { const b = await dhLine(text).boundingBox(); await pdh.mouse.move(b.x + 30, b.y + 8, { steps: 2 }); await pdh.waitForTimeout(120); return b; };
+  check((await pdh.locator(".drag-grip:visible").count()) === 0, "no grip before hovering");
+  await hoverLine("First paragraph.");
+  check(await pdh.locator(".drag-grip").isVisible(), "hovering a paragraph shows the grip");
+  const dragTo = async (fromText, toText, dy, dx = 0) => {
+    const a = await hoverLine(fromText);
+    const g = await pdh.locator(".drag-grip").boundingBox();
+    await pdh.mouse.move(g.x + 8, g.y + 11);
+    await pdh.mouse.down();
+    await pdh.mouse.move(g.x + 30, g.y + 40, { steps: 3 });
+    const t = await dhLine(toText).boundingBox();
+    await pdh.mouse.move(a.x + 60 + dx, t.y + dy, { steps: 8 });
+    await pdh.waitForTimeout(100);
+    return { up: () => pdh.mouse.up() };
+  };
+  let drag = await dragTo("First paragraph.", "Second paragraph.", 24);
+  check(await pdh.locator(".drag-indicator").isVisible(), "the drop indicator shows while dragging");
+  await drag.up();
+  await pdh.waitForTimeout(150);
+  check((await dhDoc()).startsWith("# Drag demo\n\nSecond paragraph.\n\nFirst paragraph.\n\n- apple"), "the paragraph moved below the next one: " + JSON.stringify(await dhDoc()));
+  await pdh.keyboard.press("Control+z");
+  check((await dhDoc()) === DH_TEXT, "one undo restores the text");
+
+  step = "drag handles: Escape cancels a drag";
+  drag = await dragTo("First paragraph.", "Last paragraph.", 24);
+  await pdh.keyboard.press("Escape");
+  await pdh.mouse.up();
+  check((await dhDoc()) === DH_TEXT && (await pdh.locator(".drag-indicator:visible").count()) === 0, "Escape leaves the text alone and hides the indicator");
+
+  step = "drag handles: a list item moves within its list";
+  drag = await dragTo("apple", "cherry", 24, -55);
+  await drag.up();
+  await pdh.waitForTimeout(150);
+  check((await dhDoc()).includes("- banana\n- cherry\n- apple\n  - green\n\n1. one"), "apple (with its child) moved below cherry: " + JSON.stringify(await dhDoc()));
+  await pdh.keyboard.press("Control+z");
+
+  step = "drag handles: ordered lists are renumbered";
+  drag = await dragTo("three", "one", 2, -55);
+  await drag.up();
+  await pdh.waitForTimeout(150);
+  check((await dhDoc()).includes("1. three\n2. one\n3. two\n"), "numbers follow the new order: " + JSON.stringify(await dhDoc()));
+  await pdh.keyboard.press("Control+z");
+  check((await dhDoc()) === DH_TEXT, "undone");
+
+  step = "drag handles: Alt+Shift+Down moves the block, Alt+Up still moves the line";
+  await pdh.evaluate(async () => { const v = (await import("/js/editor.js")).shownView(); v.dispatch({ selection: { anchor: v.state.doc.toString().indexOf("First") + 2 } }); v.focus(); });
+  await pdh.keyboard.press("Alt+Shift+ArrowDown");
+  await pdh.waitForTimeout(100);
+  check((await dhDoc()).startsWith("# Drag demo\n\nSecond paragraph.\n\nFirst paragraph.\n"), "the paragraph moved down: " + JSON.stringify(await dhDoc()));
+  await pdh.keyboard.press("Alt+Shift+ArrowUp");
+  check((await dhDoc()) === DH_TEXT, "Alt+Shift+Up moves it back");
+
+  step = "drag handles: the grip menu turns a block into a heading, duplicates and deletes";
+  const gripMenu = async (text) => { await hoverLine(text); await pdh.locator(".drag-grip").click(); await pdh.waitForSelector('.menu [role="menuitem"]'); };
+  await gripMenu("Second paragraph.");
+  check((await pdh.locator('.menu [role="menuitem"]').allInnerTexts()).some((t) => t.startsWith("Turn into Heading 1")), "menu offers Turn into");
+  await pdh.getByRole("menuitem", { name: "Turn into Heading 2" }).click();
+  await pdh.waitForTimeout(100);
+  check((await dhDoc()).includes("\n\n## Second paragraph.\n\n"), "turned into a heading: " + JSON.stringify(await dhDoc()));
+  await gripMenu("First paragraph.");
+  await pdh.getByRole("menuitem", { name: "Duplicate" }).click();
+  await pdh.waitForTimeout(100);
+  check(((await dhDoc()).match(/First paragraph\./g) || []).length === 2, "duplicated");
+  await gripMenu("Last paragraph.");
+  await pdh.getByRole("menuitem", { name: "Delete" }).click();
+  await pdh.waitForTimeout(100);
+  check(!(await dhDoc()).includes("Last paragraph."), "deleted");
+
+  step = "drag handles: both panes of a split show the grip and share the edit";
+  await pdh.evaluate(async (t) => { const v = (await import("/js/editor.js")).shownView(); v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: t } }); }, DH_TEXT);
+  await pdh.keyboard.press("Control+\\");
+  await pdh.waitForFunction(() => document.querySelectorAll("#panes .cm-content").length === 2);
+  await pdh.waitForTimeout(300);
+  const lineInPane = (i, text) => pdh.locator("#panes .pane").nth(i).locator(".cm-line", { hasText: text }).first();
+  const b0 = await lineInPane(0, "First paragraph.").boundingBox();
+  await pdh.mouse.move(b0.x + 30, b0.y + 8, { steps: 2 });
+  await pdh.waitForTimeout(120);
+  check(await pdh.locator("#panes .pane").nth(0).locator(".drag-grip").isVisible(), "the grip shows in the first pane");
+  await pdh.locator("#panes .pane").nth(0).locator(".drag-grip").click();
+  await pdh.getByRole("menuitem", { name: "Move down" }).click();
+  await pdh.waitForTimeout(200);
+  check((await pdh.locator("#panes .pane").nth(1).locator(".cm-content").innerText()).indexOf("Second paragraph.") < (await pdh.locator("#panes .pane").nth(1).locator(".cm-content").innerText()).indexOf("First paragraph."), "the other pane shows the moved block");
+  await pdh.keyboard.press("Control+\\").catch(() => {});
+
+  step = "drag handles: the setting hides the grips; palette toggle";
+  await pdh.evaluate(async () => { (await import("/js/settings.js")).setSetting("drag_handles", false); });
+  await pdh.waitForTimeout(150);
+  const b1 = await lineInPane(0, "Last paragraph.").boundingBox();
+  await pdh.mouse.move(b1.x + 30, b1.y + 8, { steps: 2 });
+  await pdh.waitForTimeout(120);
+  check((await pdh.locator(".drag-grip:visible").count()) === 0, "no grip with the setting off");
+  await pdh.keyboard.press("Control+p");
+  await pdh.keyboard.type("toggle drag handles");
+  check((await pdh.locator(".palette-item, .pal-item, [role=option]").allInnerTexts().catch(() => [])).join(" ").toLowerCase().includes("drag handles"), "the palette has Toggle drag handles");
+  await pdh.keyboard.press("Escape");
+  await pdh.screenshot({ path: `${shots}/drag-handles.png` });
+  await pdh.context().close();
+
   step = "selftest flow";
   const page2 = await newPage("?selftest");
   await page2.waitForFunction(() => window.__mock && window.__mock.selftest, null, { timeout: 15000 });

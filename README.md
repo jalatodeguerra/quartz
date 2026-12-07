@@ -50,6 +50,7 @@ Colibri is the backend; the page in `ui/` is the front end.
 | `Ctrl+E` | toggle live preview |
 | `Ctrl+Shift+L` / `Ctrl+Shift+R` | toggle the left / right panel |
 | `Alt+Left` / `Alt+Right` | back / forward (the mouse buttons work too) |
+| `Alt+Shift+Up` / `Alt+Shift+Down` | move the block at the cursor (paragraph, heading, list item with its children, quote, code block, table) up / down; `Alt+Up` / `Alt+Down` still move the line (and the old copy-line on `Alt+Shift+Up/Down` is replaced) |
 | `Ctrl+F` | find in the note |
 | `Ctrl+,` | settings |
 | `Esc` | close a dialog; in the search box, back to the note |
@@ -254,6 +255,11 @@ executable (`colibri build`) takes the program's arguments directly and does not
 
 ## Live preview and editing helpers
 
+- **Drag handles** (Settings > Editor, on by default; palette: *Toggle drag handles*): hover a block and a grip appears in
+  the margin, left of the fold arrow. Drag it to move the block (a line shows where it lands, the editor scrolls near its
+  edges, `Esc` cancels); for list items the drop level follows the pointer, and ordered lists are renumbered. Click the grip
+  for Delete, Duplicate, Move up/down and Turn into (paragraph, heading 1-3, bullet, numbered, task, quote, code). A move is
+  one undo step. Front matter is not a block; a folded heading moves alone.
 - **Live preview** (Settings > Editor, on by default) draws markdown in place and shows the raw text only
   where the cursor is: headings, bold/italic/strikethrough/inline code, links, `[[wikilinks]]`, bullets,
   task checkboxes (click to tick), quotes, callouts (`> [!note] Title`, `> [!tip]-` starts folded), rules,
