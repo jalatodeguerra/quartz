@@ -200,6 +200,8 @@ test "the health report on a small vault" {
     put_file(root, "used.png", "png")
     put_file(root, "Attachments/used too.pdf", "pdf")
     put_file(root, "Attachments/unused.png", "12345")
+    put_file(root, "Board.canvas", "{{}}")
+    put_file(root, "Projects.base", "{{}}")
     put_file(root, "notes.txt", "text")
     put_file(root, ".hidden/x.png", "hidden")
     let v = health_of(root)

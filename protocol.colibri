@@ -11,7 +11,7 @@
 //
 // Methods: app.ready, app.pick_folder, vault.open, vault.close, vault.tree, note.read, note.write,
 // note.create, folder.create, entry.rename, entry.move, entry.trash, entry.reveal, app.open_url, settings.set,
-// workspace.save, recent.remove, base.read, base.write, base.query, base.create, base.new_row, note.set_field, note.remove_field, code.run, code.cancel, repl.eval, repl.reset, links.complete, links.headings, links.resolve, links.backlinks,
+// workspace.save, recent.remove, canvas.read, canvas.write, canvas.create, base.read, base.write, base.query, base.create, base.new_row, note.set_field, note.remove_field, code.run, code.cancel, repl.eval, repl.reset, links.complete, links.headings, links.resolve, links.backlinks,
 // links.opened, links.blocks, links.ensure_block, links.unlinked, links.link_mention, vault.health, search.query, tags.list, tags.complete, scripts.list, scripts.start, scripts.run, scripts.toggle, scripts.new,
 // scripts.reveal, scripts.log.clear, code.complete, code.diagnose, app.system_look, app.theme, app.hide, capture.open,
 // selftest.done and (self-test only) selftest.touch, selftest.capture, selftest.capture_status. An unknown
@@ -221,11 +221,21 @@
 //                                            note.write (base_mtime is checked); an own write: `note.changed` reloads open editors.
 //   note.remove_field {path, key, base_mtime} -> the same, removing the field
 //
+// Canvases: a `.canvas` file is an infinite whiteboard in the open JSON Canvas 1.0 format (jsoncanvas.org):
+//   {"nodes": [{id, type: "text"|"file"|"link"|"group", x, y, width, height, color?, text | file (+subpath) | url | label}],
+//    "edges": [{id, fromNode, fromSide?, toNode, toSide?, fromEnd?, toEnd?, color?, label?}]}
+// The backend only checks that the file is a JSON object whose `nodes` and `edges` (when present) are lists; every other
+// field, known or not, is kept as it is.
+//   canvas.read {path}                      -> {path, canvas, mtime}   (an empty file is an empty canvas)
+//   canvas.write {path, canvas, base_mtime} -> {mtime}, or {conflict: true, mtime} when the file changed meanwhile;
+//                                            written atomically as pretty JSON
+//   canvas.create {folder?, name?}          -> {path, mtime, tree}   a new `Untitled.canvas`
+//
 // Images and other files of the open vault reach the page through the window's own `quartz` protocol:
 // `/vault/<vault-relative path>` (see Window.set_vault_root in shell/), not through these messages.
 //
 // Events, sent when someone else changes the vault (the watcher, see `poll_watcher`):
-//   note.changed {path, text?, mtime}    a .md/.txt/.base file changed; `text` is left out above 5 MB
+//   note.changed {path, text?, mtime}    a .md/.txt/.base/.canvas file changed; `text` is left out above 5 MB
 //   tree.changed {tree}                  files or folders came, went or moved
 //   search.changed {}                    the text or the tags of some notes changed (the same moments, at most
 //                                        about every 200 ms): the page asks again
@@ -727,6 +737,96 @@ fn own_write(app: App, rel: str, text: str, mtime: float) {
     changes.remember(app.writes, rel, mtime)
     index_put(app, rel, text)
     push_note_changed(app, rel, some(text), mtime)
+}
+
+// ---- canvases ----------------------------------------------------------------------------------------
+
+/// The path of a canvas file: a vault path that ends with `.canvas` and is not hidden.
+fn canvas_path(params: json.Value) -> Result[str] {
+    let rel = str_param(params, "path")?
+    fileops.check_visible(rel)?
+    if !rel.to_lower().ends_with(".canvas") {
+        return err(error("`{rel}` is not a canvas (`.canvas`)"))
+    }
+    return ok(rel)
+}
+
+/// Reads the text of a canvas: an empty file is an empty canvas, anything else must be a JSON object whose `nodes` and
+/// `edges` are lists. Everything else is kept.
+fn canvas_parse(text: str) -> Result[json.Value] {
+    if text.trim() == "" {
+        return ok(json.parse("{{\"nodes\":[],\"edges\":[]}}")?)
+    }
+    let doc = json.parse(text).context("not a canvas file")?
+    return canvas_check(doc)
+}
+
+fn canvas_check(doc: json.Value) -> Result[json.Value] {
+    if doc.kind() != "map" {
+        return err(error("a canvas file holds a JSON object"))
+    }
+    for key in ["nodes", "edges"] {
+        let part = doc.get(key) or continue
+        if part.kind() != "list" {
+            return err(error("`{key}` of a canvas must be a list"))
+        }
+    }
+    return ok(doc)
+}
+
+/// canvas.read {path}
+fn canvas_read(app: App, params: json.Value) -> Result[json.Value] {
+    let v = need_vault(app)?
+    let rel = canvas_path(params)?
+    let note = vault.read_note(v, rel)?
+    let doc = canvas_parse(note.text).context("`{rel}`")?
+    return ok(
+        object(
+            [
+                ("path", json.Value.str(rel)),
+                ("canvas", doc),
+                ("mtime", json.Value.float(note.mtime)),
+            ],
+        ),
+    )
+}
+
+/// canvas.write {path, canvas, base_mtime}
+fn canvas_write(app: App, params: json.Value) -> Result[json.Value] {
+    let v = need_vault(app)?
+    let rel = canvas_path(params)?
+    let given = params.get("canvas") or return err(error("missing parameter `canvas`"))
+    let doc = canvas_check(given)?
+    let text = json.pretty(doc)? + "\n"
+    let out = fileops.write_note(v, rel, text, float_param(params, "base_mtime")?)?
+    if out.conflict {
+        return ok(
+            object(
+                [("conflict", json.Value.bool(true)), ("mtime", json.Value.float(out.mtime))],
+            ),
+        )
+    }
+    changes.remember(app.writes, rel, out.mtime)
+    return ok(object([("mtime", json.Value.float(out.mtime))]))
+}
+
+/// canvas.create {folder?, name?}
+fn canvas_create(app: App, params: json.Value) -> Result[json.Value] {
+    let v = need_vault(app)?
+    let folder = opt_str_param(params, "folder")? or ""
+    let made = fileops.create_file(
+        v,
+        folder,
+        opt_str_param(params, "name")?,
+        ".canvas",
+        "{{\n  \"nodes\": [],\n  \"edges\": []\n}}\n",
+    )?
+    changes.remember(app.writes, made.path, made.mtime)
+    return with_tree(
+        app,
+        v,
+        [("path", json.Value.str(made.path)), ("mtime", json.Value.float(made.mtime))],
+    )
 }
 
 // ---- databases ---------------------------------------------------------------------------------------
@@ -2151,6 +2251,12 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         return vault_health(app)
     } else if method == "search.query" {
         return search_query(app, params)
+    } else if method == "canvas.read" {
+        return canvas_read(app, params)
+    } else if method == "canvas.write" {
+        return canvas_write(app, params)
+    } else if method == "canvas.create" {
+        return canvas_create(app, params)
     } else if method == "base.read" {
         return base_read(app, params)
     } else if method == "base.write" {

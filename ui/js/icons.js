@@ -10,6 +10,13 @@ const PATHS = {
   file: FILE,
   code: FILE + '<path d="m10 13-2 2 2 2M14 17l2-2-2-2"/>',
   pdf: FILE + '<path d="M9 13h1.5a1.5 1.5 0 0 1 0 3H9v-3zM14 16v-3h2M14 14.5h1.5"/>',
+  canvas: '<rect x="3" y="3" width="7" height="6" rx="1.5"/><rect x="14" y="15" width="7" height="6" rx="1.5"/><rect x="14" y="4" width="7" height="5" rx="1.5"/><path d="M10 6h4M6 9v6a3 3 0 0 0 3 3h5"/>',
+  group: '<rect x="3" y="4" width="18" height="16" rx="2" stroke-dasharray="3 3"/><rect x="7" y="9" width="6" height="6" rx="1"/>',
+  fit: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
+  undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/>',
+  redo: '<path d="m15 14 5-5-5-5"/><path d="M20 9H10a6 6 0 0 0 0 12h3"/>',
+  trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
+  "text-card": '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 10h10M7 14h6"/>',
   table: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M9 10v10"/>',
   columns: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M15 4v16"/>',
   board: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 8v5M12 8v8M16 8v3"/>',
@@ -60,13 +67,14 @@ export function icon(name, size = 16, cls = "", width = 1.8) {
 const IMAGE = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "avif"]);
 const CODE = new Set(["js", "mjs", "ts", "json", "py", "rs", "css", "html", "htm", "xml", "yml", "yaml", "toml", "sh", "ps1", "bat", "colibri", "cbi", "c", "h", "cpp", "cs", "java", "go", "lua", "sql", "ini"]);
 
-/** "md" | "image" | "pdf" | "base" | "code" | "other" for a file extension (lower case, no dot). */
+/** "md" | "image" | "pdf" | "base" | "canvas" | "code" | "other" for a file extension (lower case, no dot). */
 export function fileKind(ext) {
   ext = (ext || "").toLowerCase();
   if (ext === "md" || ext === "markdown") return "md";
   if (IMAGE.has(ext)) return "image";
   if (ext === "pdf") return "pdf";
   if (ext === "base") return "base";
+  if (ext === "canvas") return "canvas";
   if (CODE.has(ext)) return "code";
   return "other";
 }
@@ -84,6 +92,7 @@ export function fileIcon(node, size = 14, expanded = false) {
   if (kind === "image") return icon("image", size, "fi fi-image");
   if (kind === "pdf") return icon("pdf", size, "fi fi-pdf");
   if (kind === "base") return icon("table", size, "fi fi-base");
+  if (kind === "canvas") return icon("canvas", size, "fi fi-base");
   if (kind === "code") return icon("code", size, "fi fi-code");
   return icon("file", size, "fi");
 }

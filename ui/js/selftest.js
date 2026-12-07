@@ -85,6 +85,9 @@ export async function runSelftest({ note, mode }) {
     // 12c. Databases: a .base file as a table, and a front matter change that reaches it.
     await database();
 
+    // 12d. Canvas: a .canvas file as cards and edges, saved through canvas.write.
+    await canvas();
+
     // 13. Windows integration: Tab in the real WebView, the theme and the quick-capture window.
     await tabKey();
     await systemTheme();
@@ -144,6 +147,25 @@ async function database() {
   document.querySelector('.bv-tab[data-view="Table"]').click();
   await waitFor(() => document.querySelector(".bv-table tbody tr"), "the table again");
   closeTab("Projects/Projects.base");
+}
+
+async function canvas() {
+  assert(openFile("Ideas.canvas"), "the sample canvas should be in the tree");
+  await waitFor(() => document.querySelectorAll(".cv-node").length === 7 && document.querySelectorAll(".cv-edge").length === 3, "the cards and edges of the canvas");
+  await waitFor(() => document.querySelector('.cv-node[data-id="n1"] .cv-notebody h1'), "the note card to show its note");
+  const read = await request("canvas.read", { path: "Ideas.canvas" });
+  assert(read.canvas.nodes.length === 7, "canvas.read should return the 7 cards");
+  // A copy through the backend: unknown fields stay, and a stale write is refused.
+  const doc = { ...read.canvas, plugin: { keep: true } };
+  const w = await request("canvas.write", { path: "Ideas.canvas", canvas: doc, base_mtime: read.mtime });
+  assert(!w.conflict, "canvas.write should not conflict");
+  const stale = await request("canvas.write", { path: "Ideas.canvas", canvas: { ...doc, plugin: { keep: false } }, base_mtime: read.mtime - 5 });
+  assert(stale.conflict === true, "a stale canvas.write should conflict");
+  const again = await request("canvas.read", { path: "Ideas.canvas" });
+  assert(again.canvas.plugin && again.canvas.plugin.keep === true, "an unknown field should survive");
+  const back = await request("canvas.write", { path: "Ideas.canvas", canvas: read.canvas, base_mtime: again.mtime });
+  assert(!back.conflict, "the canvas should be put back");
+  closeTab("Ideas.canvas");
 }
 
 async function splitView() {

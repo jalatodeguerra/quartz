@@ -61,6 +61,8 @@ test "only notes are watched for text" {
     assert(changes.is_note("a.md"))
     assert(changes.is_note("d/A.MD"))
     assert(changes.is_note("x.txt"))
+    assert(changes.is_note("a.base"))
+    assert(changes.is_note("Board/Ideas.canvas"))
     assert(!changes.is_note("pic.png"))
     assert(!changes.is_note("noext"))
     assert(!changes.is_note("md"))
