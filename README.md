@@ -123,6 +123,26 @@ also opens in other apps; fields Quartz does not know are kept when it saves. *N
   reloads the canvas. `sample-vault/Ideas.canvas` is an example. Limitation: an image used only on a canvas still shows
   as an unused attachment in the health report.
 
+## Embedding a database or a canvas in a note
+
+Put an embed on a line of its own and live preview draws the real thing inside the note (`sample-vault/Dashboard.md`):
+
+| Write | Shows |
+| --- | --- |
+| `![[Projects.base]]` | the database's active view; the table scrolls inside after 12 rows |
+| `![[Projects.base#Board]]` | the view named *Board* (the file's own active view is not changed) |
+| `![[Projects.base#Board\|500]]` | the same, with the scrolling part 500 px high (a board is 420 px by default) |
+| `![[Ideas.canvas]]` | the canvas, 400 px high, read-only: drag pans, Ctrl+wheel (or the wheel once it was clicked) zooms |
+| `![[Ideas.canvas\|600]]` | 600 px high |
+| `![[Ideas.canvas#Launch plan]]` | frames the group labelled *Launch plan* |
+
+A database embed is fully live (sorting, filter chips, cell editing, board drags, New row) and saves to the `.base` file
+and the notes like the full view; its header has an *Open* button (Ctrl+click: other pane). A canvas embed has *Edit* (turns
+on full editing in place), *Fit* and *Open*. Esc gives the keyboard back to the note. Putting the cursor on the line shows the
+markdown. Embeds are created when they scroll into sight, refresh when the files change, and share the load/save path
+(and the reload on a conflicting change) with the same file open in a tab or in the other pane. `[[` and `![[` completion
+offers `.base` and `.canvas` files. Limitation: the hover preview of such a link shows the name only.
+
 ## Graph view
 
 The notes of the vault as dots and the links between them as lines (`[[wikilinks]]`, embeds and markdown links to notes).

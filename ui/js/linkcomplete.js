@@ -54,6 +54,27 @@ export function acceptLink(view, from, to, text) {
   view.dispatch({ changes: { from, to, insert }, selection: { anchor: from + text.length + 2 }, userEvent: "input.complete" });
 }
 
+/** The databases and canvases whose name or path matches the typed text (the backend's list is of notes only). */
+function fileOptions(query) {
+  const q = query.trim().toLowerCase();
+  const out = [];
+  for (const [path, node] of state.files) {
+    if (node.kind !== "file" || node.virtual || !/\.(base|canvas)$/i.test(path)) continue;
+    const name = path.slice(path.lastIndexOf("/") + 1);
+    const at = q ? name.toLowerCase().indexOf(q) : 0;
+    if (at < 0 && !path.toLowerCase().includes(q)) continue;
+    out.push({ name, path, at: at < 0 ? 99 : at });
+  }
+  out.sort((a, b) => a.at - b.at || a.name.localeCompare(b.name));
+  return out.slice(0, 8).map((f, i) => ({
+    label: f.name,
+    detail: /\.base$/i.test(f.name) ? "Database" : "Canvas",
+    type: "link",
+    boost: -500 - i,
+    apply: (view, c, from, to) => acceptLink(view, from, to, f.name),
+  }));
+}
+
 async function noteOptions(context, ctx) {
   await sleep(40); // typing fast: only the last question is sent
   if (context.aborted) return null;
@@ -72,7 +93,8 @@ async function noteOptions(context, ctx) {
     apply: (view, c, from, to) => acceptLink(view, from, to, s.link),
   }));
   const typed = ctx.query.trim();
-  const exists = list.some((s) => s.link.toLowerCase() === typed.toLowerCase() || s.name.toLowerCase() === typed.toLowerCase() || s.path.toLowerCase() === typed.toLowerCase() + ".md");
+  const files = fileOptions(ctx.query);
+  const exists = files.some((o) => o.label.toLowerCase() === typed.toLowerCase()) || list.some((s) => s.link.toLowerCase() === typed.toLowerCase() || s.name.toLowerCase() === typed.toLowerCase() || s.path.toLowerCase() === typed.toLowerCase() + ".md");
   if (typed && !exists) {
     options.push({
       label: `Create note ‘${typed}’`,
@@ -86,6 +108,7 @@ async function noteOptions(context, ctx) {
       },
     });
   }
+  options.splice(options.findIndex((o) => o.type === "create") < 0 ? options.length : options.findIndex((o) => o.type === "create"), 0, ...files);
   if (!options.length) return null;
   return { from: ctx.from, options, filter: false };
 }

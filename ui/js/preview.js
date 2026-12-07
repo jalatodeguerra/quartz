@@ -13,7 +13,8 @@
 import {
   Decoration, ViewPlugin, StateField, StateEffect, EditorView, syntaxTree, foldedRanges,
 } from "../vendor/codemirror.js";
-import { parseWikiTarget, findNote, resolveImage, IMAGE_EXT } from "./notes.js";
+import { parseWikiTarget, findNote, findFile, resolveImage, IMAGE_EXT, EMBED_EXT } from "./notes.js";
+import { EmbedWidget } from "./embeds.js";
 import { scanTags, frontMatterEnd, inNonText } from "./tags.js";
 import {
   BulletWidget, RuleWidget, CheckboxWidget, CalloutIconWidget, FenceLabelWidget, ImageWidget, TableWidget, calloutKind,
@@ -284,7 +285,11 @@ function buildBlocks(state) {
 
   const imageWidget = (target, alt, from, to, width) => {
     const found = resolveImage(target);
-    const w = new ImageWidget(found ? found.url : "", alt, target.split("/").pop(), width || 0);
+    blockWidget(new ImageWidget(found ? found.url : "", alt, target.split("/").pop(), width || 0), from, to);
+  };
+
+  // A picture, database or canvas alone on its line replaces the line; otherwise it is shown under the text.
+  const blockWidget = (w, from, to) => {
     const line = doc.lineAt(from);
     // A picture alone on its line replaces the line; otherwise it is shown under the text.
     const alone = from === line.from + (line.text.length - line.text.trimStart().length) && doc.sliceString(from, to) === line.text.trim();
@@ -329,6 +334,11 @@ function buildBlocks(state) {
           if (IMAGE_EXT.test(page)) {
             const size = alias ? parseInt(doc.sliceString(alias.from, alias.to), 10) : NaN;
             imageWidget(page, "", ref.from, ref.to, Number.isFinite(size) ? size : 0);
+          } else if (EMBED_EXT.test(page)) {
+            const { heading } = parseWikiTarget(doc.sliceString(target.from, target.to));
+            const size = alias ? parseInt(doc.sliceString(alias.from, alias.to), 10) : NaN;
+            const hit = findFile(page);
+            blockWidget(new EmbedWidget(/\.canvas$/i.test(page) ? "canvas" : "base", hit, page, heading || "", Number.isFinite(size) && size > 0 ? size : 0), ref.from, ref.to);
           }
         }
         return false;
