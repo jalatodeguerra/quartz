@@ -22,7 +22,7 @@ import { livePreview, sourceLinks } from "./preview.js";
 import { codeStyle, previewProse, sourceProse } from "./highlight.js";
 import { theme, currentText, shownPath } from "./editor.js";
 import { gotoNote, followNode, localTarget } from "./links.js";
-import { parseWikiTarget, resolveImage, IMAGE_EXT } from "./notes.js";
+import { parseWikiTarget, resolveImage, findFile, IMAGE_EXT, EMBED_EXT } from "./notes.js";
 import { findHeading, findBlockLines, blockIdOf } from "./headings.js";
 
 const OPEN_MS = 400;
@@ -57,6 +57,8 @@ async function describe(node, level) {
     const raw = node.dataset.wiki;
     const { page, heading, block } = parseWikiTarget(raw);
     if (IMAGE_EXT.test(page)) return imageInfo(page, from);
+    // A database or canvas: its name and what it is (no live preview).
+    if (EMBED_EXT.test(page)) return { path: null, file: findFile(page, from) || "", label: page };
     let path = null;
     try {
       path = (await request("links.resolve", { target: raw, from })).path;
@@ -155,6 +157,17 @@ async function show(node, level, at) {
     img.addEventListener("error", () => { body.replaceChildren(el("div.hover-missing", {}, "Can't load this image.")); });
     img.src = info.image.url;
     body.append(img);
+    mount(pop, item, node, at);
+    return;
+  }
+  if (info.file !== undefined) {
+    const canvas = /\.canvas$/i.test(info.label);
+    const open = info.file ? () => { closeAll(); gotoNote(info.file); } : null;
+    const head = open
+      ? el("button.hover-title", { type: "button", title: "Open " + info.file, onclick: open }, el("span.hover-name", {}, fileTitle(info.file)), dirName(info.file) ? el("span.hover-dir", {}, dirName(info.file)) : null)
+      : el("span.hover-title.static", {}, info.label);
+    pop.append(el("div.hover-head", {}, head), el("div.hover-missing", {}, info.file ? (canvas ? "Canvas. Click to open it." : "Database. Click to open it.") : "There is no file " + info.label + "."));
+    if (!info.file) pop.classList.add("missing");
     mount(pop, item, node, at);
     return;
   }

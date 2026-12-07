@@ -124,3 +124,27 @@ export function resolveImage(target, notePath = state.active) {
   }
   return null;
 }
+
+export const EMBED_EXT = /\.(base|canvas)$/i;
+
+/**
+ * The path of the database or canvas a `![[Name.base]]` names: the path as written (from the vault root or the
+ * note's folder), else the file of that name anywhere in the vault (the one nearest the note first). Null when none.
+ */
+export function findFile(page, from = state.active) {
+  let t = page.trim().replace(/^\/+/, "");
+  if (!t) return null;
+  const here = dirName(from || "");
+  for (const rel of [normalize((here ? here + "/" : "") + t), normalize(t)]) {
+    const node = rel && state.files.get(rel);
+    if (node && node.kind === "file") return rel;
+  }
+  const lower = t.toLowerCase();
+  let best = null;
+  for (const [path, node] of state.files) {
+    if (node.kind !== "file" || node.virtual) continue;
+    const lp = path.toLowerCase();
+    if (lp === lower || lp.endsWith("/" + lower)) best = best ? better(best, path, here) : path;
+  }
+  return best;
+}

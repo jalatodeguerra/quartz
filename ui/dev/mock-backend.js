@@ -56,6 +56,7 @@ const SAMPLE = {
   "Projects/Quartz/Design.md": "---\nstatus: review\npriority: 2\ndue: 2026-12-10\nreviewed: false\n---\n# Design notes\n\nThe UI is a web page; the backend is written in Colibri.\n",
   "Projects/Garden notes.md": "---\nstatus: idea\npriority: 3\nreviewed: false\n---\n# Garden notes\n\nA place for small observations about the garden.\n",
   "Projects/Website refresh.md": "---\nstatus: done\npriority: 2\ndue: 2026-11-15\nreviewed: true\n---\n# Website refresh\n\nNew colours and a shorter front page. Shipped in November.\n",
+  "Dashboard.md": "# Dashboard\n\nA database and a canvas, live inside a note. Edit a cell, drag a card, or press Edit on the canvas.\n\n## Projects\n\n![[Projects.base#Board]]\n\n## Ideas\n\n![[Ideas.canvas]]\n\nUse `![[Projects.base]]` for the table, `![[Projects.base#Board|500]]` to pick a view and a height, and `![[Ideas.canvas#Launch plan]]` to frame one group.\n",
   "Ideas.canvas": JSON.stringify(IDEAS_CANVAS, null, 2) + "\n",
   "Projects/Projects.base": JSON.stringify(PROJECTS_BASE, null, 2) + "\n",
   "Projects/Quartz/Ideas.md": "# Ideas\n\n- Graph view\n- Canvas\n- Daily notes\n\nSome `inline code` and a [link](https://example.com).\n",

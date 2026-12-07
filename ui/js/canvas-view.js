@@ -55,7 +55,11 @@ function loadPreview(path) {
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
 /** One canvas view inside `container` (every pane of the split view has its own). Returns { show, hide, flush, destroy }. */
-export function createCanvasView(container, { paneIndex = () => state.focus } = {}) {
+export function createCanvasView(container, { paneIndex = () => state.focus, embed = false } = {}) {
+  // `embed`: the canvas lives inside a note. It starts read-only (pan, zoom, open a card's note); `setEditable(true)`
+  // gives the full editing, saved like the tab's view. The wheel zooms only with Ctrl unless the canvas has the focus.
+  let editable = !embed;
+  let group = "";
   let path = null;
   let doc = null; // the file's JSON object: nodes and edges are arrays inside it, everything else is kept as it is
   let mtime = 0;
@@ -109,6 +113,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus } = 
     ...swatches, el("span.cv-sep"), btn("duplicate", "Duplicate (Ctrl+D)", "copy"), btn("delete", "Delete (Del)", "trash"));
   container.replaceChildren(view, bar, zoomBar, seltools, msg);
   container.classList.add("canvas-view");
+  if (embed) container.classList.add("cv-embed");
 
   // ---- small helpers -----------------------------------------------------------------------------------------
 
@@ -222,7 +227,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus } = 
     view.style.backgroundSize = `${step}px ${step}px`;
     view.style.backgroundPosition = `${vp.x}px ${vp.y}px`;
     zoomLabel.textContent = Math.round(vp.z * 100) + "%";
-    if (path) viewports.set(path, { ...vp });
+    if (path && !embed) viewports.set(path, { ...vp });
     placeSeltools();
   }
 
@@ -252,7 +257,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus } = 
     applyViewport();
   }
 
-  const ro = new ResizeObserver(() => { if (needFit && shownNow()) fit(); placeSeltools(); });
+  const ro = new ResizeObserver(() => { if (needFit && shownNow()) { if (embed) fitGroup(group); else fit(); } placeSeltools(); });
   ro.observe(view);
 
   view.addEventListener("wheel", (e) => {
@@ -262,6 +267,8 @@ export function createCanvasView(container, { paneIndex = () => state.focus } = 
       zoomAt(Math.exp(-e.deltaY * 0.0025), e.clientX, e.clientY);
       return;
     }
+    // In a note the page keeps scrolling until the canvas was clicked.
+    if (embed && !view.contains(document.activeElement)) return;
     // A card with more text than fits scrolls itself first.
     const sc = e.target.closest && e.target.closest(".cv-scroll");
     if (sc && sc.scrollHeight > sc.clientHeight + 1 && ((e.deltaY < 0 && sc.scrollTop > 0) || (e.deltaY > 0 && sc.scrollTop + sc.clientHeight < sc.scrollHeight - 1))) return;
@@ -950,6 +957,16 @@ export function createCanvasView(container, { paneIndex = () => state.focus } = 
     if (e.button === 1 || (e.button === 0 && spaceDown)) { e.preventDefault(); startPan(e); return; }
     if (e.button !== 0) return;
     view.focus({ preventScroll: true });
+    if (!editable) {
+      // Read-only: drag pans, Ctrl+click on a note card opens the note.
+      const ne = t.closest(".cv-node");
+      const n = ne ? byId(ne.dataset.id) : null;
+      e.preventDefault();
+      if (n && n.type === "file" && (e.ctrlKey || e.metaKey) && t.closest(".cv-card")) return openNode(n, e);
+      if (t.closest(".cv-link-open")) return;
+      startPan(e, { clear: true });
+      return;
+    }
     const ne = t.closest(".cv-node");
     const n = ne ? byId(ne.dataset.id) : null;
     if (n) {
@@ -981,6 +998,12 @@ export function createCanvasView(container, { paneIndex = () => state.focus } = 
 
   view.addEventListener("dblclick", (e) => {
     if (!shownNow() || e.target.closest("textarea, input")) return;
+    if (!editable) {
+      const ne = e.target.closest(".cv-node");
+      const n = ne ? byId(ne.dataset.id) : null;
+      if (n && n.type === "file" && e.target.closest(".cv-card")) { e.preventDefault(); openNode(n, e); }
+      return;
+    }
     const t = e.target;
     const eg = t.closest(".cv-edge");
     if (eg) { e.preventDefault(); editEdgeLabel(edges().find((x) => x.id === eg.dataset.id)); return; }
@@ -998,7 +1021,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus } = 
   });
 
   view.addEventListener("contextmenu", (e) => {
-    if (!shownNow() || e.target.closest("textarea, input")) return;
+    if (!shownNow() || !editable || e.target.closest("textarea, input")) return;
     const ne = e.target.closest(".cv-node");
     const n = ne ? byId(ne.dataset.id) : null;
     const at = toWorld(e.clientX, e.clientY);
@@ -1021,7 +1044,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus } = 
 
   // Dragging a note or an image from the file tree (or a web address from elsewhere) onto the canvas.
   view.addEventListener("dragover", (e) => {
-    if (!shownNow() || !e.dataTransfer || ![...e.dataTransfer.types].some((t) => t === "text/plain" || t === "text/uri-list")) return;
+    if (!shownNow() || !editable || !e.dataTransfer || ![...e.dataTransfer.types].some((t) => t === "text/plain" || t === "text/uri-list")) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "move";
     view.classList.add("drop");
@@ -1029,7 +1052,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus } = 
   view.addEventListener("dragleave", (e) => { if (!view.contains(e.relatedTarget)) view.classList.remove("drop"); });
   view.addEventListener("drop", (e) => {
     view.classList.remove("drop");
-    if (!shownNow() || !e.dataTransfer) return;
+    if (!shownNow() || !editable || !e.dataTransfer) return;
     e.preventDefault();
     const text = (e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain") || "").trim();
     const at = toWorld(e.clientX, e.clientY);
@@ -1039,7 +1062,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus } = 
   });
 
   view.addEventListener("paste", (e) => {
-    if (!shownNow() || e.target.closest("textarea, input")) return;
+    if (!shownNow() || !editable || e.target.closest("textarea, input")) return;
     const text = ((e.clipboardData && e.clipboardData.getData("text/plain")) || "").trim();
     if (!text) return;
     e.preventDefault();
@@ -1054,6 +1077,17 @@ export function createCanvasView(container, { paneIndex = () => state.focus } = 
     if (e.target.closest("textarea, input")) return;
     const mod = e.ctrlKey || e.metaKey;
     const key = e.key;
+    if (!editable) {
+      // Only the keys that move the view.
+      if (mod) return;
+      if (key === "+" || key === "=") zoomAt(1.25);
+      else if (key === "-" || key === "_") zoomAt(0.8);
+      else if (key === "0" && !e.shiftKey) zoomTo(1);
+      else if (key === "!" || (key === "1" && e.shiftKey)) fit();
+      else return;
+      e.preventDefault();
+      return;
+    }
     if (key === " " && !mod) { spaceDown = true; view.classList.add("pan-ready"); e.preventDefault(); return; }
     let handled = true;
     if (mod && key.toLowerCase() === "z") (e.shiftKey ? redo : undo)();
@@ -1139,7 +1173,15 @@ export function createCanvasView(container, { paneIndex = () => state.focus } = 
     history.clear();
   }
 
-  async function showCanvas(rel) {
+  /** The group a `#label` in the embed names: the view fits it instead of the whole canvas. */
+  function fitGroup(label) {
+    const want = String(label || "").trim().toLowerCase();
+    const g = want && nodes().find((n) => n.type === "group" && String(n.label || "").trim().toLowerCase() === want);
+    fit(g ? [g] : nodes());
+  }
+
+  async function showCanvas(rel, opts = {}) {
+    group = opts.group || "";
     if (path === rel && doc) { renderAll(); return; }
     if (path && dirty) await save();
     await chain;
@@ -1151,10 +1193,10 @@ export function createCanvasView(container, { paneIndex = () => state.focus } = 
     if (!(await load()) || path !== rel || mine !== token) return;
     clearScene();
     renderAll();
-    const saved = viewports.get(rel);
-    if (saved) { vp = { ...saved }; needFit = false; applyViewport(); } else fit();
+    const saved = embed ? null : viewports.get(rel);
+    if (saved) { vp = { ...saved }; needFit = false; applyViewport(); } else if (embed) fitGroup(group); else fit();
     for (const n of nodes()) if (n.type === "file") fillNode(n, true);
-    view.focus({ preventScroll: true });
+    if (!embed) view.focus({ preventScroll: true });
   }
 
   function hideCanvas() {
@@ -1177,7 +1219,15 @@ export function createCanvasView(container, { paneIndex = () => state.focus } = 
     instances.delete(self);
   }
 
-  Object.assign(self, { show: showCanvas, hide: hideCanvas, destroy, flush: () => { if (dirty || saveTimer) return save(); return chain; } });
+  /** Embeds: switches between looking and editing. */
+  function setEditable(on) {
+    editable = !!on;
+    container.classList.toggle("cv-editing", editable);
+    if (!editable) { endEditing(true); clearSelection(); markSelection(); if (dirty) save(); }
+    placeSeltools();
+  }
+
+  Object.assign(self, { show: showCanvas, hide: hideCanvas, destroy, setEditable, fit: () => fit(), fitGroup: () => fitGroup(group), isEditable: () => editable, flush: () => { if (dirty || saveTimer) return save(); return chain; } });
   instances.add(self);
   return self;
 }

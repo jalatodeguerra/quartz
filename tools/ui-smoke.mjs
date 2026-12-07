@@ -3372,6 +3372,113 @@ try {
   await pdh.screenshot({ path: `${shots}/drag-handles.png` });
   await pdh.context().close();
 
+  // ---- embeds: ![[X.base]] and ![[X.canvas]] inside a note ----------------------------------------------------------
+  step = "embeds: a database embed shows the rows and edits a cell into the note's front matter";
+  const pem = await newPage("?vault=1");
+  await pem.waitForSelector('#left .tnode[data-path="Formatting.md"]');
+  await pem.locator('#left .tnode[data-path="Formatting.md"]').click();
+  await pem.waitForSelector(".cm-content");
+  const emSet = (t) => pem.evaluate(async (t) => { const v = (await import("/js/editor.js")).shownView(); v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: t }, selection: { anchor: t.length } }); }, t);
+  const emDoc = () => pem.evaluate(async () => (await import("/js/editor.js")).shownView().state.doc.toString());
+  await emSet("# Embeds\n\n![[Projects.base]]\n\nafter the table\n");
+  await pem.waitForSelector(".cm-embed-base .bv-table tbody tr");
+  await pem.waitForFunction(() => document.querySelectorAll(".cm-embed-base .bv-table tbody tr").length === 6);
+  check((await pem.locator(".cm-embed-base .bv-tab").allTextContents()).join() === "Table,Board", "compact view tabs");
+  check((await pem.locator(".cm-embed-base .bv-tab-add").count()) === 0, "no add-a-view button in an embed");
+  const emRow = pem.locator('.cm-embed-base tr[data-path="Projects/Overview.md"]');
+  await emRow.locator('td[data-col="status"]').click();
+  await pem.keyboard.press("Control+a");
+  await pem.keyboard.type("blocked");
+  check((await emDoc()).includes("blocked") === false, "typing in an embedded cell does not edit the note");
+  await pem.keyboard.press("Enter");
+  await pem.waitForFunction(() => window.__mock.text("Projects/Overview.md").includes("status: blocked"));
+  check((await emDoc()).endsWith("after the table\n"), "the note text is untouched");
+
+  step = "embeds: typing elsewhere in the note keeps the same embed DOM";
+  await pem.evaluate(() => { window.__embedNode = document.querySelector(".cm-embed-base"); });
+  await pem.keyboard.press("Escape"); // from the cell back to the note
+  await pem.waitForTimeout(100);
+  await pem.evaluate(async () => { const v = (await import("/js/editor.js")).shownView(); v.focus(); v.dispatch({ selection: { anchor: v.state.doc.length } }); });
+  await pem.keyboard.type(" and more words\nnew line [x](y)");
+  await pem.waitForTimeout(200);
+  check(await pem.evaluate(() => window.__embedNode.isConnected && window.__embedNode === document.querySelector(".cm-embed-base")), "the embed was not remounted");
+  check((await emDoc()).includes("and more words"), "the typing went into the note");
+
+  step = "embeds: Esc in the embed returns the focus to the note";
+  await pem.locator('.cm-embed-base tr[data-path="Projects/Overview.md"] td[data-col="priority"]').focus();
+  await pem.keyboard.press("Escape");
+  check(await pem.evaluate(() => document.activeElement.classList.contains("cm-content")), "focus is back in the editor");
+
+  step = "embeds: #Board picks the view; the cursor on the line shows the raw text";
+  await emSet("# Embeds\n\n![[Projects.base#Board|300]]\n\nafter\n");
+  await pem.waitForSelector(".cm-embed-base .bv-board");
+  check((await pem.locator('.cm-embed-base .bv-tab[aria-selected="true"]').textContent()).trim() === "Board", "the Board tab is the active one");
+  check(JSON.parse(await pem.evaluate(() => window.__mock.text("Projects/Projects.base"))).active_view === "Table", "the file's own active view is unchanged");
+  const bh = await pem.locator(".cm-embed-base .bv-scroll").evaluate((e) => e.getBoundingClientRect().height);
+  check(Math.abs(bh - 300) < 2, "|300 sets the board height: " + bh);
+  await pem.evaluate(async () => { const v = (await import("/js/editor.js")).shownView(); const l = v.state.doc.line(3); v.dispatch({ selection: { anchor: l.from + 2 } }); });
+  await pem.waitForFunction(() => [...document.querySelectorAll(".cm-line")].some((l) => l.textContent.includes("![[Projects.base#Board|300]]")));
+  await emSet("# Embeds\n\n![[Projects.base]]\n\nafter\n");
+  await pem.evaluate(async () => { const v = (await import("/js/editor.js")).shownView(); v.dispatch({ selection: { anchor: v.state.doc.length } }); });
+  await pem.waitForSelector(".cm-embed-base .bv-table");
+
+  step = "embeds: sorting inside the embed saves to the .base; Open opens it in a tab";
+  await pem.locator('.cm-embed-base th[data-col="due"] .bv-th').click();
+  await pem.waitForFunction(() => JSON.parse(window.__mock.text("Projects/Projects.base")).views[0].sort.some((s) => s.key === "due"));
+  await pem.locator(".cm-embed-base .bv-open").click();
+  await pem.waitForSelector('.tab.active[data-path="Projects/Projects.base"]');
+
+  step = "embeds: a canvas embed shows the cards, wheel scrolls the note until clicked, Ctrl+wheel zooms";
+  await pem.locator('.tab[data-path="Formatting.md"]').click();
+  await pem.waitForSelector(".cm-content");
+  await emSet("# Canvas\n\n" + "filler line\n\n".repeat(30) + "![[Ideas.canvas|300]]\n\nend\n");
+  await pem.evaluate(async () => { const v = (await import("/js/editor.js")).shownView(); v.dispatch({ selection: { anchor: 0 }, effects: (await import("/vendor/codemirror.js")).EditorView.scrollIntoView(v.state.doc.length - 3, { y: "center" }) }); });
+  await pem.waitForSelector(".cm-embed-canvas .cv-node");
+  await pem.waitForFunction(() => document.querySelectorAll(".cm-embed-canvas .cv-node").length === 7);
+  check(!(await pem.locator(".cm-embed-canvas .cv-bar:not(.cv-zoombar)").first().isVisible()), "no editing toolbar while read-only");
+  const cvT = () => pem.evaluate(() => getComputedStyle(document.querySelector(".cm-embed-canvas .cv-world")).transform);
+  const cvBox = await pem.locator(".cm-embed-canvas .cv-view").boundingBox();
+  await pem.mouse.move(cvBox.x + cvBox.width / 2, cvBox.y + cvBox.height / 2);
+  const t0 = await cvT();
+  const sc0 = await pem.evaluate(() => document.querySelector(".cm-scroller").scrollTop);
+  await pem.mouse.wheel(0, 120);
+  await pem.waitForTimeout(250);
+  check((await cvT()) === t0, "a plain wheel does not move the canvas");
+  check((await pem.evaluate(() => document.querySelector(".cm-scroller").scrollTop)) !== sc0, "a plain wheel scrolls the note");
+  await pem.keyboard.down("Control");
+  await pem.mouse.wheel(0, -200);
+  await pem.keyboard.up("Control");
+  await pem.waitForFunction((t) => getComputedStyle(document.querySelector(".cm-embed-canvas .cv-world")).transform !== t, t0);
+
+  step = "embeds: Edit turns on editing in place and saves like the full view";
+  await pem.locator(".cm-embed-canvas .cm-embed-btn", { hasText: "Edit" }).click();
+  await pem.waitForSelector(".cm-embed-canvas .cv-bar:not(.cv-zoombar)");
+  const t3b = (await pem.evaluate(() => JSON.parse(window.__mock.text("Ideas.canvas")).nodes.find((n) => n.id === "t3")));
+  const t3 = await pem.locator('.cm-embed-canvas .cv-node[data-id="t3"] .cv-card').boundingBox();
+  await pem.mouse.move(t3.x + t3.width / 2, t3.y + t3.height / 2);
+  await pem.mouse.down();
+  await pem.mouse.move(t3.x + t3.width / 2 + 60, t3.y + t3.height / 2 + 40, { steps: 6 });
+  await pem.mouse.up();
+  await pem.waitForFunction((b) => { const n = JSON.parse(window.__mock.text("Ideas.canvas")).nodes.find((x) => x.id === "t3"); return n.x !== b.x || n.y !== b.y; }, t3b);
+
+  step = "embeds: the same canvas in a tab picks up a save made in the embed";
+  await pem.evaluate(async () => { (await import("/js/tabs.js")).openFile("Ideas.canvas", 0); });
+  await pem.waitForSelector('.canvas-host:not(.cv-embed) .cv-node');
+  const movedX = (await pem.evaluate(() => JSON.parse(window.__mock.text("Ideas.canvas")).nodes.find((n) => n.id === "t3").x));
+  check(movedX !== t3b.x, "the saved file has the new position");
+  await pem.context().close();
+
+  step = "embeds: the sample Dashboard note shows both embeds; [[ completion offers .base and .canvas";
+  const pdb = await newPage("?vault=1");
+  await pdb.waitForSelector('#left .tnode[data-path="Dashboard.md"]');
+  await pdb.locator('#left .tnode[data-path="Dashboard.md"]').click();
+  await pdb.waitForSelector(".cm-embed-base .bv-board");
+  await pdb.waitForSelector(".cm-embed-canvas .cv-node");
+  await pdb.evaluate(async () => { const v = (await import("/js/editor.js")).shownView(); v.focus(); v.dispatch({ changes: { from: v.state.doc.length, insert: "\n![[Proj" }, selection: { anchor: v.state.doc.length + 8 } }); });
+  await pdb.keyboard.type("e");
+  await pdb.waitForSelector('.cm-tooltip-autocomplete li:has-text("Projects.base")');
+  await pdb.context().close();
+
   step = "selftest flow";
   const page2 = await newPage("?selftest");
   await page2.waitForFunction(() => window.__mock && window.__mock.selftest, null, { timeout: 15000 });

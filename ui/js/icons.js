@@ -42,6 +42,8 @@ const PATHS = {
   "split-right": '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>',
   "split-down": '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 12h18"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
+  external: '<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
+  pencil: '<path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16z"/><path d="m13.5 6.5 4 4"/>',
   minus: '<path d="M5 12h14"/>',
   health: '<path d="M3 12h4l2-5 4 10 2-5h6"/>',
   hash: '<path d="M5 9h15M4 15h15M10 3 8 21M16 3l-2 18"/>',

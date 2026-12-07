@@ -73,7 +73,10 @@ function formatTime(seconds) {
 const kindOf = (v) => (Array.isArray(v) ? "list" : typeof v === "boolean" ? "boolean" : typeof v === "number" ? "number" : "text");
 
 /** One database view inside `container`. Returns { show(path), hide(), destroy() }. */
-export function createBaseView(container, { paneIndex = () => state.focus } = {}) {
+export function createBaseView(container, { paneIndex = () => state.focus, embed = null } = {}) {
+  // `embed` ({ onOpen(e), onSize() }): the view lives inside a note. It shows one view of the file, picked here without
+  // changing the file's own active view, and has no menus to add, rename or delete views.
+  let localActive = null;
   let path = null;
   let view = null; // the .base file's content: { name?, folder, tag?, filters, columns, sort, widths? }
   let mtime = 0; // of the .base file, as we last read or wrote it
@@ -90,13 +93,15 @@ export function createBaseView(container, { paneIndex = () => state.focus } = {}
   let drag = null; // { kind: "card", path, from } or { kind: "col", value } while something is dragged on a board
   const self = {};
   /** The view on screen: an entry of `views`, or (a file without `views`) the file's own columns, sort and widths. */
-  const tab = () => (view.views && view.views.length ? view.views.find((t) => t.name === view.active_view) || view.views[0] : view);
+  const activeName = () => (embed && localActive ? localActive : view.active_view);
+  const tab = () => (view.views && view.views.length ? view.views.find((t) => t.name === activeName()) || view.views[0] : view);
   const isBoard = () => !!view && tab().type === "board";
   const titleEl = el("span.bv-title");
   const countEl = el("span.bv-count");
   const filterBar = el("div.bv-filters");
   const columnsBtn = el("button.bv-btn", { type: "button", "aria-haspopup": "dialog", onclick: (e) => (isBoard() ? openBoardSettings(e.currentTarget) : openColumns(e.currentTarget)) }, el("span.bv-btn-ic"), el("span.bv-btn-label"));
-  const head = el("div.bv-head", {}, el("span.bv-ic", { html: icon("table", 16) }), titleEl, countEl, el("span.bv-spacer"), columnsBtn);
+  const openBtn = embed ? el("button.bv-btn.bv-open", { type: "button", title: "Open the database in a tab (Ctrl+click: other pane)", onclick: (e) => embed.onOpen(e) }, el("span", { html: icon("external", 14) }), "Open") : null;
+  const head = el("div.bv-head", {}, el("span.bv-ic", { html: icon("table", 16) }), titleEl, countEl, el("span.bv-spacer"), columnsBtn, openBtn);
   const tabsBar = el("div.bv-tabs", { role: "tablist", "aria-label": "Views" });
   const scroll = el("div.bv-scroll");
   const newBtn = el("button.bv-new", { type: "button", onclick: () => newRow() }, el("span", { html: icon("plus", 14, "", 2) }), el("span.bv-new-label", {}, "New row"));
@@ -121,6 +126,11 @@ export function createBaseView(container, { paneIndex = () => state.focus } = {}
         if (t.type === "board") { t.group_by = t.group_by || ""; t.card_fields = t.card_fields || []; t.columns_order = t.columns_order || []; }
       }
       if (view.views && view.views.length && !view.views.some((t) => t.name === view.active_view)) view.active_view = view.views[0].name;
+      if (embed && view.views && view.views.length && !view.views.some((t) => t.name === localActive)) {
+        const want = String(embed.view || "").toLowerCase();
+        const hit = view.views.find((t) => t.name.toLowerCase() === want);
+        localActive = hit ? hit.name : null;
+      }
       mtime = res.mtime;
       msg.hidden = true;
       return true;
@@ -240,6 +250,7 @@ export function createBaseView(container, { paneIndex = () => state.focus } = {}
     hint.textContent = data && data.problems && data.problems.length ? data.problems.join(" · ") : "";
     scroll.scrollTop = top;
     scroll.scrollLeft = left;
+    if (embed && embed.onSize) embed.onSize();
   }
 
   function renderFilters() {
@@ -483,12 +494,12 @@ export function createBaseView(container, { paneIndex = () => state.focus } = {}
     tabsBar.replaceChildren(
       ...list.map((t) => {
         const active = view.views && view.views.length ? t === cur : true;
-        const b = el("button.bv-tab", { type: "button", role: "tab", "aria-selected": String(active), "data-view": t.name, title: "Right click to rename or delete", onclick: () => switchTo(t.name) },
+        const b = el("button.bv-tab", { type: "button", role: "tab", "aria-selected": String(active), "data-view": t.name, title: embed ? t.name : "Right click to rename or delete", onclick: () => switchTo(t.name) },
           el("span", { html: icon(t.type === "board" ? "board" : "table", 13) }), el("span.bv-tab-name", {}, t.name));
-        b.addEventListener("contextmenu", (e) => tabMenu(e, t));
+        if (!embed) b.addEventListener("contextmenu", (e) => tabMenu(e, t));
         return b;
       }),
-      el("button.bv-tab-add", { type: "button", title: "Add a view", "aria-label": "Add a view", "aria-haspopup": "menu", onclick: (e) => addMenu(e.currentTarget), html: icon("plus", 14, "", 2) }));
+      ...(embed ? [] : [el("button.bv-tab-add", { type: "button", title: "Add a view", "aria-label": "Add a view", "aria-haspopup": "menu", onclick: (e) => addMenu(e.currentTarget), html: icon("plus", 14, "", 2) })]));
   }
 
   /** The file's own columns, sort and widths become its first view (the `views` form is written only from now on). */
@@ -509,10 +520,9 @@ export function createBaseView(container, { paneIndex = () => state.focus } = {}
   }
 
   function switchTo(name) {
-    if (!view.views || !view.views.length || view.active_view === name) return;
+    if (!view.views || !view.views.length || activeName() === name) return;
     closePopover();
-    view.active_view = name;
-    saveSoon();
+    if (embed) localActive = name; else { view.active_view = name; saveSoon(); }
     render();
     refresh();
   }
