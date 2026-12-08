@@ -488,23 +488,27 @@ test "console errors carry the line and column of the entry, their kind and a on
     assert_eq(a.line, 2)
     assert(a.column > 0, "column {a.column}")
     assert_eq(a.error_kind, "check")
-    assert(a.error.contains("line 2, column"), a.error)
+    // The rendered text is the engine's own: its place is the entry's (line 2), with the snippet and the Help.
+    assert(a.error.contains("<repl>:2:{a.column}"), a.error)
+    assert(a.error.contains("let y: int = \"no\"") && a.error.contains("Help:"), a.error)
     assert(!a.message.contains("\n") && a.message.contains("int"), a.message)
     // A syntax error.
     let b = eval(r, 2, "let = 3")
     assert(!b.good)
     assert_eq(b.error_kind, "syntax")
     assert_eq(b.line, 1)
+    assert(b.error.contains("<repl>:1:"), b.error)
     // Blank lines before the error count.
     let b2 = eval(r, 5, "\n\nprint(nothing_here)")
     assert_eq(b2.line, 3)
-    assert(b2.error.contains("nothing_here") && b2.error.contains("line 3"), b2.error)
+    assert(b2.error.contains("<repl>:3:") && b2.error.contains("print(nothing_here)"), b2.error)
     // A panic in the entry names its line.
     let c = eval(r, 3, "let xs: List[int] = []\nxs[4]")
     assert(!c.good)
     assert_eq(c.error_kind, "runtime")
     assert_eq(c.line, 2)
     assert(c.message.len() > 0)
+    assert(c.error.contains("<repl>:2:") || c.error.contains("line 2"), c.error)
     // A good entry has none of it.
     let d = eval(r, 4, "1 + 1")
     assert(d.good)

@@ -259,13 +259,18 @@ async function livePreview() {
   // The cursor is at the top, so the table and the picture further down are drawn as widgets. Scroll
   // to them: the editor only builds what is on screen.
   const scroller = $(".cm-scroller");
+  // The syntax tree is parsed in the background in time slices, so on a busy machine a pass over the
+  // note can come before the parser has reached the widget's line: keep passing until a deadline.
   const find = async (selector, what) => {
-    for (const top of [0, 600, 1200, 1800, 2400, 3000]) {
-      scroller.scrollTop = top;
-      await sleep(150);
-      const node = $(selector);
-      if (node) return node;
-    }
+    const deadline = Date.now() + 8000;
+    do {
+      for (const top of [0, 600, 1200, 1800, 2400, 3000]) {
+        scroller.scrollTop = top;
+        await sleep(150);
+        const node = $(selector);
+        if (node) return node;
+      }
+    } while (Date.now() < deadline);
     throw new Error(`${what} did not show up in Formatting.md`);
   };
   const callout = await find(".cm-callout .cm-callout-icon svg", "a callout");
