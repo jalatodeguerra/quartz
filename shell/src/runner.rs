@@ -386,14 +386,8 @@ impl Outcome {
             colibri::ReplErrorKind::Cancelled => "cancelled",
             _ => "error",
         };
-        // The rendered text points into the session's own program (its `<repl>:3:14` is not a place in the
-        // entry), so an error with a place in the entry is told with that place instead.
-        let error = match (e.span(), e.message()) {
-            (Some((line, column)), message) if !message.is_empty() => {
-                format!("{message} (line {line}, column {column})")
-            }
-            _ => e.rendered().trim_end().to_string(),
-        };
+        // The rendered text (snippet, caret, Help hints) points at the entry's own line and column.
+        let error = e.rendered().trim_end().to_string();
         Outcome {
             ok: false,
             error,
