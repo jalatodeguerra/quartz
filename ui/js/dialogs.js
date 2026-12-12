@@ -9,7 +9,7 @@ import { folderList } from "./state.js";
  * ".md" extension stays out of the selection). `submit(name)` may throw: the message is shown in the
  * dialog and it stays open. Enter applies, Esc cancels.
  */
-export function openRename({ title, value, selectEnd = value.length, submit }) {
+export function openRename({ title, value, selectEnd = value.length, submit, submitUnchanged = false, label = "Name", confirmLabel }) {
   openModal("rename", { top: true }, (close) => {
     const input = el("input", { id: "ren-input", value, "data-autofocus": "1", autocomplete: "off", spellcheck: "false", "aria-label": "Name" });
     const err = el("div.dlg-err", { role: "alert", hidden: true });
@@ -17,7 +17,7 @@ export function openRename({ title, value, selectEnd = value.length, submit }) {
     async function apply() {
       if (busy) return;
       const name = input.value.trim();
-      if (!name || name === value) {
+      if (!name || (name === value && !submitUnchanged)) {
         if (!name) { err.textContent = "The name can't be empty."; err.hidden = false; return; }
         return close();
       }
@@ -38,12 +38,12 @@ export function openRename({ title, value, selectEnd = value.length, submit }) {
     queueMicrotask(() => { input.focus(); input.setSelectionRange(0, selectEnd); });
     return el("div.dialog.small", { role: "dialog", "aria-label": title },
       el("h2.dlg-title", {}, title),
-      el("label.dlg-label", { for: "ren-input" }, "Name"),
+      el("label.dlg-label", { for: "ren-input" }, label),
       input,
       err,
       el("div.dlg-actions", {},
         el("button.btn.sm", { onclick: close }, "Cancel"),
-        el("button.btn.sm.primary", { id: "ren-save", onclick: apply }, "Save")));
+        el("button.btn.sm.primary", { id: "ren-save", onclick: apply }, confirmLabel || "Save")));
   });
 }
 

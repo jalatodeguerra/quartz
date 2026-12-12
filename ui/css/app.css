@@ -930,3 +930,10 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; border-radius
 input[type="range"]:focus-visible { outline: none; }
 input[type="range"]:focus-visible::-webkit-slider-thumb { outline: 2px solid var(--acc); outline-offset: 2px; }
 input[type="range"]:disabled { opacity: 0.5; cursor: default; }
+/* Submenus (Move to ›) and their headings */
+.menu.submenu { max-height: min(420px, calc(100vh - 8px)); overflow-y: auto; z-index: 42; }
+.mi.has-sub.open { background: var(--acc-soft); }
+.mi .mi-arrow { font-size: 15px; line-height: 1; }
+.mi .mi-label { overflow: hidden; text-overflow: ellipsis; }
+.menu-heading { padding: 6px 10px 2px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.menu.submenu > * { flex-shrink: 0; }

@@ -21,6 +21,9 @@
 //    rectangles, ellipses and diamonds are text cards with `quartz.shape`. Drawings select, move, copy, delete and undo like cards.
 //  - Minimap (M), zoom to fit / selection / 100% (Shift+1 / 2 / 0), presentation of the groups as slides, export as PNG and SVG
 //    (canvas-export.js; saved through file.save_as) and "Convert to note" for a text card.
+//  - New note (N, the context menu, the + menu): asks for a name, creates the note next to the canvas and drops its card where the
+//    pointer is, ready to type in. A file card's menu has "Move to" (a submenu of folders); the backend keeps the cards of every
+//    canvas pointing at files that are moved or renamed (canvasrefs.colibri).
 //  - Everything that changes the canvas goes through history (Ctrl+Z / Ctrl+Shift+Z) and a debounced save (canvas.write with
 //    base_mtime). Fields the view does not know are kept: the cards and edges are the very objects read from the file.
 import { request, onEvent, vaultUrl } from "./backend.js";
@@ -39,6 +42,8 @@ import * as L from "./canvas-layout.js";
 import { renderMarkdown, stripFrontMatter } from "./canvas-md.js";
 import * as M from "./canvas-model.js";
 import * as X from "./canvas-export.js";
+import { moveToItem, validateName } from "./fileops.js";
+import { openRename } from "./dialogs.js";
 
 const SAVE_DELAY_MS = 800;
 const MIN_ZOOM = 0.1;
@@ -70,6 +75,12 @@ export function flushCanvases() {
 }
 
 /** The canvas that shows in the focused pane (for the palette), or null. */
+/** A rename or move: the open canvases point their file cards at the new places right away (`map` gives the new path of a path, or
+ *  the same one). The backend rewrites the canvas files the same way and the views reload them quietly when that arrives. */
+export function remapCanvases(map) {
+  for (const c of instances) c.remapFiles(map);
+}
+
 export function activeCanvas() {
   for (const c of instances) if (c.isActive()) return c;
   return null;
@@ -1111,6 +1122,35 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     return addNode({ type: "file", file: p, ...size }, { at });
   }
 
+  /** Asks for a name, makes the note (in the canvas's note folder, by default the canvas's own folder), puts it on the canvas as a
+   *  note card at `at` and opens it for typing there. */
+  function newNoteCard(at) {
+    const target = at || viewCenter();
+    const mine = path;
+    openRename({
+      title: "New note on the canvas",
+      value: "Untitled",
+      submitUnchanged: true,
+      confirmLabel: "Create",
+      submit: async (name) => {
+        const bad = validateName(name);
+        if (bad) throw new Error(bad);
+        const q = quartzOf();
+        const folder = typeof q.noteFolder === "string" ? q.noteFolder : dirName(mine || "");
+        const res = await request("note.create", { folder, name, text: "" });
+        setTree(res.tree);
+        if (path !== mine || !doc) return;
+        const n = addFile(res.path, target);
+        if (!n) return;
+        selectNodes([n.id]);
+        // The live editor mounts on the next frames: start typing in it once it is there.
+        let tries = 0;
+        const tryLive = () => { const cur = byIdSafe(n.id); if (!cur || path !== mine) return; if (!activateLive(cur) && ++tries < 20) setTimeout(tryLive, 50); };
+        setTimeout(tryLive, 50);
+      },
+    });
+  }
+
   function addGraph(p, at) {
     if (!state.files.has(p)) return null;
     return addNode({ type: "file", file: p, width: 380, height: 320, quartz: { kind: "graph", depth: 1 } }, { at });
@@ -1130,7 +1170,8 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   function addMenuItems(at) {
     return [
       { label: "Text card", run: () => addText(at) },
-      { label: "Note…", run: () => pickAndAdd("note", at) },
+      { label: "New note…", keys: "N", run: () => newNoteCard(at) },
+      { label: "Existing note…", run: () => pickAndAdd("note", at) },
       { label: "Database…", run: () => pickAndAdd("base", at) },
       { label: "Local graph of a note…", run: () => pickAndAdd("graph", at) },
       { label: "Canvas…", run: () => pickAndAdd("canvas", at) },
@@ -2010,6 +2051,10 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     }
   });
 
+  let lastPointer = null; // where the pointer last was over the canvas (world coordinates), for N
+  view.addEventListener("pointermove", (e) => { if (doc) lastPointer = toWorld(e.clientX, e.clientY); });
+  view.addEventListener("pointerleave", () => { lastPointer = null; });
+
   view.addEventListener("contextmenu", (e) => {
     if (!shownNow() || !editable || e.target.closest("textarea, input, .cv-live:not([inert])")) return;
     const ne = e.target.closest(".cv-node");
@@ -2027,6 +2072,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
       if (n.type === "file" && liveKind(n) && nodeEls.get(n.id).classList.contains("has-live")) items.push({ label: liveKind(n) === "note" ? "Edit here" : "Use here", run: () => activateLive(n) });
       if (n.type === "file" && isGraph(n)) for (const d of [1, 2, 3]) items.push({ label: "Graph depth " + d, run: () => { change(() => { n.quartz = { ...n.quartz, depth: d }; }); const cur = byId(n.id); if (cur) fillNode(cur, true); } });
       if (n.type === "file" && state.split) items.push({ label: "Open in other pane", run: () => openNode(n, { ctrlKey: true }) });
+      if (n.type === "file" && typeof n.file === "string" && state.files.has(n.file)) items.push(moveToItem(n.file));
       if (n.type !== "file") items.push({ label: n.type === "group" ? "Rename group" : n.type === "link" ? "Edit address" : "Edit", run: () => editNode(n) });
       if (n.type === "text") items.push({ label: "Convert to note", run: () => convertToNote(n) });
       if (n.type === "group") items.push({ label: "Move earlier in the presentation", run: () => moveSlide(n, -1) }, { label: "Move later in the presentation", run: () => moveSlide(n, 1) });
@@ -2035,7 +2081,8 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     } else {
       items.push(
         { label: "New text card", run: () => addText(at) },
-        { label: "Add note…", run: () => pickAndAdd("note", at) },
+        { label: "New note…", keys: "N", run: () => newNoteCard(at) },
+        { label: "Add existing note…", run: () => pickAndAdd("note", at) },
         { label: "Add database…", run: () => pickAndAdd("base", at) },
         { label: "Add local graph…", run: () => pickAndAdd("graph", at) },
         { label: "Add canvas…", run: () => pickAndAdd("canvas", at) },
@@ -2126,6 +2173,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     else if (e.shiftKey && e.code === "Digit1") fit();
     else if (e.shiftKey && e.code === "Digit2") fitSelection();
     else if ((key === "g" || key === "G") && !e.altKey && !e.shiftKey) setSnap(!snapOn());
+    else if ((key === "n" || key === "N") && !e.altKey && !e.shiftKey && editable) newNoteCard(lastPointer || viewCenter());
     else if ((key === "m" || key === "M") && !e.altKey && !e.shiftKey) setMini(!miniOn);
     else if (TOOL_KEYS[key.toLowerCase()] && !e.altKey && !e.shiftKey) setTool(TOOL_KEYS[key.toLowerCase()]);
     else if (key.startsWith("Arrow") && (sel.size || selEdges.size)) {
@@ -2554,7 +2602,12 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     placeSeltools();
   }
 
-  Object.assign(self, { show: showCanvas, hide: hideCanvas, destroy, setEditable, fit: () => fit(), fitGroup: () => fitGroup(group), isEditable: () => editable, flush: () => { if (dirty || saveTimer) return save(); return chain; },
+  function remapFiles(map) {
+    if (!doc) return;
+    for (const n of nodes()) if (n.type === "file" && typeof n.file === "string") { const to = map(n.file); if (to !== n.file) n.file = to; }
+  }
+
+  Object.assign(self, { remapFiles, show: showCanvas, hide: hideCanvas, destroy, setEditable, fit: () => fit(), fitGroup: () => fitGroup(group), isEditable: () => editable, flush: () => { if (dirty || saveTimer) return save(); return chain; },
     isActive: () => !embed && shownNow() && !container.hidden && container.offsetParent !== null && paneIndex() === state.focus,
     present: startPresent, exportAs, setMinimap: setMini, fitSelection,
     status: () => ({ tool, minimap: miniOn, presenting: !!pres, slide: pres ? pres.i : -1 }) });

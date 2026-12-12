@@ -23,9 +23,9 @@
 //                                           file changed since `base_mtime` (nothing is written)
 //   note.create {folder, name?, text?}   -> {path, mtime, tree}   (`.md` added, `name N.md` if taken)
 //   folder.create {parent, name?}        -> {path, tree}
-//   entry.rename {path, new_name, update_links?} -> {path, tree, updated, link_errors}
+//   entry.rename {path, new_name, update_links?} -> {path, tree, updated, link_errors, canvases}
 //                                           (a note keeps its `.md`)
-//   entry.move {path, to_folder, update_links?}  -> {path, tree, updated, link_errors}
+//   entry.move {path, to_folder, update_links?}  -> {path, tree, updated, link_errors, canvases}
 //       `update_links` (bool, default false; the page passes the setting `update_links_on_rename`):
 //       every note that links to the renamed or moved note (or to a note inside the renamed or moved
 //       folder) gets its links rewritten (alias, `#heading` and the `!` of an embed are kept; a
@@ -35,6 +35,9 @@
 //       not be written. The page is told with `note.changed {path, text, mtime}` for each of them
 //       (they are the app's own writes, so the watcher does not report them again), which also
 //       reloads such notes where they are open. The page saves its unsaved notes first.
+//       Whatever `update_links` says, the file cards of every canvas that pointed at the entry (or at
+//       a file under the folder) follow it; `canvases` lists the canvases that were rewritten (also
+//       told with `note.changed`). The page saves its open canvases first.
 //   entry.trash {path}                   -> {tree}         (moved to `<vault>/.trash/<path>`)
 //   entry.reveal {path}                  -> null           (shows it in the system's file manager)
 //   app.open_url {url}                   -> null           (http, https or mailto only: the system's browser)
@@ -267,6 +270,7 @@
 //                                        (empty text clears it); app.open {script, path} to open a note
 import base
 import base64
+import canvasrefs
 import capture
 import changes
 import config
@@ -675,6 +679,34 @@ fn relink(
         out.updated.push(r.path)
     }
     links_changed(app)
+    return out
+}
+
+/// After a rename or move: the file cards of every canvas that pointed at or under `from` point at
+/// `to` (canvasrefs.colibri). Canvases are rewritten on disk as the app's own writes, and the page
+/// hears of each one (`note.changed`) so an open canvas reloads. Returns the canvases that changed.
+fn recanvas(app: App, v: vault.Vault, from: str, to: str) -> List[str] {
+    let out: List[str] = []
+    if from == to {
+        return out
+    }
+    let root = path.from_native(v.path)
+    for rel in canvasrefs.list_canvases(root) {
+        let full = path.join(root, rel)
+        let text = fs.read(full) or continue
+        let doc = canvas_parse(text) or continue
+        let next = canvasrefs.relink_doc(doc, from, to) or continue
+        let body = json.pretty(next) or continue
+        let new_text = body + "\n"
+        fsutil.write_atomic(full, new_text) or |e| {
+            print("cannot update the cards of the canvas `{rel}`: {e}")
+            continue
+        }
+        let info = fs.stat_follow(full) or continue
+        changes.remember(app.writes, rel, info.modified)
+        push_note_changed(app, rel, some(new_text), info.modified)
+        out.push(rel)
+    }
     return out
 }
 
@@ -2223,6 +2255,7 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         let to = fileops.rename(v, rel, str_param(params, "new_name")?)?
         moved(app, v, rel, to)
         let r = relink(app, v, rel, to, before, update)
+        let canvases = recanvas(app, v, rel, to)
         fire_moves(app, rel, to, before)
         return with_tree(
             app,
@@ -2231,6 +2264,7 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
                 ("path", json.Value.str(to)),
                 ("updated", paths_value(r.updated)),
                 ("link_errors", paths_value(r.failed)),
+                ("canvases", paths_value(canvases)),
             ],
         )
     } else if method == "entry.move" {
@@ -2242,6 +2276,7 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
         let to = fileops.move_to(v, rel, opt_str_param(params, "to_folder")? or "")?
         moved(app, v, rel, to)
         let r = relink(app, v, rel, to, before, update)
+        let canvases = recanvas(app, v, rel, to)
         fire_moves(app, rel, to, before)
         return with_tree(
             app,
@@ -2250,6 +2285,7 @@ fn route(app: App, method: str, params: json.Value) -> Result[json.Value] {
                 ("path", json.Value.str(to)),
                 ("updated", paths_value(r.updated)),
                 ("link_errors", paths_value(r.failed)),
+                ("canvases", paths_value(canvases)),
             ],
         )
     } else if method == "entry.trash" {
