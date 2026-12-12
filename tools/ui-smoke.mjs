@@ -305,21 +305,21 @@ try {
   step = "context menus";
   await row("Welcome.md").click({ button: "right" });
   await p3.waitForSelector(".menu");
-  check(JSON.stringify(await menuItems()) === JSON.stringify(["Open in new tab", "Rename…", "Move to…", "Reveal in File Explorer", "Delete"]), "file menu items: " + JSON.stringify(await menuItems()));
+  check(JSON.stringify(await menuItems()) === JSON.stringify(["Open in new tab", "Rename…", "Move to", "Reveal in File Explorer", "Delete"]), "file menu items: " + JSON.stringify(await menuItems()));
   await p3.screenshot({ path: `${shots}/context-file.png` });
   await p3.keyboard.press("ArrowDown");
   check((await p3.evaluate(() => document.activeElement.textContent)).startsWith("Open in new tab"), "ArrowDown focuses the first item");
   await p3.keyboard.press("Escape");
   check((await p3.locator(".menu").count()) === 0, "Esc closes the menu");
   await p3.locator('#left .tnode.folder[data-path="Daily"]').click({ button: "right" });
-  check(JSON.stringify(await menuItems()) === JSON.stringify(["New note", "New database", "New canvas", "New folder", "Rename…", "Move to…", "Reveal in File Explorer", "Delete"]), "folder menu items: " + JSON.stringify(await menuItems()));
+  check(JSON.stringify(await menuItems()) === JSON.stringify(["New note", "New database", "New canvas", "New folder", "Rename…", "Move to", "Reveal in File Explorer", "Delete"]), "folder menu items: " + JSON.stringify(await menuItems()));
   await p3.mouse.click(700, 500); // outside click closes
   check((await p3.locator(".menu").count()) === 0, "outside click closes the menu");
   await p3.locator("#left .tree").click({ button: "right", position: { x: 100, y: 600 } });
   check(JSON.stringify(await menuItems()) === JSON.stringify(["New note", "New database", "New canvas", "New folder"]), "empty area menu items: " + JSON.stringify(await menuItems()));
   await p3.keyboard.press("Escape");
   await tab("Welcome.md").click({ button: "right" });
-  check(JSON.stringify(await menuItems()) === JSON.stringify(["Close", "Close others", "Close tabs to the right", "Split right", "Split down", "Move to other pane", "Close pane", "Copy path", "Reveal in File Explorer"]), "tab menu items: " + JSON.stringify(await menuItems()));
+  check(JSON.stringify(await menuItems()) === JSON.stringify(["Close", "Close others", "Close tabs to the right", "Split right", "Split down", "Move to other pane", "Close pane", "Move to", "Copy path", "Reveal in File Explorer"]), "tab menu items: " + JSON.stringify(await menuItems()));
   await p3.screenshot({ path: `${shots}/context-tab.png` });
   await p3.locator('.menu [role="menuitem"]', { hasText: "Reveal in File Explorer" }).click();
   check((await mock(() => window.__mock.calls.filter((c) => c.method === "entry.reveal").map((c) => c.params.path))).includes("Welcome.md"), "entry.reveal called for the tab's path");
@@ -404,9 +404,34 @@ try {
   await row("Daily/Inbox.md").dragTo(p3.locator("#left .tree"), { targetPosition: { x: 100, y: 650 } });
   await row("Inbox.md").waitFor();
 
+  step = "move to submenu";
+  await row("Inbox.md").click({ button: "right" });
+  await p3.locator('.menu [role="menuitem"]', { hasText: "Move to" }).hover();
+  await p3.waitForSelector(".menu.submenu");
+  const subItems = await p3.locator('.menu.submenu [role="menuitem"]').allInnerTexts();
+  check(subItems[0].trim() === "Vault root" && subItems.some((t) => t.trim() === "Daily") && subItems.some((t) => t.trim() === "Quartz") && subItems[subItems.length - 1].trim() === "Choose folder…", "the submenu lists the root, the folders and the picker: " + JSON.stringify(subItems));
+  check(await p3.locator('.menu.submenu [role="menuitem"]', { hasText: "Vault root" }).isDisabled(), "the folder it is in is greyed out");
+  await p3.locator('.menu.submenu [role="menuitem"]', { hasText: "Daily" }).click();
+  await row("Daily/Inbox.md").waitFor();
+  check((await p3.locator(".menu").count()) === 0, "the menus closed");
+  // Keyboard: Right opens the submenu, Left goes back, Esc closes.
+  await row("Daily/Inbox.md").click({ button: "right" });
+  for (let i = 0; i < 3; i++) await p3.keyboard.press("ArrowDown");
+  check((await p3.evaluate(() => document.activeElement.textContent)).startsWith("Move to"), "Move to has the focus");
+  await p3.keyboard.press("ArrowRight");
+  await p3.waitForSelector(".menu.submenu");
+  check(await p3.evaluate(() => !!document.activeElement.closest(".menu.submenu")), "Right moved the focus into the submenu");
+  await p3.keyboard.press("ArrowLeft");
+  check((await p3.locator(".menu.submenu").count()) === 0 && (await p3.locator(".menu").count()) === 1, "Left closed only the submenu");
+  await p3.keyboard.press("Escape");
+  check((await p3.locator(".menu").count()) === 0, "Esc closed the menu");
+  await row("Daily/Inbox.md").dragTo(p3.locator("#left .tree"), { targetPosition: { x: 100, y: 650 } });
+  await row("Inbox.md").waitFor();
+
   step = "move to dialog";
   await row("Inbox.md").click({ button: "right" });
-  await p3.locator('.menu [role="menuitem"]', { hasText: "Move to…" }).click();
+  await p3.locator('.menu [role="menuitem"]', { hasText: "Move to" }).hover();
+  await p3.locator('.menu.submenu [role="menuitem"]', { hasText: "Choose folder…" }).click();
   await p3.waitForSelector('.dialog[aria-label^="Move"]');
   check((await p3.locator('.dialog [role="option"]').count()) >= 4, "folder picker lists the folders");
   await p3.keyboard.type("quartz");
@@ -3644,6 +3669,44 @@ try {
   await pc2.keyboard.press("Control+z");
   await pc2.waitForFunction(() => JSON.parse(window.__mock.text("Style.canvas")).nodes.find((n) => n.id === "a").type === "text");
   check((await pc2.evaluate(() => window.__mock.files.has("Alpha.md"))) && (await c2()).nodes.find((n) => n.id === "a").text === "Alpha", "one undo gives the text card back and the note stays");
+
+  step = "canvas 2: N makes a new note card where the pointer is";
+  const c2_before = (await c2()).nodes.length;
+  const c2_view = await boxOf(pc2.locator(".cv-view"));
+  await pc2.mouse.move(c2_view.x + c2_view.width - 120, c2_view.y + c2_view.height - 120);
+  await pc2.keyboard.press("n");
+  await pc2.waitForSelector('.dialog[aria-label="New note on the canvas"]');
+  await pc2.keyboard.type("Fresh idea");
+  await pc2.keyboard.press("Enter");
+  await pc2.waitForFunction(() => JSON.parse(window.__mock.text("Style.canvas")).nodes.some((n) => n.file === "Fresh idea.md"));
+  check((await c2()).nodes.length === c2_before + 1 && (await pc2.evaluate(() => window.__mock.files.has("Fresh idea.md"))), "the note and its card were made");
+  await pc2.waitForSelector('#left .tnode[data-path="Fresh idea.md"]');
+  await pc2.keyboard.press("Escape");
+
+  step = "canvas 2: the context menu's New note… asks for a name and adds the card";
+  await pc2.locator(".cv-view").click({ button: "right", position: { x: c2_view.width - 40, y: Math.round(c2_view.height / 2) } });
+  await pc2.getByRole("menuitem", { name: /^New note…/ }).click();
+  await pc2.waitForSelector('.dialog[aria-label="New note on the canvas"]');
+  await pc2.keyboard.press("Enter"); // the suggested name is fine
+  await pc2.waitForFunction(() => JSON.parse(window.__mock.text("Style.canvas")).nodes.some((n) => n.file === "Untitled.md"));
+
+  step = "canvas 2: a card's Move to moves the note and the card keeps showing it";
+  const freshId = (await c2()).nodes.find((n) => n.file === "Fresh idea.md").id;
+  await pc2.keyboard.press("Escape");
+  await pc2.locator(`.cv-node[data-id="${freshId}"] .cv-head`).click({ button: "right" });
+  await pc2.getByRole("menuitem", { name: /^Move to/ }).hover();
+  await pc2.locator('.menu.submenu [role="menuitem"]', { hasText: "Daily" }).click();
+  await pc2.waitForFunction(() => window.__mock.files.has("Daily/Fresh idea.md"));
+  await pc2.waitForFunction(() => JSON.parse(window.__mock.text("Style.canvas")).nodes.some((n) => n.file === "Daily/Fresh idea.md"));
+  await pc2.waitForFunction((id) => { const c = document.querySelector(`.cv-node[data-id="${id}"]`); return c && !/File not found/.test(c.textContent); }, freshId);
+
+  step = "canvas 2: moving a note in the tree keeps the canvas card on it";
+  await pc2.locator('#left .tnode[data-path="Untitled.md"]').click({ button: "right" });
+  await pc2.getByRole("menuitem", { name: /^Move to/ }).hover();
+  await pc2.locator('.menu.submenu [role="menuitem"]', { hasText: "Quartz" }).click();
+  await pc2.waitForFunction(() => JSON.parse(window.__mock.text("Style.canvas")).nodes.some((n) => n.file === "Projects/Quartz/Untitled.md"));
+  check(!(await c2()).nodes.some((n) => n.file === "Untitled.md"), "no card points at the old place");
+  await pc2.waitForFunction(() => ![...document.querySelectorAll(".cv-node")].some((c) => /File not found/.test(c.textContent)));
   await pc2.context().close();
 
   // ---- graph view ----

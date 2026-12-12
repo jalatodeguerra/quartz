@@ -146,3 +146,47 @@ test "file.save_as writes the decoded bytes into the vault where there is no dia
     )
     assert(hidden.get("error").is_some())
 }
+
+test "moving or renaming a file keeps the canvas cards that show it" {
+    let (app, dir, root) = open_vault()
+    defer fs.remove_tree(dir).expect("cleanup")
+    fs.write(path.join(root, "Plan.md"), "plan").expect("p")
+    fs.create_dir(path.join(root, "Folder")).expect("f")
+    fs.write(path.join(root, "Folder/Inside.md"), "in").expect("i")
+    let board = r#"{"nodes":[{"id":"a","type":"file","file":"Plan.md","x":0,"y":0,"width":10,"height":10,"color":"2"},{"id":"b","type":"file","file":"Folder/Inside.md","subpath":"\u0023h","x":0,"y":0,"width":10,"height":10},{"id":"c","type":"file","file":"Planner.md","x":0,"y":0,"width":10,"height":10},{"id":"d","type":"text","text":"Plan.md","x":0,"y":0,"width":10,"height":10}],"edges":[{"id":"e","fromNode":"a","toNode":"b"}],"extra":{"k":1}}"#
+    fs.write(path.join(root, "Sub/Board.canvas"), board).expect("board")
+    fs.write(
+        path.join(root, "Untouched.canvas"),
+        r#"{"nodes":[{"id":"x","type":"file","file":"Other.md"}],"edges":[]}"#,
+    )
+        .expect("u")
+    let before_untouched = fs.read(path.join(root, "Untouched.canvas")).expect("read")
+
+    let mv = answer(call(app, "entry.move", r#"{"path":"Plan.md","to_folder":"Sub"}"#))
+    assert_eq(field(mv, "path").as_str(), some("Sub/Plan.md"))
+    assert_eq(field(mv, "canvases").to_json().expect("c"), r#"["Sub/Board.canvas"]"#)
+    let doc = field(answer(call(app, "canvas.read", r#"{"path":"Sub/Board.canvas"}"#)), "canvas")
+    let nodes = field(doc, "nodes")
+    assert_eq(field(nodes.at(0).expect("a"), "file").as_str(), some("Sub/Plan.md"))
+    assert_eq(field(nodes.at(0).expect("a"), "color").as_str(), some("2"))
+    assert_eq(field(nodes.at(2).expect("c"), "file").as_str(), some("Planner.md"))
+    assert_eq(field(nodes.at(3).expect("d"), "text").as_str(), some("Plan.md"))
+    assert_eq(field(doc, "edges").len(), 1)
+    assert_eq(field(field(doc, "extra"), "k").as_int(), some(1))
+    assert_eq(fs.read(path.join(root, "Untouched.canvas")).expect("read"), before_untouched)
+
+    // A renamed note, then a moved folder: the cards under it follow, their subpath kept.
+    let _ = answer(call(app, "entry.rename", r#"{"path":"Sub/Plan.md","new_name":"Roadmap"}"#))
+    let _ = answer(call(app, "entry.move", r#"{"path":"Folder","to_folder":"Sub"}"#))
+    let after = field(
+        field(answer(call(app, "canvas.read", r#"{"path":"Sub/Board.canvas"}"#)), "canvas"),
+        "nodes",
+    )
+    assert_eq(field(after.at(0).expect("a"), "file").as_str(), some("Sub/Roadmap.md"))
+    assert_eq(field(after.at(1).expect("b"), "file").as_str(), some("Sub/Folder/Inside.md"))
+    assert_eq(field(after.at(1).expect("b"), "subpath").as_str(), some("#h"))
+
+    // Moving the canvas itself works, and a move with no canvas to change lists none.
+    let self_mv = answer(call(app, "entry.move", r#"{"path":"Sub/Board.canvas","to_folder":""}"#))
+    assert_eq(field(self_mv, "canvases").len(), 0)
+}

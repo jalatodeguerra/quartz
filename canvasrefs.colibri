@@ -1,0 +1,82 @@
+// The cards of a canvas name their files by vault path (`"file": "Projects/Plan.md"`), so a canvas
+// loses a card's file when that file is renamed or moved. After every rename or move the protocol
+// looks through the canvases of the vault and points those cards at the new place (`relink_doc`),
+// whatever kind the file is (a note, a database, an image, another canvas) and also for every file
+// under a moved folder.
+import fs
+import json
+import path
+
+/// Where `p` is after the entry `from` went to `to`, or `none` when `p` is not at or under `from`.
+pub fn moved_path(p: str, from: str, to: str) -> str? {
+    if p == from {
+        return some(to)
+    }
+    if p.starts_with(from + "/") {
+        return some(to + p[from.len()..p.len()])
+    }
+    return none
+}
+
+/// The canvas `doc` with every file card that pointed at or under `from` pointing at the new place,
+/// or `none` when no card did. Everything else in the document is kept as it was.
+pub fn relink_doc(doc: json.Value, from: str, to: str) -> json.Value? {
+    if from == to {
+        return none
+    }
+    let top = doc.as_map() or return none
+    let list = (doc.get("nodes") or return none).as_list() or return none
+    let mut changed = false
+    let nodes: List[json.Value] = []
+    for n in list {
+        let file = (n.get("file") or json.Value.null()).as_str() or ""
+        if let some(now) = moved_path(file, from, to) {
+            if let some(fields) = n.as_map() {
+                let m = Map[str, json.Value]()
+                for (k, v) in fields {
+                    m[k] = if k == "file" { json.Value.str(now) } else { v }
+                }
+                nodes.push(json.Value.map(m))
+                changed = true
+                continue
+            }
+        }
+        nodes.push(n)
+    }
+    if !changed {
+        return none
+    }
+    let out = Map[str, json.Value]()
+    for (k, v) in top {
+        out[k] = if k == "nodes" { json.Value.list(nodes) } else { v }
+    }
+    return some(json.Value.map(out))
+}
+
+/// The canvases of the vault at `root` (a portable path): vault-relative paths, hidden folders and
+/// links to folders left out.
+pub fn list_canvases(root: str) -> List[str] {
+    let out: List[str] = []
+    walk(root, "", out, 0)
+    return out
+}
+
+fn walk(abs: str, rel: str, out: List[str], depth: int) {
+    if depth > 40 {
+        return
+    }
+    let names = fs.list(abs) or return
+    for name in names {
+        if name.starts_with(".") {
+            continue
+        }
+        let full = path.join(abs, name)
+        let info = fs.stat(full) or continue
+        let child = if rel == "" { name } else { rel + "/" + name }
+        if info.kind == "dir" {
+            walk(full, child, out, depth + 1)
+        } else if info.kind == "file" && name.to_lower().ends_with(".canvas") {
+            out.push(child)
+        }
+    }
+}

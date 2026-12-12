@@ -6,6 +6,7 @@ import { request, onEvent } from "./backend.js";
 import { toast } from "./dom.js";
 import { openFile, remapTabs } from "./tabs.js";
 import { flushPath, flushAll, remapDocs } from "./editor.js";
+import { flushCanvases, remapCanvases } from "./canvas-view.js";
 import { remapHistory } from "./history.js";
 import { openRename, openConfirm, openFolderPicker } from "./dialogs.js";
 
@@ -51,6 +52,7 @@ function applyMove(from, to, tree) {
   remapDocs(map);
   remapTabs(map);
   remapHistory(map);
+  remapCanvases(map);
   state.expanded = new Set([...state.expanded].map(map));
   setTree(tree);
   emit("tabs");
@@ -201,7 +203,8 @@ const updateLinks = () => state.settings.update_links_on_rename !== false;
  * updated, else only the entry itself.
  */
 function saveBeforeMove(path, update) {
-  return update ? flushAll() : flushPath(path);
+  // Open canvases are saved too: the backend rewrites the cards that show the moved files.
+  return update ? flushAll() : Promise.all([flushPath(path), flushCanvases()]);
 }
 
 /** ". Updated links in 3 notes." for the toast after a rename or move. */
@@ -211,6 +214,8 @@ function linksNote(res) {
   const parts = [];
   if (n) parts.push(`Updated links in ${n} note${n === 1 ? "" : "s"}`);
   if (failed) parts.push(`Could not update ${failed}`);
+  const c = (res.canvases || []).length;
+  if (c) parts.push(`Updated ${c} canvas${c === 1 ? "" : "es"}`);
   return parts.length ? ". " + parts.join(". ") + "." : "";
 }
 
@@ -231,6 +236,28 @@ export async function doMove(path, toFolder) {
   expand(toFolder);
   toast(`Moved "${fileTitle(res.path)}" to ${toFolder || "the vault root"}` + linksNote(res), "info");
   return res.path;
+}
+
+/**
+ * The "Move to" item of a context menu for `path`: a submenu with the vault root and every folder (indented by depth;
+ * the folder it is in and folders it can't go into are greyed out), then "Choose folder…" for the searchable picker.
+ */
+export function moveToItem(path, { label = "Move to" } = {}) {
+  return {
+    label,
+    disabled: !path || !state.files.has(path),
+    submenu: () => {
+      const folders = [...state.files.values()].filter((n) => n.kind === "folder").map((n) => n.path).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base", numeric: true }));
+      const item = (folder) => ({
+        label: folder ? baseName(folder) : "Vault root",
+        title: folder || "The top of the vault",
+        indent: folder ? folder.split("/").length - 1 : 0,
+        disabled: !canMoveTo(path, folder),
+        run: () => doMove(path, folder).catch((e) => toast("Could not move: " + e.message)),
+      });
+      return [item(""), ...folders.map(item), { sep: true }, { label: "Choose folder…", run: () => moveEntry(path) }];
+    },
+  };
 }
 
 export function moveEntry(path) {

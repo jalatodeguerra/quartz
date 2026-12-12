@@ -241,6 +241,29 @@ export function createMockBackend(deliver) {
     return updated;
   }
 
+  /** Like canvasrefs.colibri: the file cards of every canvas that pointed at or under `from` point at `to`. */
+  function recanvas(from, to) {
+    const mv = (p) => (p === from ? to : p.startsWith(from + "/") ? to + p.slice(from.length) : null);
+    const out = [];
+    for (const [p, f] of files) {
+      if (!/\.canvas$/i.test(p) || f.text === null || p.split("/").some((x) => x.startsWith("."))) continue;
+      let doc;
+      try { doc = JSON.parse(f.text); } catch { continue; }
+      if (!doc || !Array.isArray(doc.nodes)) continue;
+      let changed = false;
+      for (const n of doc.nodes) {
+        const now = n && typeof n.file === "string" ? mv(n.file) : null;
+        if (now !== null) { n.file = now; changed = true; }
+      }
+      if (!changed) continue;
+      f.text = JSON.stringify(doc, null, 2) + "\n";
+      f.mtime = nextMtime();
+      out.push(p);
+      emitChanged(p);
+    }
+    return out;
+  }
+
   const viewParam = (view) => {
     if (!view || typeof view !== "object" || Array.isArray(view)) throw new Error("parameter `view` must be an object");
     return view;
@@ -600,8 +623,9 @@ export function createMockBackend(deliver) {
       const to = joinPath(parentOf(path), name);
       if (to !== path && exists(to)) throw new Error(`"${name}" already exists in this folder.`);
       const rewritten = to !== path ? relink(path, to, update_links) : [];
+      const canvases = to !== path ? recanvas(path, to) : [];
       emitTreeSoon();
-      return { path: to, tree: buildTree(), updated: rewritten, link_errors: [] };
+      return { path: to, tree: buildTree(), updated: rewritten, link_errors: [], canvases };
     },
     "entry.move"({ path, to_folder, update_links = false }) {
       needVault();
@@ -610,11 +634,12 @@ export function createMockBackend(deliver) {
       checkFolder(to_folder);
       if (isFolder(path) && !files.has(path) && (to_folder === path || to_folder.startsWith(path + "/"))) throw new Error("A folder can't be moved into itself.");
       const to = joinPath(to_folder, nameOf(path));
-      if (to === path) return { path, tree: buildTree(), updated: [], link_errors: [] };
+      if (to === path) return { path, tree: buildTree(), updated: [], link_errors: [], canvases: [] };
       if (exists(to)) throw new Error(`"${nameOf(path)}" already exists in ${to_folder || "the vault root"}.`);
       const rewritten = relink(path, to, update_links);
+      const canvases = recanvas(path, to);
       emitTreeSoon();
-      return { path: to, tree: buildTree(), updated: rewritten, link_errors: [] };
+      return { path: to, tree: buildTree(), updated: rewritten, link_errors: [], canvases };
     },
     "entry.trash"({ path }) {
       needVault();

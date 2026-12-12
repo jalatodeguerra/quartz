@@ -21,6 +21,7 @@ import { followWiki } from "./links.js";
 import { splitPane, openInPane, otherIndex } from "./panes.js";
 import { reveal, setPane } from "./tree.js";
 import { searchFor } from "./search.js";
+import { moveToItem } from "./fileops.js";
 
 const MIN_K = 0.05;
 const MAX_K = 8;
@@ -604,6 +605,7 @@ export function createGraphView(container, { mode = "global", paneIndex = () => 
       { label: hit.kind === "unresolved" ? "Create note" : hit.kind === "tag" ? "Search this tag" : "Open", run: () => openNode(hit, paneIndex, false) },
       { label: "Open in other pane", keys: "Ctrl+click", disabled: !file, run: () => openNode(hit, paneIndex, true) },
       { label: "Reveal in file tree", disabled: !file, run: () => { reveal(hit.path); state.leftOpen = true; emit("layout"); setPane("files"); } },
+      ...(file ? [{ sep: true }, moveToItem(hit.path)] : []),
     ], { label: "Graph node menu" });
   });
 

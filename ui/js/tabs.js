@@ -5,6 +5,7 @@ import { el, toast, copyText, revealEntry } from "./dom.js";
 import { icon, fileIcon } from "./icons.js";
 import { isDirty } from "./editor.js";
 import { menuAt, openMenu } from "./menu.js";
+import { moveToItem } from "./fileops.js";
 
 let slot; // the title bar's room for the tab strip (used while there is one pane)
 let openSwitcherHook = () => {};
@@ -86,6 +87,7 @@ function openTabMenu(e, path, pi) {
     { label: "Move to other pane", disabled: !state.split && pane.tabs.length < 2, run: () => moveTabToOther(path, pi) },
     { label: "Close pane", disabled: !state.split, run: () => closePane(pi) },
     { sep: true },
+    { ...moveToItem(path), disabled: isVirtual(path) || !state.files.has(path) },
     { label: "Copy path", disabled: isVirtual(path), run: async () => { if (await copyText(path)) toast("Copied " + path, "info"); } },
     { label: "Reveal in File Explorer", disabled: isVirtual(path), run: () => revealEntry(path) },
   ], { label: "Tab menu" });

@@ -7,7 +7,7 @@ import { toggleLeft } from "./panels.js";
 import { menuAt } from "./menu.js";
 import { initSearch } from "./search.js";
 import { initScripts } from "./scripts.js";
-import { createNote, createBase, createCanvas, createFolder, renameEntry, moveEntry, trashEntry, canMoveTo, doMove, defaultFolder } from "./fileops.js";
+import { createNote, createBase, createCanvas, createFolder, renameEntry, moveEntry, moveToItem, trashEntry, canMoveTo, doMove, defaultFolder } from "./fileops.js";
 
 let treeBox, titleEl, filesPane, searchPane, scriptsPane, vaultName, headActions;
 let dragPath = null; // path of the entry being dragged (dataTransfer is not readable during dragover)
@@ -145,7 +145,7 @@ function openFileMenu(e, node) {
     { label: "Open in new tab", run: () => openFile(node.path) },
     { sep: true },
     { label: "Rename…", keys: "F2", run: () => renameEntry(node.path) },
-    { label: "Move to…", run: () => moveEntry(node.path) },
+    moveToItem(node.path),
     { label: "Reveal in File Explorer", run: () => revealEntry(node.path) },
     { sep: true },
     { label: "Delete", keys: "Del", danger: true, run: () => trashEntry(node.path) },
@@ -160,7 +160,7 @@ function openFolderMenu(e, node) {
     { label: "New folder", run: () => createFolder(node.path) },
     { sep: true },
     { label: "Rename…", keys: "F2", run: () => renameEntry(node.path) },
-    { label: "Move to…", run: () => moveEntry(node.path) },
+    moveToItem(node.path),
     { label: "Reveal in File Explorer", run: () => revealEntry(node.path) },
     { sep: true },
     { label: "Delete", keys: "Del", danger: true, run: () => trashEntry(node.path) },
