@@ -937,3 +937,10 @@ input[type="range"]:disabled { opacity: 0.5; cursor: default; }
 .mi .mi-label { overflow: hidden; text-overflow: ellipsis; }
 .menu-heading { padding: 6px 10px 2px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
 .menu.submenu > * { flex-shrink: 0; }
+/* Renaming in place (inline-rename.js): the tree row, a tab's title, a canvas card's title */
+.ren-wrap { position: relative; flex: 1; min-width: 0; display: flex; }
+.inline-rename { flex: 1; min-width: 0; height: 22px; padding: 0 6px; font: inherit; font-size: 13px; color: var(--text); background: var(--input); border: 1px solid var(--acc); border-radius: 4px; outline: none; }
+.ren-err { position: absolute; top: calc(100% + 2px); left: 0; right: 0; z-index: 30; padding: 4px 8px; font-size: 12px; line-height: 1.35; white-space: normal; color: var(--danger); background: var(--input); border: 1px solid var(--danger); border-radius: 4px; box-shadow: var(--shadow); }
+.tnode.renaming { cursor: default; }
+.tab-ren .inline-rename { height: 22px; font-size: 12.5px; }
+.cv-head .ren-wrap .inline-rename { height: 20px; font-size: 12px; }

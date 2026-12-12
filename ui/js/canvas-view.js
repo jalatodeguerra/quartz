@@ -21,8 +21,8 @@
 //    rectangles, ellipses and diamonds are text cards with `quartz.shape`. Drawings select, move, copy, delete and undo like cards.
 //  - Minimap (M), zoom to fit / selection / 100% (Shift+1 / 2 / 0), presentation of the groups as slides, export as PNG and SVG
 //    (canvas-export.js; saved through file.save_as) and "Convert to note" for a text card.
-//  - New note (N, the context menu, the + menu): asks for a name, creates the note next to the canvas and drops its card where the
-//    pointer is, ready to type in. A file card's menu has "Move to" (a submenu of folders); the backend keeps the cards of every
+//  - New note (N, the context menu, the + menu): creates "Untitled" next to the canvas at once, drops its card where the pointer is
+//    and lets the name be typed in the card's title (no dialog), then the note itself. "Rename" on a file card works the same way. A file card's menu has "Move to" (a submenu of folders); the backend keeps the cards of every
 //    canvas pointing at files that are moved or renamed (canvasrefs.colibri).
 //  - Everything that changes the canvas goes through history (Ctrl+Z / Ctrl+Shift+Z) and a debounced save (canvas.write with
 //    base_mtime). Fields the view does not know are kept: the cards and edges are the very objects read from the file.
@@ -42,8 +42,8 @@ import * as L from "./canvas-layout.js";
 import { renderMarkdown, stripFrontMatter } from "./canvas-md.js";
 import * as M from "./canvas-model.js";
 import * as X from "./canvas-export.js";
-import { moveToItem, validateName } from "./fileops.js";
-import { openRename } from "./dialogs.js";
+import { moveToItem } from "./fileops.js";
+import { renameField } from "./inline-rename.js";
 
 const SAVE_DELAY_MS = 800;
 const MIN_ZOOM = 0.1;
@@ -263,6 +263,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   const itemOf = (id) => byId(id) || drawById(id); // a card or a drawing
   const snapshot = () => JSON.stringify([doc.nodes, doc.edges, drawingList()]);
   const byIdSafe = (id) => (doc ? byId(id) : null);
+  let cardRename = null; // the file card whose name is being typed in its title: { id, field }
   const shownNow = () => path !== null && doc !== null;
   const quartzOf = () => (doc && doc.quartz && typeof doc.quartz === "object" && !Array.isArray(doc.quartz) ? doc.quartz : {});
   const snapOn = () => quartzOf().snap !== false;
@@ -737,6 +738,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     const sub = n.subpath ? " " + n.subpath : "";
     p.head.replaceChildren(el("span.cv-ic", { html: fileIcon(node || { kind: "file", ext: file.split(".").pop() }, 14) }), el("span.cv-title", {}, fileTitle(file || "?") + sub));
     p.head.hidden = kind === "image" && !!node;
+    placeCardRename(n, p);
     if (!node) {
       p.body.className = "cv-body cv-missing";
       p.body.replaceChildren(el("span", {}, "File not found: " + file));
@@ -1122,33 +1124,60 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     return addNode({ type: "file", file: p, ...size }, { at });
   }
 
-  /** Asks for a name, makes the note (in the canvas's note folder, by default the canvas's own folder), puts it on the canvas as a
-   *  note card at `at` and opens it for typing there. */
-  function newNoteCard(at) {
+  /** Makes a note right away ("Untitled", numbered when taken; in the canvas's note folder, by default the canvas's own folder),
+   *  puts it on the canvas as a note card at `at` and lets the name be typed in the card's title. Enter (or Esc to keep
+   *  "Untitled") then goes on to typing in the note itself. */
+  async function newNoteCard(at) {
     const target = at || viewCenter();
     const mine = path;
-    openRename({
-      title: "New note on the canvas",
-      value: "Untitled",
-      submitUnchanged: true,
-      confirmLabel: "Create",
-      submit: async (name) => {
-        const bad = validateName(name);
-        if (bad) throw new Error(bad);
-        const q = quartzOf();
-        const folder = typeof q.noteFolder === "string" ? q.noteFolder : dirName(mine || "");
-        const res = await request("note.create", { folder, name, text: "" });
-        setTree(res.tree);
-        if (path !== mine || !doc) return;
-        const n = addFile(res.path, target);
-        if (!n) return;
-        selectNodes([n.id]);
-        // The live editor mounts on the next frames: start typing in it once it is there.
+    const q = quartzOf();
+    const folder = typeof q.noteFolder === "string" ? q.noteFolder : dirName(mine || "");
+    let res;
+    try {
+      res = await request("note.create", { folder, text: "" });
+    } catch (e) {
+      toast("Could not create the note: " + e.message);
+      return;
+    }
+    setTree(res.tree);
+    if (path !== mine || !doc) return;
+    const n = addFile(res.path, target);
+    if (!n) return;
+    selectNodes([n.id]);
+    renameCard(n);
+  }
+
+  /** Renames the file of a file card in the card's title, without a dialog. */
+  function renameCard(n) {
+    if (!n || n.type !== "file" || typeof n.file !== "string" || !state.files.has(n.file)) return;
+    if (cardRename) cardRename.field.cancel();
+    const id = n.id;
+    const field = renameField(n.file, {
+      onEnd: () => {
+        if (!cardRename || cardRename.field !== field) return;
+        cardRename = null;
+        const cur = byIdSafe(id);
+        if (!cur) return;
+        fillNode(cur, true);
+        // Then the note itself: its live editor mounts on the next frames.
         let tries = 0;
-        const tryLive = () => { const cur = byIdSafe(n.id); if (!cur || path !== mine) return; if (!activateLive(cur) && ++tries < 20) setTimeout(tryLive, 50); };
+        const tryLive = () => { const c = byIdSafe(id); if (!c || cardRename) return; if (!activateLive(c) && ++tries < 20) setTimeout(tryLive, 50); };
         setTimeout(tryLive, 50);
       },
     });
+    cardRename = { id, field };
+    fillNode(n, true);
+    field.focus();
+  }
+
+  /** Puts the rename field into the head of the card being renamed (fillFile calls it after every fill). */
+  function placeCardRename(n, p) {
+    if (!cardRename || cardRename.id !== n.id || cardRename.field.done) return;
+    const title = p.head.querySelector(".cv-title");
+    const wrap = el("span.ren-wrap", {}, cardRename.field.input, cardRename.field.err);
+    if (title) title.replaceWith(wrap); else p.head.append(wrap);
+    p.head.hidden = false;
+    requestAnimationFrame(() => { if (cardRename && cardRename.id === n.id) cardRename.field.focus(false); });
   }
 
   function addGraph(p, at) {
@@ -1170,7 +1199,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   function addMenuItems(at) {
     return [
       { label: "Text card", run: () => addText(at) },
-      { label: "New note…", keys: "N", run: () => newNoteCard(at) },
+      { label: "New note", keys: "N", run: () => newNoteCard(at) },
       { label: "Existing note…", run: () => pickAndAdd("note", at) },
       { label: "Database…", run: () => pickAndAdd("base", at) },
       { label: "Local graph of a note…", run: () => pickAndAdd("graph", at) },
@@ -2072,7 +2101,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
       if (n.type === "file" && liveKind(n) && nodeEls.get(n.id).classList.contains("has-live")) items.push({ label: liveKind(n) === "note" ? "Edit here" : "Use here", run: () => activateLive(n) });
       if (n.type === "file" && isGraph(n)) for (const d of [1, 2, 3]) items.push({ label: "Graph depth " + d, run: () => { change(() => { n.quartz = { ...n.quartz, depth: d }; }); const cur = byId(n.id); if (cur) fillNode(cur, true); } });
       if (n.type === "file" && state.split) items.push({ label: "Open in other pane", run: () => openNode(n, { ctrlKey: true }) });
-      if (n.type === "file" && typeof n.file === "string" && state.files.has(n.file)) items.push(moveToItem(n.file));
+      if (n.type === "file" && typeof n.file === "string" && state.files.has(n.file)) items.push({ label: "Rename", run: () => renameCard(n) }, moveToItem(n.file));
       if (n.type !== "file") items.push({ label: n.type === "group" ? "Rename group" : n.type === "link" ? "Edit address" : "Edit", run: () => editNode(n) });
       if (n.type === "text") items.push({ label: "Convert to note", run: () => convertToNote(n) });
       if (n.type === "group") items.push({ label: "Move earlier in the presentation", run: () => moveSlide(n, -1) }, { label: "Move later in the presentation", run: () => moveSlide(n, 1) });
@@ -2081,7 +2110,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
     } else {
       items.push(
         { label: "New text card", run: () => addText(at) },
-        { label: "New note…", keys: "N", run: () => newNoteCard(at) },
+        { label: "New note", keys: "N", run: () => newNoteCard(at) },
         { label: "Add existing note…", run: () => pickAndAdd("note", at) },
         { label: "Add database…", run: () => pickAndAdd("base", at) },
         { label: "Add local graph…", run: () => pickAndAdd("graph", at) },
@@ -2567,6 +2596,7 @@ export function createCanvasView(container, { paneIndex = () => state.focus, emb
   }
 
   function hideCanvas() {
+    if (cardRename) cardRename.field.cancel();
     if (pres) endPresent();
     if (vpAnim) vpAnim.cancel();
     if (anim) anim.finish();

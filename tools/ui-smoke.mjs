@@ -305,21 +305,21 @@ try {
   step = "context menus";
   await row("Welcome.md").click({ button: "right" });
   await p3.waitForSelector(".menu");
-  check(JSON.stringify(await menuItems()) === JSON.stringify(["Open in new tab", "Rename…", "Move to", "Reveal in File Explorer", "Delete"]), "file menu items: " + JSON.stringify(await menuItems()));
+  check(JSON.stringify(await menuItems()) === JSON.stringify(["Open in new tab", "Rename", "Move to", "Reveal in File Explorer", "Delete"]), "file menu items: " + JSON.stringify(await menuItems()));
   await p3.screenshot({ path: `${shots}/context-file.png` });
   await p3.keyboard.press("ArrowDown");
   check((await p3.evaluate(() => document.activeElement.textContent)).startsWith("Open in new tab"), "ArrowDown focuses the first item");
   await p3.keyboard.press("Escape");
   check((await p3.locator(".menu").count()) === 0, "Esc closes the menu");
   await p3.locator('#left .tnode.folder[data-path="Daily"]').click({ button: "right" });
-  check(JSON.stringify(await menuItems()) === JSON.stringify(["New note", "New database", "New canvas", "New folder", "Rename…", "Move to", "Reveal in File Explorer", "Delete"]), "folder menu items: " + JSON.stringify(await menuItems()));
+  check(JSON.stringify(await menuItems()) === JSON.stringify(["New note", "New database", "New canvas", "New folder", "Rename", "Move to", "Reveal in File Explorer", "Delete"]), "folder menu items: " + JSON.stringify(await menuItems()));
   await p3.mouse.click(700, 500); // outside click closes
   check((await p3.locator(".menu").count()) === 0, "outside click closes the menu");
   await p3.locator("#left .tree").click({ button: "right", position: { x: 100, y: 600 } });
   check(JSON.stringify(await menuItems()) === JSON.stringify(["New note", "New database", "New canvas", "New folder"]), "empty area menu items: " + JSON.stringify(await menuItems()));
   await p3.keyboard.press("Escape");
   await tab("Welcome.md").click({ button: "right" });
-  check(JSON.stringify(await menuItems()) === JSON.stringify(["Close", "Close others", "Close tabs to the right", "Split right", "Split down", "Move to other pane", "Close pane", "Move to", "Copy path", "Reveal in File Explorer"]), "tab menu items: " + JSON.stringify(await menuItems()));
+  check(JSON.stringify(await menuItems()) === JSON.stringify(["Close", "Close others", "Close tabs to the right", "Split right", "Split down", "Move to other pane", "Close pane", "Rename", "Move to", "Copy path", "Reveal in File Explorer"]), "tab menu items: " + JSON.stringify(await menuItems()));
   await p3.screenshot({ path: `${shots}/context-tab.png` });
   await p3.locator('.menu [role="menuitem"]', { hasText: "Reveal in File Explorer" }).click();
   check((await mock(() => window.__mock.calls.filter((c) => c.method === "entry.reveal").map((c) => c.params.path))).includes("Welcome.md"), "entry.reveal called for the tab's path");
@@ -340,23 +340,24 @@ try {
   await p3.locator(".menu .mi").first().click();
   check((await tabCount(p3)) === 0, "Close closes the tab");
 
-  step = "rename via dialog";
+  step = "rename in place";
   await row("Getting started.md").click();
   await p3.waitForSelector('.tab[data-path="Getting started.md"]');
   await row("Getting started.md").click({ button: "right" });
-  await p3.locator('.menu [role="menuitem"]', { hasText: "Rename…" }).click();
-  await p3.waitForSelector('.dialog[aria-label="Rename note"]');
+  await p3.locator('.menu [role="menuitem"]', { hasText: "Rename" }).click();
+  await p3.waitForSelector('#left .tnode.renaming #ren-input[aria-label="Rename note"]');
+  check((await p3.locator(".overlay").count()) === 0, "no dialog: the name is edited in the tree row");
   const sel = await p3.evaluate(() => { const i = document.querySelector("#ren-input"); return [i.value, i.selectionStart, i.selectionEnd]; });
   check(sel[0] === "Getting started.md" && sel[1] === 0 && sel[2] === "Getting started".length, "name preselected without extension: " + JSON.stringify(sel));
   await p3.screenshot({ path: `${shots}/rename.png` });
   await p3.keyboard.type("Inbox");
   await p3.keyboard.press("Enter");
-  await p3.waitForSelector(".dlg-err:not([hidden])");
-  check((await p3.locator(".dialog .dlg-err").innerText()).includes("already exists"), "rename onto an existing name shows the error");
-  check((await p3.locator("#ren-input").count()) === 1, "dialog stays open on error");
+  await p3.waitForSelector(".ren-err:not([hidden])");
+  check((await p3.locator(".ren-err").innerText()).includes("already exists"), "rename onto an existing name shows the error");
+  check((await p3.locator("#ren-input").count()) === 1, "the field stays open on error");
   await p3.locator("#ren-input").fill("Start here.md");
   await p3.keyboard.press("Enter");
-  await p3.waitForFunction(() => !document.querySelector(".overlay"));
+  await p3.waitForFunction(() => !document.querySelector("#ren-input"));
   await row("Start here.md").waitFor();
   check((await row("Getting started.md").count()) === 0, "old name gone from the tree");
   check((await tab("Start here.md").count()) === 1 && (await tabCount(p3)) === 1, "tab follows the rename");
@@ -365,9 +366,24 @@ try {
   await p3.keyboard.press("Escape");
   await row("Start here.md").focus();
   await p3.keyboard.press("F2");
-  await p3.waitForSelector('.dialog[aria-label="Rename note"]');
+  await p3.waitForSelector('#ren-input[aria-label="Rename note"]');
+  await p3.keyboard.type("Never");
   await p3.keyboard.press("Escape");
-  check((await p3.locator(".overlay").count()) === 0, "Esc cancels the rename dialog");
+  check((await p3.locator("#ren-input").count()) === 0 && (await row("Start here.md").count()) === 1, "Esc cancels the rename");
+
+  step = "rename a tab in place";
+  await tab("Start here.md").locator(".tab-main").dblclick();
+  await p3.waitForSelector('.tab #ren-input');
+  await p3.keyboard.type("Begin");
+  await p3.keyboard.press("Enter");
+  await row("Begin.md").waitFor();
+  check((await p3.locator(".tab.active").getAttribute("data-path")) === "Begin.md" && (await p3.locator("#ren-input").count()) === 0, "the tab's title renamed the note");
+  await tab("Begin.md").click({ button: "right" });
+  await p3.locator('.menu [role="menuitem"]', { hasText: "Rename" }).click();
+  await p3.waitForSelector('.tab #ren-input');
+  await p3.locator("#ren-input").fill("Start here.md");
+  await p3.locator("#ren-input").press("Enter");
+  await row("Start here.md").waitFor();
 
   step = "drag and drop";
   await p3.locator('#left .tnode.folder[data-path="Daily"]').click();
@@ -455,27 +471,29 @@ try {
   step = "new note, Ctrl+N and new folder";
   await row("Welcome.md").click();
   await p3.keyboard.press("Control+n");
-  await p3.waitForSelector('.dialog[aria-label="Rename note"]');
+  await p3.waitForSelector('#ren-input[aria-label="Rename note"]');
   await p3.waitForSelector('.tab[data-path="Untitled.md"]');
+  await p3.waitForTimeout(500);
+  check(await p3.evaluate(() => document.activeElement && document.activeElement.id === "ren-input"), "the name field keeps the focus after the note opens");
   check((await p3.locator("#ren-input").inputValue()) === "Untitled.md", "new note is Untitled.md");
   check((await tab("Untitled.md").count()) === 1, "new note is open in a tab");
   await p3.keyboard.type("Fresh idea");
   await p3.keyboard.press("Enter");
-  await p3.waitForFunction(() => !document.querySelector(".overlay"));
+  await p3.waitForFunction(() => !document.querySelector("#ren-input"));
   await row("Fresh idea.md").waitFor();
   check((await p3.locator(".tab.active").getAttribute("data-path")) === "Fresh idea.md", "renamed new note is active");
   await p3.locator("#new-note").click();
-  await p3.waitForSelector('.dialog[aria-label="Rename note"]');
+  await p3.waitForSelector('#ren-input[aria-label="Rename note"]');
   await p3.keyboard.press("Escape");
   check((await row("Untitled.md").count()) === 1, "header button creates Untitled.md");
   await p3.locator("#new-folder").click();
-  await p3.waitForSelector('.dialog[aria-label="Rename folder"]');
+  await p3.waitForSelector('#ren-input[aria-label="Rename folder"]');
   await p3.keyboard.type("Archive");
   await p3.keyboard.press("Enter");
   await p3.waitForSelector('#left .tnode.folder[data-path="Archive"]');
   await p3.locator('#left .tnode.folder[data-path="Daily"]').click({ button: "right" });
   await p3.locator('.menu [role="menuitem"]', { hasText: "New note" }).click();
-  await p3.waitForSelector('.dialog[aria-label="Rename note"]');
+  await p3.waitForSelector('#ren-input[aria-label="Rename note"]');
   await p3.keyboard.press("Escape");
   check((await p3.locator(".tab.active").getAttribute("data-path")).startsWith("Daily/Untitled"), "folder menu creates the note inside the folder");
 
@@ -1147,8 +1165,8 @@ try {
   await view5((v) => v.dispatch({ changes: { from: v.state.doc.length, insert: "UNSAVED-EDIT\n" } }));
   await p5.locator('#left .tnode[data-path="Welcome.md"]').click({ button: "right" });
   await p5.locator(".menu .mi", { hasText: "Rename" }).click();
-  await p5.waitForSelector(".dialog input");
-  await p5.locator(".dialog input").fill("Hello.md");
+  await p5.waitForSelector("#ren-input");
+  await p5.locator("#ren-input").fill("Hello.md");
   await p5.keyboard.press("Enter");
   await p5.waitForSelector('#left .tnode[data-path="Hello.md"]');
   await p5.waitForFunction(() => document.querySelector(".cm-content")?.innerText.includes("Back to Hello."), null, { timeout: 3000 });
@@ -1171,8 +1189,8 @@ try {
   await p5.waitForSelector(".overlay", { state: "detached" });
   await p5.locator('#left .tnode[data-path="Hello.md"]').click({ button: "right" });
   await p5.locator(".menu .mi", { hasText: "Rename" }).click();
-  await p5.waitForSelector(".dialog input");
-  await p5.locator(".dialog input").fill("Hi.md");
+  await p5.waitForSelector("#ren-input");
+  await p5.locator("#ren-input").fill("Hi.md");
   await p5.keyboard.press("Enter");
   await p5.waitForSelector('#left .tnode[data-path="Hi.md"]');
   check((await mockCalls(p5, "entry.rename")).some((c) => c.update_links === false), "with the setting off the rename passes update_links: false");
@@ -1499,12 +1517,12 @@ try {
   await p6.keyboard.press("Control+p");
   await p6.keyboard.type("new folder");
   await p6.keyboard.press("Enter");
-  await p6.waitForSelector(".dialog input");
+  await p6.waitForSelector("#ren-input");
   await p6.keyboard.press("Escape");
   await p6.keyboard.press("Control+p");
   await p6.keyboard.type("rename note");
   await p6.keyboard.press("Enter");
-  await p6.waitForSelector(".dialog input");
+  await p6.waitForSelector("#ren-input");
   await p6.keyboard.press("Escape");
   await p6.keyboard.press("Control+p");
   await p6.keyboard.type("settings");
@@ -1532,9 +1550,9 @@ try {
   await p7.waitForSelector('#left .tnode[data-path="Welcome.md"]');
   await p7.keyboard.press("Control+n");
   await p7.waitForSelector(".tab.active");
-  await p7.waitForSelector('.dialog[aria-label="Rename note"]');
+  await p7.waitForSelector('#ren-input[aria-label="Rename note"]');
   await p7.keyboard.press("Enter");
-  await p7.waitForSelector(".overlay", { state: "detached" });
+  await p7.waitForSelector("#ren-input", { state: "detached" });
   const note7 = [
     "# Code", "", "```colibri", 'let name = "Quartz"', 'print("Hello from a note, {name}!")', "```", "",
     "```colibri", "print(xs[7])", "```", "", "```colibri", "while true {", "}", "```", "", "plain\n",
@@ -1755,9 +1773,9 @@ try {
 
   step = "completions: vault. in a colibri block";
   await p8.keyboard.press("Control+n");
-  await p8.waitForSelector('.dialog[aria-label="Rename note"]');
+  await p8.waitForSelector('#ren-input[aria-label="Rename note"]');
   await p8.keyboard.press("Enter");
-  await p8.waitForSelector(".overlay", { state: "detached" });
+  await p8.waitForSelector("#ren-input", { state: "detached" });
   await p8.locator(".cm-content").click();
   await p8.keyboard.type("```colibri\nimport vault\nlet x = vault.");
   await p8.waitForSelector(".cm-tooltip-autocomplete.cm-menu-code");
@@ -1782,9 +1800,9 @@ try {
 
   step = "Tab inserts an indent while editing";
   await p8.keyboard.press("Control+n");
-  await p8.waitForSelector('.dialog[aria-label="Rename note"]');
+  await p8.waitForSelector('#ren-input[aria-label="Rename note"]');
   await p8.keyboard.press("Enter");
-  await p8.waitForSelector(".overlay", { state: "detached" });
+  await p8.waitForSelector("#ren-input", { state: "detached" });
   check(!(await p8.locator(".tab.active").getAttribute("data-path")).startsWith("."), "New note while a script is open goes to the vault, not the hidden scripts folder");
   await p8.locator(".cm-content").click();
   const doc8 = () => p8.evaluate(async () => (await import("/js/editor.js")).currentText());
@@ -3670,24 +3688,30 @@ try {
   await pc2.waitForFunction(() => JSON.parse(window.__mock.text("Style.canvas")).nodes.find((n) => n.id === "a").type === "text");
   check((await pc2.evaluate(() => window.__mock.files.has("Alpha.md"))) && (await c2()).nodes.find((n) => n.id === "a").text === "Alpha", "one undo gives the text card back and the note stays");
 
-  step = "canvas 2: N makes a new note card where the pointer is";
+  step = "canvas 2: N makes a new note card where the pointer is and its name is typed in the card";
   const c2_before = (await c2()).nodes.length;
   const c2_view = await boxOf(pc2.locator(".cv-view"));
   await pc2.mouse.move(c2_view.x + c2_view.width - 120, c2_view.y + c2_view.height - 120);
   await pc2.keyboard.press("n");
-  await pc2.waitForSelector('.dialog[aria-label="New note on the canvas"]');
+  await pc2.waitForFunction(() => JSON.parse(window.__mock.text("Style.canvas")).nodes.some((n) => n.file === "Untitled.md"));
+  await pc2.waitForSelector('.cv-node .cv-head #ren-input[aria-label="Rename note"]');
+  check((await pc2.locator(".overlay").count()) === 0, "no dialog");
+  check((await c2()).nodes.length === c2_before + 1 && (await pc2.evaluate(() => window.__mock.files.has("Untitled.md"))), "the note and its card were made at once");
+  await pc2.waitForFunction(() => document.activeElement && document.activeElement.id === "ren-input");
   await pc2.keyboard.type("Fresh idea");
   await pc2.keyboard.press("Enter");
   await pc2.waitForFunction(() => JSON.parse(window.__mock.text("Style.canvas")).nodes.some((n) => n.file === "Fresh idea.md"));
-  check((await c2()).nodes.length === c2_before + 1 && (await pc2.evaluate(() => window.__mock.files.has("Fresh idea.md"))), "the note and its card were made");
   await pc2.waitForSelector('#left .tnode[data-path="Fresh idea.md"]');
+  check(!(await pc2.evaluate(() => window.__mock.files.has("Untitled.md"))), "the note was renamed, not copied");
+  await pc2.waitForSelector("#ren-input", { state: "detached" });
   await pc2.keyboard.press("Escape");
 
-  step = "canvas 2: the context menu's New note… asks for a name and adds the card";
+  step = "canvas 2: the context menu's New note… adds an Untitled card";
   await pc2.locator(".cv-view").click({ button: "right", position: { x: c2_view.width - 40, y: Math.round(c2_view.height / 2) } });
-  await pc2.getByRole("menuitem", { name: /^New note…/ }).click();
-  await pc2.waitForSelector('.dialog[aria-label="New note on the canvas"]');
-  await pc2.keyboard.press("Enter"); // the suggested name is fine
+  await pc2.getByRole("menuitem", { name: /^New note/ }).click();
+  await pc2.waitForSelector(".cv-head #ren-input");
+  await pc2.keyboard.press("Escape"); // keeps "Untitled"
+  await pc2.waitForSelector("#ren-input", { state: "detached" });
   await pc2.waitForFunction(() => JSON.parse(window.__mock.text("Style.canvas")).nodes.some((n) => n.file === "Untitled.md"));
 
   step = "canvas 2: a card's Move to moves the note and the card keeps showing it";

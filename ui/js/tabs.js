@@ -6,7 +6,9 @@ import { icon, fileIcon } from "./icons.js";
 import { isDirty } from "./editor.js";
 import { menuAt, openMenu } from "./menu.js";
 import { moveToItem } from "./fileops.js";
+import { renameField } from "./inline-rename.js";
 
+let tabEditing = null; // the tab whose title is being renamed in place: { path, pi, field }
 let slot; // the title bar's room for the tab strip (used while there is one pane)
 let openSwitcherHook = () => {};
 
@@ -87,6 +89,7 @@ function openTabMenu(e, path, pi) {
     { label: "Move to other pane", disabled: !state.split && pane.tabs.length < 2, run: () => moveTabToOther(path, pi) },
     { label: "Close pane", disabled: !state.split, run: () => closePane(pi) },
     { sep: true },
+    { label: "Rename", disabled: isVirtual(path) || !state.files.has(path), run: () => renameInTab(path, pi) },
     { ...moveToItem(path), disabled: isVirtual(path) || !state.files.has(path) },
     { label: "Copy path", disabled: isVirtual(path), run: async () => { if (await copyText(path)) toast("Copied " + path, "info"); } },
     { label: "Reveal in File Explorer", disabled: isVirtual(path), run: () => revealEntry(path) },
@@ -141,13 +144,27 @@ function closeEverywhere(path) {
   for (let i = state.panes.length - 1; i >= 0; i--) if (state.panes[i]?.tabs.includes(path)) closeTab(path, i);
 }
 
+/** Renames the note of a tab in its title (double-click on the tab). */
+export function renameInTab(path, pi = state.focus) {
+  if (!state.files.has(path) || isVirtual(path)) return false;
+  if (tabEditing) tabEditing.field.cancel();
+  const field = renameField(path, { onEnd: () => { if (tabEditing && tabEditing.field === field) { tabEditing = null; render(); } } });
+  tabEditing = { path, pi, field };
+  render();
+  field.focus();
+  return true;
+}
+
 function makeTab(path, pi, { active, dirty, gone }) {
   const node = state.files.get(path) || { kind: "file", ext: "" };
   const title = fileTitle(path);
+  const renaming = !!tabEditing && tabEditing.path === path && tabEditing.pi === pi;
   const tab = el("div.tab" + (active ? ".active" : "") + (dirty ? ".dirty" : "") + (gone ? ".deleted" : ""), { "data-path": path, title: gone ? path + " (deleted on disk)" : path, oncontextmenu: (e) => openTabMenu(e, path, pi) },
-    el("button.tab-main", { role: "tab", "aria-selected": String(active), onclick: () => activate(path, pi) },
+    el((renaming ? "div" : "button") + ".tab-main", { role: "tab", "aria-selected": String(active), onclick: () => activate(path, pi), ondblclick: () => { if (!gone) renameInTab(path, pi); } },
       el("span", { style: "display:flex", html: fileIcon(node, 13) }),
-      el("span.tab-title", {}, title),
+      renaming
+        ? el("span.ren-wrap.tab-ren", {}, tabEditing.field.input, tabEditing.field.err)
+        : el("span.tab-title", {}, title),
     ),
     dirty ? el("span.dirty-dot", { "aria-label": "Unsaved changes", title: "Unsaved changes" }) : null,
     el("button.ic.tab-close", { "aria-label": "Close " + title, onclick: (e) => { e.stopPropagation(); closeTab(path, pi); }, html: icon("close", 10, "", 2) }),
@@ -174,7 +191,8 @@ function render() {
       const active = path === pane.active;
       const dirty = isDirty(path);
       const gone = state.deleted.has(path);
-      const key = [pi, path, active, dirty, gone, state.files.get(path)?.ext ?? ""].join("|");
+      const renaming = !!tabEditing && tabEditing.path === path && tabEditing.pi === pi;
+      const key = [pi, path, active, dirty, gone, state.files.get(path)?.ext ?? "", renaming].join("|");
       let tab = cache.get(key);
       if (!tab) tab = makeTab(path, pi, { active, dirty, gone });
       used.set(key, tab);
