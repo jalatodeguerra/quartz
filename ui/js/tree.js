@@ -7,11 +7,14 @@ import { toggleLeft } from "./panels.js";
 import { menuAt } from "./menu.js";
 import { initSearch } from "./search.js";
 import { initScripts } from "./scripts.js";
-import { createNote, createBase, createCanvas, createFolder, renameEntry, moveEntry, moveToItem, trashEntry, canMoveTo, doMove, defaultFolder } from "./fileops.js";
+import { createNote, createBase, createCanvas, createFolder, renameEntry, moveEntry, moveToItem, trashEntry, canMoveTo, doMove, defaultFolder, setInlineRenamer } from "./fileops.js";
+import { renameField } from "./inline-rename.js";
+import { focusEditor } from "./editor.js";
 
 let treeBox, titleEl, filesPane, searchPane, scriptsPane, vaultName, headActions;
 let dragPath = null; // path of the entry being dragged (dataTransfer is not readable during dragover)
 let leaveVaultHook = () => {};
+let editing = null; // the rename in place: { path, field }
 
 export function setLeaveVaultHandler(fn) {
   leaveVaultHook = fn;
@@ -51,6 +54,7 @@ export function initTree() {
     ], { label: "Files menu" });
   });
   initDrop();
+  setInlineRenamer(renameInTree);
   on("tree", render);
   on("expanded", render);
   on("active", () => { if (state.active) reveal(state.active); render(); });
@@ -92,8 +96,37 @@ export function reveal(path) {
   if (changed) emit("expanded");
 }
 
+/** Renames `path` in its row of the tree (the left panel opens on the files when it is closed). */
+export function renameInTree(path) {
+  if (!treeBox || !state.files.has(path)) return false;
+  if (editing) editing.field.cancel();
+  const fromEditor = !treeBox.contains(document.activeElement) && !document.activeElement?.closest?.(".menu");
+  if (!state.leftOpen || state.pane !== "files") setPane("files");
+  reveal(path);
+  const field = renameField(path, {
+    onEnd: (to) => {
+      if (!editing || editing.field !== field) return;
+      editing = null;
+      render();
+      const now = to || path;
+      // A note that is open in the editor (a new note, F2 from the editor) goes on to its text; a row named from the tree keeps the focus.
+      if (fromEditor && now === state.active && state.files.get(now)?.kind === "file") { focusEditor(); return; }
+      const row = [...treeBox.querySelectorAll("[data-path]")].find((n) => n.dataset.path === now);
+      if (row) row.focus();
+    },
+  });
+  editing = { path, field };
+  render();
+  field.focus();
+  // A new note opens in a tab, which may take the focus a moment later.
+  requestAnimationFrame(() => { if (editing && editing.field === field && document.activeElement !== field.input) field.focus(); });
+  return true;
+}
+
 function render() {
   if (!treeBox) return;
+  const editFocused = editing && document.activeElement === editing.field.input;
+  let editShown = false;
   const focused = document.activeElement && treeBox.contains(document.activeElement) ? document.activeElement.dataset.path : null;
   const rows = [];
   (function walk(nodes, depth) {
@@ -101,6 +134,12 @@ function render() {
       const indent = 8 + depth * 14;
       if (node.kind === "folder") {
         const open = state.expanded.has(node.path);
+        if (editing && editing.path === node.path) {
+          rows.push(editRow(node, indent, el("span", { style: "display:flex", html: fileIcon(node, 14, open) })));
+          editShown = true;
+          if (open && node.children) walk(node.children, depth + 1);
+          continue;
+        }
         rows.push(el("button.tnode.folder", {
           role: "treeitem", "aria-expanded": String(open), "data-path": node.path, style: `padding-left:${indent}px`,
           draggable: "true",
@@ -115,6 +154,11 @@ function render() {
           el("span.label", {}, node.name)));
         if (open && node.children) walk(node.children, depth + 1);
       } else {
+        if (editing && editing.path === node.path) {
+          rows.push(editRow(node, indent + 18, el("span", { style: "display:flex", html: fileIcon(node, 14) })));
+          editShown = true;
+          continue;
+        }
         const label = node.name.replace(/\.(md|base|canvas)$/i, "");
         rows.push(el("button.tnode" + (node.path === state.active ? ".active" : ""), {
           role: "treeitem", "data-path": node.path, title: node.path, style: `padding-left:${indent + 18}px`,
@@ -132,6 +176,8 @@ function render() {
   })(state.tree, 0);
   if (!rows.length) rows.push(el("div.panel-empty", {}, "This vault has no files yet."));
   treeBox.replaceChildren(...rows);
+  if (editing && !editShown) editing.field.cancel(); // its row is gone (deleted, or a folder above it closed)
+  else if (editFocused) editing.field.focus(false);
   if (focused) {
     const again = [...treeBox.querySelectorAll("[data-path]")].find((n) => n.dataset.path === focused);
     if (again) again.focus();
@@ -140,11 +186,17 @@ function render() {
 
 // ---- context menus and keys --------------------------------------------------------------------------
 
+function editRow(node, indent, iconEl) {
+  const { field } = editing;
+  return el("div.tnode.renaming" + (node.path === state.active ? ".active" : ""), { "data-path": node.path, style: `padding-left:${indent}px` },
+    iconEl, el("span.ren-wrap", {}, field.input, field.err));
+}
+
 function openFileMenu(e, node) {
   menuAt(e, [
     { label: "Open in new tab", run: () => openFile(node.path) },
     { sep: true },
-    { label: "Rename…", keys: "F2", run: () => renameEntry(node.path) },
+    { label: "Rename", keys: "F2", run: () => renameEntry(node.path) },
     moveToItem(node.path),
     { label: "Reveal in File Explorer", run: () => revealEntry(node.path) },
     { sep: true },
@@ -159,7 +211,7 @@ function openFolderMenu(e, node) {
     { label: "New canvas", run: () => createCanvas(node.path) },
     { label: "New folder", run: () => createFolder(node.path) },
     { sep: true },
-    { label: "Rename…", keys: "F2", run: () => renameEntry(node.path) },
+    { label: "Rename", keys: "F2", run: () => renameEntry(node.path) },
     moveToItem(node.path),
     { label: "Reveal in File Explorer", run: () => revealEntry(node.path) },
     { sep: true },

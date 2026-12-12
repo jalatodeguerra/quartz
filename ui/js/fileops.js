@@ -166,7 +166,14 @@ export function validateName(name) {
   return null;
 }
 
+let inlineRenamer = null;
+/** The file tree renames in place (tree.js); the dialog is only the fallback when there is no tree. */
+export function setInlineRenamer(fn) {
+  inlineRenamer = fn;
+}
+
 export function renameEntry(path) {
+  if (inlineRenamer && inlineRenamer(path)) return;
   const folder = isFolder(path);
   const name = baseName(path);
   const dot = name.lastIndexOf(".");
