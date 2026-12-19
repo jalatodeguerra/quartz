@@ -313,6 +313,7 @@ version = "0.1.0"
 dependencies = [
  "colibri-check",
  "colibri-syntax",
+ "libm",
  "memchr",
  "smallvec",
  "unicode-segmentation",
@@ -375,6 +376,7 @@ name = "colibri-pack"
 version = "0.1.0"
 dependencies = [
  "colibri-runtime",
+ "libc",
 ]
 
 [[package]]
@@ -413,6 +415,7 @@ dependencies = [
  "socket2",
  "toml",
  "ureq",
+ "webpki-roots",
  "windows-sys 0.61.2",
 ]
 
